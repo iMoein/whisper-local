@@ -20,6 +20,8 @@ Actual app views captured with local paths redacted for publication.
 
 ![About Whisper Local](docs/screenshots/whisper-about-fa.png)
 
+![Transcript editor](docs/screenshots/whisper-editor-en.png)
+
 ## Features
 
 - Native SwiftUI workspace with a unified resizable pane layout, customizable AppKit toolbar, resizable settings inspector and grouped preferences. Built with the installed Xcode 27.2 SDK; standard system controls adopt the current macOS appearance.
@@ -32,6 +34,10 @@ Actual app views captured with local paths redacted for publication.
 - Apple Metal acceleration; one transcription job at a time.
 - Live segment previews from whisper.cpp callbacks, committed text, language detection, audio covered/remaining, wall-clock time and estimated processing time.
 - Search and copy the transcript, follow live updates, seek the native media player to timestamps, and export TXT/SRT/LOG. Completed chunks remain after stopping. Provisional text may be revised before a chunk is committed.
+
+## Transcription and editing studio
+
+Click a transcript segment or its play button to play its original time range; playback stops at the end of that segment. Pencil edits committed text, and the restore control returns it to the original. Each segment has start/end timestamps. Edits are automatically saved to a local `.whisper.json` project alongside raw TXT/SRT files. Reopen a project from File → Open project; its original media must remain accessible at the saved path. Export clean continuous TXT or edited SRT from the transcript toolbar. Restart from beginning preserves the previous project and creates separate output files. Timing is segment-level, not word-level.
 
 ## Models
 

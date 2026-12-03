@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.0 — Transcription and editing studio
+- Timestamp ranges, bounded segment playback, inline editing and original-text restoration.
+- Atomic autosave of editable local projects, reopen, clean TXT and edited SRT export.
+- Restart from the beginning with preservation of prior project and raw output.
+- Tested project roundtrip, edited exports, bounded playback, timecode and layout.
+
 ## 1.6.2 — Stable resizable workspace
 - Unified pane width allocation; independent sidebar and inspector visibility, resizing, and minimum content width.
 - Responsive two-column time metrics in narrow windows.
