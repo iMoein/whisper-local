@@ -31,12 +31,12 @@ def event(kind, value):
 event("MEDIA",{"duration":duration,"start":a.start,"requested":a.language})
 worker=None
 extractor=None
+stopping=False
 def stop(*args):
-    for child in (extractor,worker):
-        if child and child.poll() is None:
-            child.terminate()
-            try: child.wait(timeout=2)
-            except subprocess.TimeoutExpired: child.kill();child.wait()
+    # Never wait for children from inside a signal handler: Popen.wait may
+    # already hold its internal wait lock when the signal is delivered.
+    global stopping
+    stopping=True
     raise SystemExit(130)
 signal.signal(signal.SIGTERM,stop); signal.signal(signal.SIGINT,stop)
 print("OUTPUT "+str(stem),flush=True)
@@ -84,7 +84,18 @@ try:
             chunk+=1
         print("PROGRESS 100",flush=True); print("DONE "+str(stem)+".txt",flush=True)
 finally:
-    if worker and worker.poll() is None:
+    if stopping:
+        signal.signal(signal.SIGTERM,signal.SIG_IGN)
+        signal.signal(signal.SIGINT,signal.SIG_IGN)
+        for child in (extractor,worker):
+            if child and child.poll() is None:
+                child.terminate()
+                try: child.wait(timeout=2)
+                except subprocess.TimeoutExpired: child.kill();child.wait()
+    elif worker and worker.poll() is None:
         worker.stdin.close()
         try: worker.wait(timeout=3)
-        except subprocess.TimeoutExpired: worker.terminate()
+        except subprocess.TimeoutExpired:
+            worker.terminate()
+            try: worker.wait(timeout=2)
+            except subprocess.TimeoutExpired: worker.kill();worker.wait()

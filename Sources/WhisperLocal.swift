@@ -4,9 +4,10 @@ import UniformTypeIdentifiers
 import Combine
 import CoreText
 import AVFoundation
+import Darwin
 
 enum WorkspacePage: String, CaseIterable, Identifiable {
-    case transcript, models, settings, about
+    case transcript, models, settings, about, monitor
     var id:String{rawValue}
 }
 struct LiveSegment: Codable, Identifiable, Equatable {
@@ -28,6 +29,10 @@ struct TranscriptProject: Codable {
     var finished:Bool?=nil
     var elapsed:Double?=nil
     var detectedLanguage:String?=nil
+    var modelID:String?=nil
+    var lastRunPath:String?=nil
+    var sourceSize:Int64?=nil
+    var sourceModified:Double?=nil
 }
 enum TranscriptExport {
     static func text(_ seg:LiveSegment,_ edits:[String:String])->String{edits[seg.id] ?? seg.text}
@@ -78,17 +83,26 @@ final class Studio: ObservableObject {
     let languageCodes=["fa","en","auto","ar","tr","de","fr","es","nl","ru","zh","ja","ko","pt","it","hi","ur","az","uk","pl","ca","sv","id","fi","vi","he","el","ms","cs","ro","da","hu","ta","no","th","hr","bg","lt","la","mi","ml","cy","sk","te","lv","bn","sr","sl","kn","et","mk","br","eu","is","hy","ne","mn","bs","kk","sq","sw","gl","mr","pa","si","km","sn","yo","so","af","oc","ka","be","tg","sd","gu","am","yi","lo","uz","fo","ht","ps","tk","nn","mt","sa","lb","my","bo","tl","mg","as","tt","haw","ln","ha","ba","jw","su","yue"]
     @Published var speechLanguage=UserDefaults.standard.string(forKey:"speechLanguage") ?? "fa" {didSet{if !captureMode{UserDefaults.standard.set(speechLanguage,forKey:"speechLanguage")}}}
     @Published var page:WorkspacePage? = .transcript
-    @Published var sidebarVisible=true
     @Published var inspectorVisible=true
     @Published var autoStarting=false
     private var autoStartSignature:[String]?
+    private var resumeBase:Double=0
+    private var elapsedBase:Double=0
+    private var resumePrefix=""
+    private var keepProject=false
+    private var lastRun:URL?
+    private var jobModelID:String?
+    private var sourceSize:Int64?
+    private var sourceModified:Double?
+    @Published var dialogOpen=false
     private var jobSignature:[String]{[audio?.path ?? "",String(model),speechLanguage,start,destination.path,modelDirectory.path]}
     var startValid:Bool{guard let x=parseStart() else{return false};return duration<=0 || x<duration}
     var canRequestStart:Bool{
         audio != nil && startValid && volumeReady && dependenciesReady && !busy && !autoStarting && (selectedReady || (!downloadBusy && !externalPartial[model]))
     }
-    @discardableResult func requestStart()->Bool{
-        guard canRequestStart,confirmRestart() else{return false}
+    @discardableResult func requestStart(forceNew:Bool=false)->Bool{
+        if !forceNew && canResume{return resumeTranscription()}
+        guard !dialogOpen,canRequestStart,confirmRestart() else{return false}
         if selectedReady{run();return true}
         autoStartSignature=jobSignature;autoStarting=true;beginDownload(model)
         if !downloadBusy{autoStartSignature=nil;autoStarting=false;return false}
@@ -113,6 +127,63 @@ final class Studio: ObservableObject {
     private var playbackGeneration=0
     private var boundaryObserver:Any?
     var projectURL:URL?{stem.map{URL(fileURLWithPath:$0.path+".whisper.json")}}
+    var canResume:Bool{
+        audio != nil && projectURL != nil && !busy && !autoStarting && state != .done && duration>0 && (processed>0 || (lastRun != nil && state == .stopped)) && processed<sourceLength-0.001
+    }
+    var checkpoint:Double{min(duration,jobStart+processed)}
+    func mediaIdentity(_ url:URL)->(Int64?,Double?){
+        let v=try? url.resourceValues(forKeys:[.fileSizeKey,.contentModificationDateKey])
+        return (v?.fileSize.map(Int64.init),v?.contentModificationDate?.timeIntervalSince1970)
+    }
+    func showActionError(_ message:String){
+        saveFailed=true;saveStatus=message
+        let a=NSAlert();a.alertStyle = .warning;a.messageText=message
+        if let window=NSApp.keyWindow,window.attachedSheet==nil{a.beginSheetModal(for:window){_ in}}else{a.runModal()}
+    }
+    func choosePanel(_ panel:NSSavePanel,_ action:@escaping(URL)->Void){
+        guard !dialogOpen else{return}
+        dialogOpen=true;NSApp.activate(ignoringOtherApps:true)
+        if let window=NSApp.keyWindow ?? NSApp.mainWindow,window.attachedSheet==nil{
+            panel.beginSheetModal(for:window){[weak self] result in
+                self?.dialogOpen=false
+                if result == .OK,let url=panel.url{action(url)}
+            }
+        }else{
+            panel.begin{[weak self] result in
+                self?.dialogOpen=false
+                if result == .OK,let url=panel.url{action(url)}
+            }
+        }
+    }
+    func saveProjectManually(){
+        guard let audio=audio,duration>0,startValid else{showActionError(tr("ابتدا یک فایل صوتی معتبر باز کنید.","Open a valid media file first."));return}
+        if projectURL != nil{if !saveProject(){showActionError(saveStatus)};return}
+        guard !busy,!autoStarting else{showActionError(tr("پس از آماده شدن پروژه دوباره تلاش کنید.","Wait until the project is initialized."));return}
+        let panel=NSSavePanel();panel.canCreateDirectories=true;panel.directoryURL=destination
+        panel.allowedContentTypes=[.json];panel.nameFieldStringValue=audio.deletingPathExtension().lastPathComponent+"-"+UUID().uuidString.prefix(8)+".whisper.json"
+        choosePanel(panel){[weak self] url in
+            guard let self=self else{return}
+            guard url.lastPathComponent.hasSuffix(".whisper.json") else{self.showActionError(self.tr("نام فایل باید به whisper.json ختم شود.","Use the .whisper.json extension."));return}
+            self.stem=URL(fileURLWithPath:String(url.path.dropLast(".whisper.json".count)))
+            self.jobStart=self.parseStart() ?? 0;self.jobLanguage=self.speechLanguage;self.jobModelID=self.ids[self.model]
+            if !self.saveProject(){self.showActionError(self.saveStatus)}
+        }
+    }
+    @discardableResult func resumeTranscription()->Bool{
+        guard canResume,!dialogOpen,let audio=audio else{return false}
+        let identity=mediaIdentity(audio)
+        if !FileManager.default.fileExists(atPath:audio.path) || (sourceSize != nil && identity.0 != sourceSize) || (sourceModified != nil && identity.1 != sourceModified){
+            showActionError(tr("فایل صوتی اصلی تغییر کرده یا در دسترس نیست؛ ادامه امن نیست.","Original media changed or is unavailable; cannot safely resume."));return false
+        }
+        if let id=jobModelID,let i=ids.firstIndex(of:id){model=i}
+        if languageCodes.contains(jobLanguage){speechLanguage=jobLanguage}
+        refresh()
+        guard selectedReady,dependenciesReady,volumeReady else{
+            showActionError(tr("مدل یا وابستگی‌های پروژه آماده نیستند. ابتدا آنها را آماده کنید.","The original model or dependencies are unavailable. Install them before resuming."));return false
+        }
+        guard saveProject() else{showActionError(saveStatus);return false}
+        run(resume:true);return busy
+    }
     func segmentText(_ seg:LiveSegment)->String{TranscriptExport.text(seg,edits)}
     func edit(_ seg:LiveSegment,_ value:String){
         guard completed.contains(where:{$0.id==seg.id}) else{return}
@@ -126,12 +197,13 @@ final class Studio: ObservableObject {
     }
     @discardableResult func saveProject()->Bool{
         saveWork?.cancel();saveWork=nil
-        guard let url=projectURL,let audio=audio,!completed.isEmpty else{return edits.isEmpty}
+        guard let url=projectURL,let audio=audio else{return edits.isEmpty}
+        guard duration>0 else{return edits.isEmpty}
         do{
-            let project=TranscriptProject(schema:1,mediaPath:audio.path,duration:duration,start:jobStart,language:jobLanguage,segments:completed,edits:edits,processed:processed,finished:state == .done,elapsed:elapsed,detectedLanguage:detectedLanguage)
+            let project=TranscriptProject(schema:1,mediaPath:audio.path,duration:duration,start:jobStart,language:jobLanguage,segments:completed,edits:edits,processed:processed,finished:state == .done,elapsed:elapsed,detectedLanguage:detectedLanguage,modelID:jobModelID,lastRunPath:lastRun?.path,sourceSize:sourceSize,sourceModified:sourceModified)
             let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
             try encoder.encode(project).write(to:url,options:.atomic)
-            saveFailed=false;saveStatus=tr("ویرایش‌ها ذخیره شدند","Project saved");return true
+            saveFailed=false;saveStatus=tr("پروژه ذخیره شد","Project saved");return true
         }catch{
             saveFailed=true;saveStatus=tr("ذخیره پروژه ناموفق: ","Project save failed: ")+error.localizedDescription;return false
         }
@@ -151,11 +223,14 @@ final class Studio: ObservableObject {
         }catch{saveFailed=true;saveStatus=error.localizedDescription}
     }
     func openProject(){
-        guard !busy,!autoStarting,saveProject() else{return}
+        guard !busy,!autoStarting else{return}
+        guard saveProject() else{showActionError(saveStatus);return}
         let panel=NSOpenPanel();panel.canChooseDirectories=false;panel.allowsMultipleSelection=false
         panel.allowedContentTypes=[.json];panel.message=tr("فایل پروژه Whisper Local را انتخاب کنید","Choose a Whisper Local project")
-        guard panel.runModal() == .OK,let url=panel.url else{return}
-        _=loadProject(url)
+        choosePanel(panel){[weak self] url in
+            guard let self=self else{return}
+            if !self.loadProject(url){self.showActionError(self.saveStatus)}
+        }
     }
     @discardableResult func loadProject(_ url:URL)->Bool{
         guard !busy,!autoStarting,saveProject() else{return false}
@@ -167,10 +242,18 @@ final class Studio: ObservableObject {
                 url.lastPathComponent.hasSuffix(".whisper.json") else{throw CocoaError(.fileReadCorruptFile)}
             let source=URL(fileURLWithPath:project.mediaPath)
             guard FileManager.default.fileExists(atPath:source.path) else{saveFailed=true;saveStatus=tr("فایل صوتی اصلی در مسیر پروژه پیدا نشد.","Original media was not found at its saved path.");return false}
+            let identity=mediaIdentity(source)
+            guard (project.sourceSize == nil || project.sourceSize==identity.0),(project.sourceModified == nil || project.sourceModified==identity.1) else{
+                saveFailed=true;saveStatus=tr("فایل صوتی پس از ذخیره پروژه تغییر کرده است.","The media has changed since this project was saved.");return false
+            }
             setAudio(source)
             stem=URL(fileURLWithPath:String(url.path.dropLast(".whisper.json".count)))
             duration=project.duration;jobStart=project.start;start=Self.clock(project.start);jobLanguage=project.language
             completed=project.segments;edits=project.edits
+            jobModelID=project.modelID
+            if let id=project.modelID,let i=ids.firstIndex(of:id){model=i}
+            if languageCodes.contains(project.language){speechLanguage=project.language}
+            lastRun=project.lastRunPath.map{URL(fileURLWithPath:$0)} ?? stem
             elapsed=project.elapsed ?? 0;detectedLanguage=project.detectedLanguage ?? (completed.last?.language ?? "")
             processed=min(sourceLength,max(0,project.processed ?? ((completed.map(\.end).max() ?? jobStart)-jobStart)))
             progress=sourceLength>0 ? min(100,processed/sourceLength*100):0
@@ -178,8 +261,9 @@ final class Studio: ObservableObject {
         }catch{saveFailed=true;saveStatus=tr("باز کردن پروژه ناموفق: ","Could not open project: ")+error.localizedDescription;return false}
     }
     func confirmRestart()->Bool{
-        guard !completed.isEmpty else{return true}
+        guard !completed.isEmpty || processed>0 else{return true}
         guard saveProject() else{return false}
+        if captureMode && CommandLine.arguments.contains("--test-resume-integration"){return true}
         let alert=NSAlert()
         alert.messageText=tr("تبدیل جدید آغاز شود؟","Start a new transcription?")
         alert.informativeText=tr("پروژه و متن قبلی محفوظ می‌مانند. تبدیل جدید فایل جداگانه خواهد داشت.","The previous project and raw transcript are preserved. A new transcription creates separate files.")
@@ -190,7 +274,7 @@ final class Studio: ObservableObject {
         guard !busy,!autoStarting,audio != nil else{return}
         let old=start;start="00:00:00"
         guard canRequestStart else{start=old;return}
-        if !requestStart(){start=old}
+        if !requestStart(forceNew:true){start=old}
     }
     @Published var provisional:[LiveSegment]=[]
     @Published var detectedLanguage=""
@@ -199,6 +283,59 @@ final class Studio: ObservableObject {
     @Published var playbackTime:Double=0
     @Published var playing=false
     let player=AVPlayer()
+    @Published var playbackSpeed:Float=1
+    @Published var volume:Float=1
+    @Published var waveform:[Float]=[]
+    @Published var waveformLoading=false
+    private var waveformToken=UUID()
+    private var waveformProcess:Process?
+    func changeSpeed(_ rate:Float){playbackSpeed=rate;if playing{player.rate=rate}}
+    func changeVolume(_ value:Float){volume=value;player.volume=value}
+    func prepareWaveform(_ url:URL){
+        if let old=waveformProcess,old.isRunning{old.terminate()};waveformProcess=nil
+        let token=UUID();waveformToken=token;waveform=[];waveformLoading=false
+        guard let ff=Self.ffmpeg else{return}
+        waveformLoading=true
+        let proc=Process(),pipe=Pipe()
+        proc.executableURL=URL(fileURLWithPath:ff)
+        proc.arguments=["-nostdin","-v","error","-threads","1","-i",url.path,"-map","0:a:0","-vn","-ac","1","-ar","1000","-f","s16le","pipe:1"]
+        proc.standardOutput=pipe;proc.standardError=FileHandle.nullDevice
+        do{try proc.run();waveformProcess=proc}catch{waveformLoading=false;return}
+        DispatchQueue.global(qos:.utility).async{[weak self] in
+            var envelope:[Float]=[]
+            do{
+                let h=pipe.fileHandleForReading
+                // Stream 20 ms peak values, then downsample to visible bins.
+                var carry=Data()
+                var peak:Float=0;var count=0
+                while true{
+                    let data=h.availableData;if data.isEmpty{break}
+                    carry.append(data)
+                    let even=carry.count/2*2
+                    carry.withUnsafeBytes{bytes in
+                        for i in stride(from:0,to:even,by:2){
+                            let value=Int16(bitPattern:UInt16(bytes[i]) | UInt16(bytes[i+1])<<8)
+                            peak=max(peak,abs(Float(value)/32768));count+=1
+                            if count==20{envelope.append(peak);count=0;peak=0}
+                        }
+                    }
+                    carry.removeFirst(even)
+                }
+                if count>0{envelope.append(peak)}
+                proc.waitUntilExit()
+                if proc.terminationStatus != 0{envelope=[]}
+            }
+            let bins=144
+            let reduced:[Float]=(0..<bins).map{i in
+                guard !envelope.isEmpty else{return 0}
+                let a=i*envelope.count/bins,b=min(envelope.count,max(a+1,(i+1)*envelope.count/bins))
+                return envelope[a..<b].max() ?? 0
+            }
+            let highest=max(0.01,reduced.max() ?? 0)
+            let result=envelope.isEmpty ? []:reduced.map{min(1,$0/highest)}
+            DispatchQueue.main.async{guard let self=self,self.waveformToken==token else{return};self.waveform=result;self.waveformLoading=false;self.waveformProcess=nil}
+        }
+    }
     private var playerObserver:Any?
     private var mediaTask:Task<Void,Never>?
     var segmentCount:Int{completed.count+provisional.count}
@@ -251,7 +388,7 @@ final class Studio: ObservableObject {
                     guard let self=self,self.playbackGeneration==generation else{return}
                     self.player.pause();self.playing=false;self.clearSegmentPlayback()
                 }
-                self.player.play();self.playing=true
+                self.player.playImmediately(atRate:self.playbackSpeed);self.playing=true
             }
         }
     }
@@ -265,7 +402,7 @@ final class Studio: ObservableObject {
     func togglePlayback(){
         guard audio != nil else{return}
         if playing{player.pause();playing=false;clearSegmentPlayback()}
-        else{clearSegmentPlayback();if playbackTime>=duration && duration>0{seek(0)};player.play();playing=true}
+        else{clearSegmentPlayback();if playbackTime>=duration && duration>0{seek(0)};player.playImmediately(atRate:playbackSpeed);playing=true}
     }
     @Published var partialBytes:[Int64]=[0,0,0]
     @Published var externalPartial=[false,false,false]
@@ -325,18 +462,18 @@ final class Studio: ObservableObject {
         volumeReady=FileManager.default.isExecutableFile(atPath:Self.engine) && FileManager.default.fileExists(atPath:modelDirectory.path)
         dependenciesReady=Self.python != nil && Self.ffmpeg != nil
         modelReady=files.enumerated().map{i,name in
-            guard let a=try? FileManager.default.attributesOfItem(atPath:modelDirectory.path+"/"+name),let n=a[.size] as? NSNumber else{return false}
-            return n.int64Value==sizes[i]
+            var info=stat();guard stat(modelDirectory.path+"/"+name,&info)==0 else{return false}
+            return Int64(info.st_size)==sizes[i]
         }
         externalPartial=files.map{FileManager.default.fileExists(atPath:modelDirectory.appendingPathComponent($0+".part").path)}
         partialBytes=files.enumerated().map{i,name in
             if modelReady[i]{return sizes[i]}
             let suffix=externalPartial[i] ? ".part" : ".download.part"
-            let a=try? FileManager.default.attributesOfItem(atPath:modelDirectory.appendingPathComponent(name+suffix).path)
-            return min(sizes[i],(a?[.size] as? NSNumber)?.int64Value ?? 0)
+            var info=stat();let ok=stat(modelDirectory.appendingPathComponent(name+suffix).path,&info)==0
+            return ok ? min(sizes[i],Int64(info.st_size)):0
         }
         downloadBytes=partialBytes[2]
-        if busy,let date=startDate{elapsed=Date().timeIntervalSince(date)}
+        if busy,let date=startDate{elapsed=elapsedBase+Date().timeIntervalSince(date)}
     }
     func beginDownload(_ i:Int){
         guard !downloadBusy,!busy,!modelReady[i],!externalPartial[i],let python=Self.python else{return}
@@ -387,22 +524,23 @@ final class Studio: ObservableObject {
         panel.canChooseDirectories=false;panel.allowsMultipleSelection=false
         panel.allowedContentTypes=[.audio,.movie,.mpeg4Movie]
         panel.message=tr("فایل صوتی یا ویدیویی را انتخاب کنید","Choose an audio or video file")
-        if panel.runModal() == .OK,let url=panel.url{setAudio(url)}
+        choosePanel(panel){[weak self] url in self?.setAudio(url)}
     }
     func setAudio(_ url:URL){
         guard !busy,!autoStarting,url.isFileURL else{return}
-        guard saveProject() else{return}
+        guard saveProject() else{showActionError(saveStatus);return}
         mediaTask?.cancel();clearSegmentPlayback();player.pause();playing=false;playbackTime=0
-        audio=url;state = .idle;error="";progress=0;stem=nil;elapsed=0;duration=0;resetTranscript();page = .transcript
+        audio=url;state = .idle;error="";progress=0;stem=nil;lastRun=nil;elapsed=0;duration=0;resetTranscript();page = .transcript;start="00:00:00"
+        let identity=mediaIdentity(url);sourceSize=identity.0;sourceModified=identity.1
         let asset=AVURLAsset(url:url)
-        player.replaceCurrentItem(with:AVPlayerItem(asset:asset))
+        player.replaceCurrentItem(with:AVPlayerItem(asset:asset));prepareWaveform(url)
         mediaTask=Task { @MainActor [weak self] in
             if let d=try? await asset.load(.duration),d.seconds.isFinite,d.seconds>0,!Task.isCancelled,self?.audio==url{self?.duration=d.seconds}
         }
     }
     func pickModels(){
         let panel=NSOpenPanel();panel.canChooseFiles=false;panel.canChooseDirectories=true;panel.canCreateDirectories=true;panel.directoryURL=modelDirectory
-        if panel.runModal() == .OK,let url=panel.url{modelDirectory=url;UserDefaults.standard.set(url.path,forKey:"modelDirectory");refresh()}
+        choosePanel(panel){[weak self] url in guard let self=self else{return};self.modelDirectory=url;if !self.captureMode{UserDefaults.standard.set(url.path,forKey:"modelDirectory")};self.refresh()}
     }
     func openModels(){
         try? FileManager.default.createDirectory(at:modelDirectory,withIntermediateDirectories:true)
@@ -411,24 +549,44 @@ final class Studio: ObservableObject {
     func pickDestination(){
         guard !busy,!autoStarting else{return}
         let panel=NSOpenPanel();panel.canChooseFiles=false;panel.canChooseDirectories=true;panel.canCreateDirectories=true;panel.directoryURL=destination
-        if panel.runModal() == .OK,let url=panel.url{destination=url;UserDefaults.standard.set(url.path,forKey:"outputDirectory")}
+        choosePanel(panel){[weak self] url in self?.destination=url;if self?.captureMode==false{UserDefaults.standard.set(url.path,forKey:"outputDirectory")}}
     }
     func openFolder(){do{try FileManager.default.createDirectory(at:destination,withIntermediateDirectories:true);NSWorkspace.shared.open(destination)}catch{fail(error.localizedDescription)}}
-    func openResult(_ ext:String){guard let stem=stem else{return};let url=URL(fileURLWithPath:stem.path+"."+ext);if FileManager.default.fileExists(atPath:url.path){NSWorkspace.shared.open(url)}}
+    func openResult(_ ext:String){
+        guard let stem=stem else{return}
+        if ext=="txt" || ext=="srt"{
+            let url=URL(fileURLWithPath:stem.path+".original."+ext)
+            let raw=ext=="srt" ? TranscriptExport.subtitles(completed,[:]):completed.map{"["+Self.clock($0.start)+"] "+$0.text}.joined(separator:"\n")+"\n"
+            do{try raw.write(to:url,atomically:true,encoding:.utf8);NSWorkspace.shared.open(url)}catch{showActionError(error.localizedDescription)}
+        }else{
+            let url=URL(fileURLWithPath:(lastRun ?? stem).path+"."+ext)
+            if FileManager.default.fileExists(atPath:url.path){NSWorkspace.shared.open(url)}else{showActionError(tr("فایل گزارش هنوز موجود نیست.","The log is not available yet."))}
+        }
+    }
     func parseStart()->Double?{TimecodeMask.seconds(start)}
     func fail(_ message:String){error=message;state = .failed}
-    func run(){
+    func run(resume:Bool=false){
         guard let audio=audio,!busy else{return}
+        guard FileManager.default.fileExists(atPath:audio.path) else{fail(tr("فایل صوتی در دسترس نیست.","Media is unavailable."));return}
         refresh()
         guard dependenciesReady,volumeReady,selectedReady else{fail(tr("مدل یا حافظه اکسترنال آماده نیست.","The model or external drive is not ready."));return}
-        guard let seconds=parseStart() else{fail(tr("زمان شروع را مانند 19:30 یا 01:19:30 وارد کنید.","Enter a start time such as 19:30 or 01:19:30."));return}
+        guard let seconds=resume ? checkpoint:parseStart(),duration<=0 || seconds<duration else{fail(tr("زمان شروع معتبر نیست.","Invalid start time."));return}
         let task=Process(),pipe=Pipe()
         task.executableURL=URL(fileURLWithPath:Self.python!)
-        task.arguments=[Self.resources+"/transcribe.py",audio.path,"--start",String(seconds),"--output",destination.path,"--model",ids[model],"--models",modelDirectory.path,"--engine",Self.engine,"--ffmpeg",Self.ffmpeg!,"--language",speechLanguage]
+        let runDestination=resume ? (stem?.deletingLastPathComponent() ?? destination):destination
+        task.arguments=[Self.resources+"/transcribe.py",audio.path,"--start",String(seconds),"--output",runDestination.path,"--model",ids[model],"--models",modelDirectory.path,"--engine",Self.engine,"--ffmpeg",Self.ffmpeg!,"--language",speechLanguage]
         task.standardOutput=pipe;task.standardError=pipe
         guard saveProject() else{return}
-        clearSegmentPlayback();player.pause();playing=false;resetTranscript();jobStart=seconds;page = .transcript
-        pending=Data();progress=0;error="";lastLog="";stem=nil;elapsed=0;state = .loading;stopRequested=false
+        clearSegmentPlayback();player.pause();playing=false
+        keepProject=resume || (stem != nil && lastRun==nil && completed.isEmpty && processed==0 && state != .done)
+        resumeBase=resume ? processed:0;elapsedBase=resume ? elapsed:0
+        resumePrefix=resume ? UUID().uuidString+"-":""
+        if !resume{
+            resetTranscript();jobStart=seconds;jobLanguage=speechLanguage;jobModelID=ids[model]
+            if !keepProject{stem=nil};lastRun=nil
+        }
+        page = .transcript
+        pending=Data();progress=sourceLength>0 ? 100*resumeBase/sourceLength:0;error="";lastLog="";elapsed=elapsedBase;state = .loading;stopRequested=false
         proc=task;startDate=Date()
         do{
             try task.run()
@@ -444,7 +602,7 @@ final class Studio: ObservableObject {
                 DispatchQueue.main.async{
                     guard let self=self else{return}
                     self.proc=nil;self.provisional=[]
-                    if let date=self.startDate{self.elapsed=Date().timeIntervalSince(date)}
+                    if let date=self.startDate{self.elapsed=self.elapsedBase+Date().timeIntervalSince(date)}
                     if self.stopRequested || status==130{self.state = .stopped}
                     else if status==0{self.state = .done;self.progress=100}
                     else{self.fail(self.lastLog.isEmpty ? self.tr("پردازش ناموفق بود. فایل گزارش را بررسی کنید.","Transcription failed. Check the log file."):self.lastLog)}
@@ -457,25 +615,28 @@ final class Studio: ObservableObject {
         pending.append(data)
         while let nl=pending.firstIndex(of:10){
             let line=String(decoding:pending.prefix(upTo:nl),as:UTF8.self);pending.removeSubrange(...nl)
-            if line.hasPrefix("OUTPUT "){stem=URL(fileURLWithPath:String(line.dropFirst(7)))}
+            if line.hasPrefix("OUTPUT "){let url=URL(fileURLWithPath:String(line.dropFirst(7)));lastRun=url;if !keepProject || stem==nil{stem=url};scheduleSave()}
             else if line.hasPrefix("MEDIA "),let event=decode(MediaEvent.self,line,6){
-                duration=event.duration;jobStart=event.start;jobLanguage=event.requested;detectedLanguage=event.requested=="auto" ? "":event.requested
+                duration=event.duration;if resumeBase==0{jobStart=event.start};jobLanguage=event.requested;if resumeBase==0{detectedLanguage=event.requested=="auto" ? "":event.requested}
             }
             else if line.hasPrefix("READY "){if !stopRequested{state = .running}}
             else if line.hasPrefix("CHUNK "){provisional=[]}
             else if line.hasPrefix("LIVE "),let seg=decode(LiveSegment.self,line,5){
+                let seg=uniqueSegment(seg)
                 if let i=provisional.firstIndex(where:{$0.id==seg.id}){provisional[i]=seg}else{provisional.append(seg)}
                 if !seg.language.isEmpty{detectedLanguage=seg.language}
             }
             else if line.hasPrefix("COMMIT "),let event=decode(CommitEvent.self,line,7){
-                completed.append(contentsOf:event.segments);provisional=[];processed=event.processed;processingSeconds=event.seconds;scheduleSave()
+                completed.append(contentsOf:event.segments.map(uniqueSegment));provisional=[];processed=min(sourceLength,resumeBase+event.processed);processingSeconds=elapsedBase+event.seconds;scheduleSave()
                 if !event.language.isEmpty{detectedLanguage=event.language}
+                if captureMode && CommandLine.arguments.contains("--test-resume-integration") && resumePrefix.isEmpty && !stopRequested && jobStart>0 && processed<sourceLength{stop()}
             }
             else if line.hasPrefix("PROGRESS "),let n=Double(line.dropFirst(9)){
-                progress=max(0,min(100,n));if busy && !stopRequested{state = .running}
+                progress=sourceLength>0 ? max(0,min(100,100*(resumeBase+(sourceLength-resumeBase)*n/100)/sourceLength)):max(0,min(100,n));if busy && !stopRequested{state = .running}
             }else if !line.hasPrefix("DONE "){lastLog=line}
         }
     }
+    func uniqueSegment(_ seg:LiveSegment)->LiveSegment{LiveSegment(id:resumePrefix+seg.id,start:seg.start,end:seg.end,text:seg.text,language:seg.language)}
     func decode<T:Decodable>(_ type:T.Type,_ line:String,_ offset:Int)->T?{
         try? JSONDecoder().decode(type,from:Data(line.dropFirst(offset).utf8))
     }
@@ -495,11 +656,12 @@ final class Studio: ObservableObject {
 }
 
 struct Panel<Content:View>:View {
+    @Environment(\.colorScheme) var scheme
     let content:Content
     init(@ViewBuilder content:()->Content){self.content=content()}
     var body:some View {
         content.padding(18).frame(maxWidth:.infinity,alignment:.leading)
-            .background(RoundedRectangle(cornerRadius:16).fill(Color(nsColor:.controlBackgroundColor)))
+            .background(RoundedRectangle(cornerRadius:16).fill(scheme == .dark ? Color(white:0.145):Color.white))
             .overlay(RoundedRectangle(cornerRadius:16).strokeBorder(Color.primary.opacity(0.09),lineWidth:1))
     }
 }
@@ -541,7 +703,7 @@ struct ChoiceRow:View {
             }.padding(.horizontal,12).padding(.vertical,11)
                 .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
         }.buttonStyle(.plain)
-        .background(.quaternary.opacity(0.55),in:RoundedRectangle(cornerRadius:10))
+        .background(scheme == .dark ? Color(white:0.19):Color(white:0.91),in:RoundedRectangle(cornerRadius:11))
         .disabled(!enabled)
         .accessibilityLabel(title).accessibilityValue(value)
         .popover(isPresented:$open,arrowEdge:.bottom){
@@ -610,24 +772,36 @@ struct MaskedTimeInput:NSViewRepresentable {
     let fa:Bool
     @Environment(\.isEnabled) var enabled
     func makeCoordinator()->Coordinator{Coordinator(self)}
-    func makeNSView(context:Context)->NSTextField{
+    func makeNSView(context:Context)->NSView{
+        let container=NSView()
         let field=NSTextField()
-        field.isBordered=true;field.isBezeled=true;field.bezelStyle = .roundedBezel
+        field.isBordered=false;field.isBezeled=false;field.drawsBackground=false;field.focusRingType = .default
         field.alignment = .center;field.baseWritingDirection = .leftToRight
         field.delegate=context.coordinator
         field.cell?.usesSingleLineMode=true
         field.setAccessibilityLabel(fa ? "زمان شروع؛ ساعت، دقیقه و ثانیه":"Start time; hours, minutes, seconds")
-        return field
+        field.translatesAutoresizingMaskIntoConstraints=false
+        container.addSubview(field)
+        NSLayoutConstraint.activate([
+            field.leadingAnchor.constraint(equalTo:container.leadingAnchor),
+            field.trailingAnchor.constraint(equalTo:container.trailingAnchor),
+            field.centerYAnchor.constraint(equalTo:container.centerYAnchor,constant:fa ? 6:0)
+        ])
+        return container
     }
-    func updateNSView(_ field:NSTextField,context:Context){
+    func updateNSView(_ container:NSView,context:Context){
+        guard let field=container.subviews.first as? NSTextField else{return}
         context.coordinator.parent=self
+        if let center=container.constraints.first(where:{$0.firstAttribute == .centerY}){center.constant=fa ? 6:0}
         field.isEnabled=enabled
-        field.font=fa ? NSFont(name:"Vazirmatn-Medium",size:16):NSFont.monospacedDigitSystemFont(ofSize:16,weight:.medium)
+        field.font=fa ? NSFont(name:"Vazirmatn-Medium",size:19):NSFont.monospacedDigitSystemFont(ofSize:19,weight:.medium)
         field.placeholderString=TimecodeMask.local("00:00:00",fa)
-        if field.currentEditor()==nil{
-            let display=TimecodeMask.local(TimecodeMask.canonical(value),fa)
-            if field.stringValue != display{field.stringValue=display}
-        }
+        let display=TimecodeMask.local(TimecodeMask.canonical(value),fa)
+        if let editor=field.currentEditor() as? NSTextView{
+            if TimecodeMask.canonical(editor.string) != TimecodeMask.canonical(value){
+                editor.string=display;editor.setSelectedRange(NSRange(location:(display as NSString).length,length:0))
+            }
+        }else if field.stringValue != display{field.stringValue=display}
     }
     final class Coordinator:NSObject,NSTextFieldDelegate{
         var parent:MaskedTimeInput
@@ -674,7 +848,9 @@ struct TimecodeField:View {
     }
     var body:some View{
         VStack(alignment:.leading,spacing:6){
-            MaskedTimeInput(value:$value,fa:fa).frame(height:30)
+            MaskedTimeInput(value:$value,fa:fa).frame(maxWidth:.infinity).frame(height:38).padding(.horizontal,8)
+                .background(Color(nsColor:.textBackgroundColor),in:RoundedRectangle(cornerRadius:8))
+                .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(Color.primary.opacity(0.12)))
                 .environment(\.layoutDirection,.leftToRight)
             if invalid{Text(fa ? "زمان شروع معتبر نیست.":"Enter a valid start time.").font(fa ? .custom("Vazirmatn-Regular",size:11):.system(size:11)).foregroundStyle(.red)}
         }
@@ -699,11 +875,144 @@ struct WorkspaceWidths {
         transcript=max(0,detail-inspector-(showInspector ? Self.divider:0))
     }
 }
+struct ResourceProcess:Identifiable {
+    let id:Int32
+    let parent:Int32
+    let name:String
+    let cpu:Double
+    let rss:Double
+}
+struct ResourceSnapshot {
+    var systemCPU:Double?
+    var processes:[ResourceProcess]=[]
+    var processSampleOK=false
+    var memoryUsed:Double?
+    var memoryTotal=Double(ProcessInfo.processInfo.physicalMemory)
+    var swapUsed:Double?
+    var diskFree:Double?
+    var thermal=ProcessInfo.ThermalState.nominal
+    var lowPower=false
+    var time=Date()
+    var appCPU:Double?{processSampleOK ? processes.reduce(0){$0+$1.cpu}:nil}
+    var appRAM:Double?{processSampleOK ? processes.reduce(0){$0+$1.rss}:nil}
+}
+final class ResourceMonitor:ObservableObject {
+    @Published private(set) var current=ResourceSnapshot()
+    @Published private(set) var history:[ResourceSnapshot]=[]
+    private let queue=DispatchQueue(label:"local.whisper.resource-monitor",qos:.utility)
+    private var timer:DispatchSourceTimer?
+    private var previousCPU:[UInt32]?
+    private var previousTime:Date?
+    let cores=max(1,ProcessInfo.processInfo.activeProcessorCount)
+    init(){
+        let t=DispatchSource.makeTimerSource(queue:queue)
+        t.schedule(deadline:.now(),repeating:.seconds(3),leeway:.milliseconds(500))
+        t.setEventHandler{[weak self] in self?.sample()}
+        timer=t;t.resume()
+    }
+    deinit{timer?.cancel()}
+    static func command(_ executable:String,_ args:[String])->String?{
+        let p=Process(),pipe=Pipe()
+        p.executableURL=URL(fileURLWithPath:executable);p.arguments=args
+        p.environment=["PATH":"/usr/bin:/bin:/usr/sbin:/sbin","LC_ALL":"C"]
+        p.standardOutput=pipe;p.standardError=FileHandle.nullDevice
+        do{try p.run();let data=pipe.fileHandleForReading.readDataToEndOfFile();p.waitUntilExit()
+            return p.terminationStatus==0 ? String(data:data,encoding:.utf8):nil
+        }catch{return nil}
+    }
+    static func parseProcesses(_ output:String,root:Int32)->[ResourceProcess]{
+        let all:[ResourceProcess]=output.split(separator:"\n").compactMap{line in
+            let a=line.split(maxSplits:4,whereSeparator:{$0.isWhitespace})
+            guard a.count==5,let id=Int32(a[0]),let parent=Int32(a[1]),let cpu=Double(a[2]),let rss=Double(a[3]),cpu.isFinite,rss.isFinite,cpu>=0,rss>=0 else{return nil}
+            let name=URL(fileURLWithPath:String(a[4])).lastPathComponent
+            return ResourceProcess(id:id,parent:parent,name:name,cpu:cpu,rss:rss*1024)
+        }
+        var ids:Set<Int32>=[root]
+        var changed=true
+        while changed{
+            changed=false
+            for row in all where ids.contains(row.parent) && !ids.contains(row.id){
+                ids.insert(row.id);changed=true
+            }
+        }
+        return all.filter{ids.contains($0.id) && $0.name != "ps"}.sorted{$0.cpu>$1.cpu}
+    }
+    static func memory(_ text:String)->Double?{
+        guard let first=text.split(separator:"\n").first,
+            let page=first.split(whereSeparator:{!$0.isNumber}).compactMap({Double($0)}).first,page>0 else{return nil}
+        var values:[String:Double]=[:]
+        for line in text.split(separator:"\n").dropFirst(){
+            let pair=line.split(separator:":",maxSplits:1)
+            if pair.count==2,let n=Double(pair[1].trimmingCharacters(in:CharacterSet.whitespaces.union(CharacterSet(charactersIn:".")))){values[String(pair[0])]=n}
+        }
+        guard let wired=values["Pages wired down"],let anonymous=values["Anonymous pages"],let compressor=values["Pages occupied by compressor"] else{return nil}
+        return max(0,(wired+anonymous+compressor-(values["Pages purgeable"] ?? 0))*page)
+    }
+    static func swap(_ raw:String)->Double?{
+        guard let used=raw.range(of:"used =") else{return nil}
+        let value=raw[used.upperBound...].trimmingCharacters(in:.whitespaces).split(separator:" ").first ?? ""
+        guard let unit=value.last,let n=Double(value.dropLast()) else{return nil}
+        switch unit{case "K":return n*1024;case "M":return n*1048576;case "G":return n*1073741824;default:return nil}
+    }
+    static func ticks()->[UInt32]?{
+        var load=host_cpu_load_info()
+        var count=mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.size/MemoryLayout<integer_t>.size)
+        let host=mach_host_self();defer{mach_port_deallocate(mach_task_self_,host)}
+        let result=withUnsafeMutablePointer(to:&load){p in
+            p.withMemoryRebound(to:integer_t.self,capacity:Int(count)){host_statistics(host,HOST_CPU_LOAD_INFO,$0,&count)}
+        }
+        guard result==KERN_SUCCESS else{return nil}
+        return [load.cpu_ticks.0,load.cpu_ticks.1,load.cpu_ticks.2,load.cpu_ticks.3]
+    }
+    static func cpuPercent(_ old:[UInt32],_ new:[UInt32])->Double?{
+        guard old.count==4,new.count==4 else{return nil}
+        let deltas=zip(old,new).map{Double($1 &- $0)}
+        let total=deltas.reduce(0,+)
+        guard total>0 else{return nil}
+        // Darwin CPU_STATE_IDLE is index 2.
+        return 100*(1-deltas[2]/total)
+    }
+    private func sample(){
+        var v=ResourceSnapshot()
+        if let ticks=Self.ticks(){
+            if let old=previousCPU{v.systemCPU=Self.cpuPercent(old,ticks)}
+            previousCPU=ticks
+        }
+        if let list=Self.command("/bin/ps",["-axo","pid=,ppid=,%cpu=,rss=,comm="]){
+            v.processes=Self.parseProcesses(list,root:ProcessInfo.processInfo.processIdentifier)
+            v.processSampleOK=v.processes.contains{$0.id==ProcessInfo.processInfo.processIdentifier}
+        }
+        if let vm=Self.command("/usr/bin/vm_stat",[]){v.memoryUsed=Self.memory(vm).map{min(v.memoryTotal,$0)}}
+        if let swap=Self.command("/usr/sbin/sysctl",["-n","vm.swapusage"]){v.swapUsed=Self.swap(swap)}
+        v.diskFree=(try? FileManager.default.homeDirectoryForCurrentUser.resourceValues(forKeys:[.volumeAvailableCapacityKey]).volumeAvailableCapacity).map(Double.init)
+        v.thermal=ProcessInfo.processInfo.thermalState
+        v.lowPower=ProcessInfo.processInfo.isLowPowerModeEnabled
+        v.time=Date()
+        DispatchQueue.main.async{[weak self] in
+            guard let self=self else{return}
+            self.current=v;self.history.append(v)
+            if self.history.count>40{self.history.removeFirst(self.history.count-40)}
+        }
+    }
+}
+
 struct StudioView:View {
+    @StateObject private var monitor=ResourceMonitor()
     @ObservedObject var s:Studio
     @State private var hovering=false
     @Environment(\.colorScheme) var scheme
-    var accent:Color{scheme == .dark ? Color(red:0.35,green:0.83,blue:0.85):Color(red:0.04,green:0.43,blue:0.47)}
+    var accent:Color{scheme == .dark ? Color(red:0.32,green:0.66,blue:0.95):Color(red:0.09,green:0.42,blue:0.75)}
+    var base:Color{scheme == .dark ? Color(white:0.095):Color(white:0.95)}
+    var surface:Color{scheme == .dark ? Color(white:0.145):Color.white}
+    var raised:Color{scheme == .dark ? Color(white:0.19):Color(white:0.91)}
+    var outline:Color{Color.primary.opacity(scheme == .dark ? 0.075:0.10)}
+    var actionColor:Color{Color(red:0.16,green:0.45,blue:0.75)}
+    @State private var continuous=false
+    @State private var editedOnly=false
+    @State private var hoveredSegment:String?
+    @State private var outputExpanded=false
+    @State private var advancedExpanded=false
+    @State private var volumeOpen=false
     var numberFont:Font{uiFont(15,.medium).monospacedDigit()}
     func t(_ f:String,_ e:String)->String{s.tr(f,e)}
     func uiFont(_ size:CGFloat,_ weight:Font.Weight = .regular)->Font{
@@ -721,44 +1030,47 @@ struct StudioView:View {
     @FocusState private var editorFocus:String?
     @State private var followLive=true
     @State private var search=""
-    @State private var sidebarWanted:CGFloat=194
-    @State private var inspectorWanted:CGFloat=308
+    private let pageContentWidth:CGFloat=1120
+    private let pageInset:CGFloat=26
+    @State private var sidebarWanted:CGFloat=188
+    @State private var inspectorWanted:CGFloat=330
     @State private var sidebarDrag:CGFloat?
     @State private var inspectorDrag:CGFloat?
 
     var body:some View {
         GeometryReader{geo in
             let showInspector=s.inspectorVisible && (s.page ?? .transcript) == .transcript
-            let w=WorkspaceWidths(total:geo.size.width,showSidebar:s.sidebarVisible,showInspector:showInspector,sidebarWanted:sidebarWanted,inspectorWanted:inspectorWanted)
+            let w=WorkspaceWidths(total:geo.size.width,showSidebar:true,showInspector:showInspector,sidebarWanted:sidebarWanted,inspectorWanted:inspectorWanted)
             HStack(spacing:0){
-                if s.sidebarVisible{
-                    List{
-                        Section{
-                            sidebarRow(.transcript,t("رونویسی","Transcription"),"waveform.and.mic")
-                            sidebarRow(.models,t("مدل‌ها","Models"),"cpu")
-                            sidebarRow(.settings,t("تنظیمات","Settings"),"gearshape")
-                            sidebarRow(.about,t("درباره","About"),"info.circle")
-                        }
-                    }.listStyle(.sidebar)
-                        .scrollContentBackground(.hidden)
-                        .frame(width:w.sidebar,height:geo.size.height)
-                        .background(.regularMaterial)
-                        .clipped()
+                Group{
+                    VStack(alignment:.leading,spacing:10){
+                        sidebarRow(.transcript,t("استودیوی رونویسی","Studio"),"waveform")
+                        sidebarRow(.models,t("مدل‌ها","Models"),"square.3.layers.3d")
+                        sidebarRow(.settings,t("تنظیمات","Settings"),"gearshape")
+                        sidebarRow(.about,t("درباره","About"),"info.circle")
+                        Spacer()
+                        monitorWidget
+                    }.padding(12).frame(width:w.sidebar,height:geo.size.height)
+                        .background(surface).clipped()
                     resizeDivider(isSidebar:true,actual:w.sidebar)
                 }
-                Group{
+                VStack(spacing:0){
+                    Group{
                     switch s.page ?? .transcript{
                     case .transcript: workspace(w)
                     case .models: management
                     case .settings: preferences
                     case .about: aboutPage
+                    case .monitor: monitoring
                     }
+                    }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 }
                 .frame(width:w.detail,height:geo.size.height)
                 .clipped()
             }.frame(width:geo.size.width,height:geo.size.height,alignment:.leading)
                 .clipped()
         }
+        .background(base)
         .tint(accent)
         .font(uiFont(14))
         .environment(\.layoutDirection,s.fa ? .rightToLeft:.leftToRight)
@@ -768,7 +1080,7 @@ struct StudioView:View {
 
     func resizeDivider(isSidebar:Bool,actual:CGFloat)->some View{
         Rectangle().fill(Color.clear)
-            .overlay(Rectangle().fill(Color(nsColor:.separatorColor)).frame(width:1))
+            .overlay(Rectangle().fill(outline).frame(width:1))
             .frame(width:WorkspaceWidths.divider)
             .contentShape(Rectangle())
             .onHover{hover in if hover{NSCursor.resizeLeftRight.set()}else{NSCursor.arrow.set()}}
@@ -793,117 +1105,134 @@ struct StudioView:View {
     }
 
     func sidebarRow(_ page:WorkspacePage,_ title:String,_ icon:String)->some View{
-        Button{
-            s.page=page
-        }label:{
-            HStack(spacing:9){Image(systemName:icon).font(.system(size:14)).frame(width:19);Text(title).font(uiFont(13,s.page==page ? .semibold:.regular))}
-                .foregroundStyle(s.page==page ? accent:(scheme == .dark ? Color.white:Color.black))
-                .frame(maxWidth:.infinity,alignment:.leading)
-                .padding(.vertical,5)
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain)
-        .listRowBackground(s.page==page ? accent.opacity(0.15):Color.clear)
-        .accessibilityAddTraits(s.page==page ? .isSelected:[])
+        Button{s.page=page}label:{
+            HStack(spacing:10){
+                Image(systemName:icon).font(.system(size:16,weight:.medium)).frame(width:20)
+                Text(title).font(uiFont(13,.medium)).lineLimit(1).minimumScaleFactor(0.8)
+                Spacer(minLength:0)
+            }.foregroundStyle(s.page==page ? Color.white:Color.primary)
+                .padding(.horizontal,11).padding(.vertical,12).contentShape(Rectangle())
+                .background{if s.page==page{RoundedRectangle(cornerRadius:10).fill(actionColor)}}
+        }.buttonStyle(.plain).accessibilityAddTraits(s.page==page ? .isSelected:[])
     }
-    func workspace(_ w:WorkspaceWidths)->some View{
-        VStack(spacing:0){
-            HStack(alignment:.center,spacing:12){
-                VStack(alignment:.leading,spacing:4){
-                    Text(t("استودیوی رونویسی","Transcription studio")).font(uiFont(24,.semibold))
-                    Text(s.audio?.lastPathComponent ?? t("فایل صوتی یا ویدیویی را وارد کنید","Import an audio or video file")).font(uiFont(12)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                }
-                Spacer(minLength:12)
-                if s.busy {
-                    Button(role:.destructive){s.stop()}label:{Label(t("توقف","Stop"),systemImage:"stop.fill")}
-                        .buttonStyle(.bordered).controlSize(.large).disabled(s.state == .stopping)
-                }else if s.autoStarting{
-                    Button{s.pauseDownload()}label:{Label(t("توقف دانلود","Pause download"),systemImage:"pause.fill")}.buttonStyle(.bordered)
-                }else{
-                    Button{_=s.requestStart()}label:{Label(s.selectedReady ? t("شروع تبدیل","Transcribe"):t("دانلود و تبدیل","Download & transcribe"),systemImage:s.selectedReady ? "play.fill":"arrow.down.circle")}
-                        .buttonStyle(.borderedProminent).controlSize(.large)
-                        .disabled(!s.canRequestStart)
-                        .keyboardShortcut(.return,modifiers:[.command])
-                }
-                Menu{
-                    Button(t("شروع تبدیل از ابتدا","Transcribe from beginning")){s.restartFromBeginning()}
-                        .disabled(s.busy || s.autoStarting || s.audio==nil)
-                    Button(t("باز کردن پروژه","Open project")){s.openProject()}.disabled(s.busy || s.autoStarting)
-                }label:{Image(systemName:"ellipsis.circle")}.menuStyle(.borderlessButton).fixedSize()
-                Button{s.inspectorVisible.toggle()}label:{Image(systemName:s.fa ? "sidebar.left":"sidebar.right")}
-                    .buttonStyle(.bordered).controlSize(.large)
-                    .help(t("نمایش تنظیمات پردازش","Toggle inspector"))
-                    .accessibilityLabel(t("نمایش تنظیمات پردازش","Toggle inspector"))
-            }.padding(.horizontal,22).padding(.vertical,17)
-            Divider()
-            HStack(spacing:0){
-                VStack(spacing:0){
-                    timeline(w.transcript)
-                    Divider()
-                    transcriptArea
-                    Divider()
-                    playerBar
-                }.frame(width:w.transcript).frame(maxHeight:.infinity).clipped()
-                if s.inspectorVisible{
-                    resizeDivider(isSidebar:false,actual:w.inspector)
-                    inspector.frame(width:w.inspector).frame(maxHeight:.infinity).clipped()
-                }
-            }.frame(maxWidth:.infinity,maxHeight:.infinity).clipped()
-        }.background(Color(nsColor:.windowBackgroundColor))
-    }
-
-    var importSection:some View{
-        VStack(alignment:.leading,spacing:9){
-            Button{ s.pickAudio() }label:{
-                HStack(spacing:9){
-                    Image(systemName:s.audio == nil ? "plus.circle":"waveform").font(.system(size:22))
-                    VStack(alignment:.leading,spacing:4){
-                        Text(s.audio?.lastPathComponent ?? t("انتخاب فایل","Choose media")).font(uiFont(12,.medium)).lineLimit(2)
-                        Text(s.duration>0 ? localizedDigits(Studio.clock(s.duration)):"MP3 · M4A · WAV · MP4").font(uiFont(11)).foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength:0)
-                }.frame(maxWidth:.infinity,alignment:.leading).padding(5)
-            }.buttonStyle(.bordered).disabled(s.busy || s.autoStarting)
-            .onDrop(of:[UTType.fileURL.identifier],isTargeted:$hovering){providers in
-                guard !s.busy,!s.autoStarting,let provider=providers.first else{return false}
-                _=provider.loadObject(ofClass:URL.self){url,_ in if let url=url{DispatchQueue.main.async{s.setAudio(url)}}}
-                return true
-            }
-            VStack(alignment:.leading,spacing:7){
-                Text(t("شروع از","Start at")).font(uiFont(12,.medium))
-                TimecodeField(value:$s.start,fa:s.fa,maximum:s.duration).disabled(s.busy || s.autoStarting)
-                HStack{
-                    Button{ s.start="00:00:00" }label:{Label(t("صفر کردن زمان","Reset time"),systemImage:"backward.end")}.disabled(s.busy || s.autoStarting || s.start=="00:00:00")
-                    if s.audio != nil && !s.completed.isEmpty{Button(t("شروع از ابتدا","Start over")){s.restartFromBeginning()}.disabled(s.busy || s.autoStarting)}
-                }.buttonStyle(.bordered)
-                Text(t("ساعت:دقیقه:ثانیه؛ مثلا ۰۰:۱۹:۳۰","HH:MM:SS; for example 00:19:30")).font(uiFont(11)).foregroundStyle(.secondary)
+    var primaryAction:some View{
+        Group{
+            if s.busy {
+                Button(role:.destructive){s.stop()}label:{Label(t("توقف تبدیل","Stop transcription"),systemImage:"stop.fill").frame(maxWidth:.infinity)}
+                    .buttonStyle(.bordered).controlSize(.large).disabled(s.state == .stopping)
+            }else if s.autoStarting{
+                Button{s.pauseDownload()}label:{Label(t("توقف دانلود","Pause download"),systemImage:"pause.fill").frame(maxWidth:.infinity)}.buttonStyle(.bordered).controlSize(.large)
+            }else{
+                Button{_=s.requestStart()}label:{
+                    Label(s.canResume ? t("ادامه استخراج متن","Resume transcription"):s.selectedReady ? t("شروع تبدیل","Transcribe"):t("دانلود و تبدیل","Download & transcribe"),systemImage:s.canResume || s.selectedReady ? "play.fill":"arrow.down.circle")
+                        .font(uiFont(15,.semibold)).frame(maxWidth:.infinity).padding(.vertical,12)
+                        .foregroundStyle(.white).background(actionColor,in:RoundedRectangle(cornerRadius:11))
+                }.buttonStyle(.plain).disabled((!s.canResume && !s.canRequestStart) || s.dialogOpen).opacity(s.canResume || s.canRequestStart ? 1:0.45)
+                .keyboardShortcut(.return,modifiers:[.command])
             }
         }
     }
+    func workspace(_ w:WorkspaceWidths)->some View{
+        HStack(spacing:0){
+            VStack(spacing:14){
+                HStack(alignment:.center,spacing:10){
+                    VStack(alignment:.leading,spacing:4){
+                        Text(s.audio?.deletingPathExtension().lastPathComponent ?? t("استودیوی رونویسی","Transcription studio")).font(uiFont(23,.semibold)).lineLimit(1)
+                        Text(t("رونویسی، ویرایش و خروجی","Transcribe, edit and export")).font(uiFont(12)).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength:0)
+                    Button{s.openProject()}label:{Image(systemName:"folder")}.buttonStyle(.bordered).help(t("باز کردن پروژه","Open project")).disabled(s.busy || s.autoStarting || s.dialogOpen)
+                    Button{s.saveProjectManually()}label:{Image(systemName:"square.and.arrow.down")}.buttonStyle(.bordered).help(t("ذخیره پروژه","Save project")).disabled(s.audio==nil || s.dialogOpen)
+                    Button{s.inspectorVisible.toggle()}label:{Image(systemName:s.fa ? "sidebar.left":"sidebar.right")}.buttonStyle(.bordered)
+                        .help(t("نمایش تنظیمات پردازش","Toggle inspector"))
+                }
+                if !s.inspectorVisible{primaryAction}
+                timeline(w.transcript)
+                transcriptArea(w.transcript)
+                playerBar
+            }.padding(w.transcript<460 ? 10:18).frame(width:w.transcript).frame(maxHeight:.infinity).clipped()
+            if s.inspectorVisible{
+                resizeDivider(isSidebar:false,actual:w.inspector)
+                inspector.frame(width:w.inspector).frame(maxHeight:.infinity).clipped()
+            }
+        }.frame(maxWidth:.infinity,maxHeight:.infinity).background(base).clipped()
+    }
 
-    func timeline(_ width:CGFloat)->some View{
+    var importSection:some View{
         VStack(alignment:.leading,spacing:12){
-            HStack(spacing:8){
-                Image(systemName:s.state == .failed ? "exclamationmark.circle.fill":s.state == .done ? "checkmark.circle.fill":s.busy ? "waveform":"circle")
-                    .foregroundStyle(s.state == .failed ? Color.red:s.state == .done ? Color.green:accent)
-                Text(s.autoStarting ? t("در حال دریافت مدل","Downloading required model"):s.stateTitle).font(uiFont(13,.medium))
-                Spacer()
-                Text(s.effectiveLanguage).font(uiFont(12)).foregroundStyle(.secondary)
-                Text(localizedDigits("\(s.autoStarting ? Int(100*Double(s.partialBytes[s.model])/Double(s.sizes[s.model])):Int(s.progress))%")).font(uiFont(17,.semibold).monospacedDigit())
+            Button{s.pickAudio()}label:{
+                HStack(spacing:10){
+                    Image(systemName:s.audio==nil ? "plus.circle.fill":"waveform").font(.system(size:24,weight:.medium)).foregroundStyle(.white).frame(width:46,height:46).background(actionColor,in:RoundedRectangle(cornerRadius:11))
+                    VStack(alignment:.leading,spacing:4){
+                        Text(s.audio?.lastPathComponent ?? t("انتخاب فایل صوتی","Choose media")).font(uiFont(13,.semibold)).lineLimit(2)
+                        let bytes=s.audio.flatMap{try? $0.resourceValues(forKeys:[.fileSizeKey]).fileSize}.map{prettyBytes(Int64($0))}
+                        Text(s.audio==nil ? "MP3 · M4A · WAV · MP4": [s.duration>0 ? localizedDigits(Studio.clock(s.duration)):"",bytes ?? ""].filter{!$0.isEmpty}.joined(separator:" · ")).font(uiFont(11)).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                    Spacer(minLength:0)
+                    if s.audio != nil{Image(systemName:"arrow.triangle.2.circlepath").font(.caption).foregroundStyle(.secondary)}
+                }.padding(12).frame(maxWidth:.infinity,alignment:.leading).background(raised,in:RoundedRectangle(cornerRadius:12)).contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(s.busy || s.autoStarting)
+            .onDrop(of:[UTType.fileURL.identifier],isTargeted:$hovering){providers in
+                guard !s.busy,!s.autoStarting,let provider=providers.first else{return false}
+                _=provider.loadObject(ofClass:URL.self){url,_ in if let url=url{DispatchQueue.main.async{s.setAudio(url)}}};return true
             }
-            if s.autoStarting{ProgressView(value:Double(s.partialBytes[s.model]),total:Double(s.sizes[s.model]))}else if s.state == .loading || s.state == .stopping{ProgressView()}else{ProgressView(value:s.progress,total:100).accessibilityLabel(t("پیشرفت پردازش","Transcription progress"))}
-            LazyVGrid(columns:Array(repeating:GridItem(.flexible(minimum:0),spacing:14,alignment:.topLeading),count:width<490 ? 2:4),alignment:.leading,spacing:10){
-                metric(t("پردازش‌شده","Audio processed"),Studio.clock(s.coveredAudio))
-                metric(t("باقی‌مانده صوت","Audio remaining"),s.duration>0 ? Studio.clock(s.remainingAudio):"—")
-                metric(t("زمان پردازش","Elapsed"),Studio.clock(s.elapsed))
-                metric(t("برآورد پایان","ETA"),s.eta.map(Studio.clock) ?? "—")
-            }
-            if s.duration>0{
-                Text(t("موقعیت در فایل: ","Source position: ")+localizedDigits(Studio.clock(s.sourcePosition)+" / "+Studio.clock(s.duration)))
-                    .font(uiFont(11)).foregroundStyle(.secondary).monospacedDigit()
+            .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(hovering ? accent:outline,lineWidth:1))
+            VStack(alignment:.leading,spacing:8){
+                groupTitle(t("شروع از","Start at"),"clock")
+                TimecodeField(value:$s.start,fa:s.fa,maximum:s.duration)
+                    .disabled(s.busy || s.autoStarting || s.canResume)
+                    .contextMenu{
+                        Button(t("صفر کردن زمان شروع","Reset start time")){s.start="00:00:00"}
+                            .disabled(s.busy || s.autoStarting || s.canResume || s.start=="00:00:00")
+                    }
+            }.padding(12).background(raised.opacity(0.5),in:RoundedRectangle(cornerRadius:11))
+        }
+    }
+    func timeline(_ width:CGFloat)->some View{
+        let fraction=max(0,min(1,s.autoStarting ? Double(s.partialBytes[s.model])/Double(s.sizes[s.model]):s.progress/100))
+        let wide=width>=760
+        return VStack(alignment:.leading,spacing:12){
+            if wide{
+                HStack(spacing:16){
+                    VStack(alignment:.leading,spacing:8){
+                        Label(s.names[s.model],systemImage:"square.3.layers.3d").font(uiFont(12,.medium)).lineLimit(1)
+                        Label(s.effectiveLanguage,systemImage:"globe").font(uiFont(11)).foregroundStyle(.secondary).lineLimit(1)
+                    }.padding(12).background(raised.opacity(0.65),in:RoundedRectangle(cornerRadius:11)).frame(minWidth:140)
+                    Rectangle().fill(outline).frame(width:1,height:58)
+                    timeMetrics(2).frame(maxWidth:.infinity)
+                    Rectangle().fill(outline).frame(width:1,height:58)
+                    progressBlock(fraction).frame(maxWidth:260)
+                }
+            }else{
+                progressBlock(fraction)
+                Label(s.effectiveLanguage+" · "+s.names[s.model],systemImage:"cpu").font(uiFont(11)).foregroundStyle(.secondary).lineLimit(1)
+                timeMetrics(width<580 ? 2:4)
             }
             if s.state == .failed{Text(s.error).font(uiFont(12)).foregroundStyle(.red).textSelection(.enabled).lineLimit(4)}
-        }.padding(18)
+        }.padding(15).background(surface,in:RoundedRectangle(cornerRadius:15)).overlay(RoundedRectangle(cornerRadius:15).strokeBorder(outline))
     }
+    func progressBlock(_ fraction:Double)->some View{
+        HStack(spacing:12){
+            VStack(alignment:.leading,spacing:8){
+                Text(s.autoStarting ? t("در حال دریافت مدل","Downloading model"):s.stateTitle).font(uiFont(14,.semibold)).lineLimit(2)
+                ProgressView(value:fraction).tint(accent)
+            }.frame(maxWidth:.infinity,alignment:.leading)
+            ZStack{
+                Circle().stroke(raised,lineWidth:7)
+                Circle().trim(from:0,to:fraction).stroke(accent,style:StrokeStyle(lineWidth:7,lineCap:.round)).rotationEffect(.degrees(-90))
+                Text(localizedDigits(String(Int(fraction*100)))+"%").font(uiFont(15,.semibold)).monospacedDigit()
+            }.frame(width:60,height:60).accessibilityLabel(t("پیشرفت پردازش","Transcription progress"))
+        }
+    }
+    func timeMetrics(_ columns:Int)->some View{
+        LazyVGrid(columns:Array(repeating:GridItem(.flexible(minimum:0),spacing:10,alignment:.leading),count:columns),spacing:9){
+            metric(t("پردازش‌شده","Processed"),Studio.clock(s.coveredAudio))
+            metric(t("باقی‌مانده صوت","Remaining audio"),s.duration>0 ? Studio.clock(s.remainingAudio):"—")
+            metric(t("زمان پردازش","Elapsed"),Studio.clock(s.elapsed))
+            metric(t("برآورد پایان","ETA"),s.eta.map(Studio.clock) ?? "—")
+        }
+    }
+
     func metric(_ caption:String,_ value:String)->some View{
         VStack(alignment:.leading,spacing:5){
             Text(caption).font(uiFont(11)).foregroundStyle(.secondary).lineLimit(2)
@@ -914,17 +1243,20 @@ struct StudioView:View {
 
     var matchingSegments:[LiveSegment]{
         let all=s.completed+s.provisional
-        return search.isEmpty ? all:all.filter{s.segmentText($0).localizedCaseInsensitiveContains(search) || s.editingID==$0.id}
+        return all.filter{(!editedOnly || s.edits[$0.id] != nil || s.editingID==$0.id) && (search.isEmpty || s.segmentText($0).localizedCaseInsensitiveContains(search) || s.editingID==$0.id)}
     }
-    var transcriptArea:some View{
+    func transcriptArea(_ width:CGFloat)->some View{
         VStack(spacing:0){
             HStack(spacing:8){
-                Text(t("متن","Transcript")).font(uiFont(15,.semibold))
-                Text(localizedDigits(String(s.completed.count))).font(uiFont(12).monospacedDigit()).foregroundStyle(.secondary)
+                HStack(spacing:3){
+                    modeButton(t("بخش‌بندی‌شده","Segments"),false,"list.bullet")
+                    modeButton(t("متن یکپارچه","Continuous"),true,"doc.text")
+                }.padding(3).background(surface,in:RoundedRectangle(cornerRadius:10))
                 Spacer(minLength:2)
-                if s.busy{
-                    Toggle(t("دنبال کردن متن","Follow live"),isOn:$followLive).toggleStyle(.switch).controlSize(.small).font(uiFont(11))
-                }
+                Menu{
+                    Toggle(t("فقط ویرایش‌شده‌ها","Edited only"),isOn:$editedOnly)
+                    Toggle(t("دنبال کردن متن","Follow live"),isOn:$followLive)
+                }label:{Image(systemName:"line.3.horizontal.decrease")}.menuStyle(.borderlessButton).fixedSize()
                 if !s.completed.isEmpty{
                     Button{s.exportEdited(false)}label:{Image(systemName:"square.and.arrow.down")}.buttonStyle(.bordered)
                         .help(t("ذخیره متن یکپارچه","Save clean text"))
@@ -932,7 +1264,7 @@ struct StudioView:View {
                 Menu{
                     Button(t("ذخیره متن یکپارچه (TXT)","Save clean text (TXT)")){s.exportEdited(false)}.disabled(s.completed.isEmpty)
                     Button(t("ذخیره زیرنویس ویرایش‌شده (SRT)","Save edited subtitles (SRT)")){s.exportEdited(true)}.disabled(s.completed.isEmpty)
-                    Button(t("ذخیره پروژه","Save project")){_=s.saveProject()}.disabled(s.completed.isEmpty)
+                    Button(t("ذخیره پروژه","Save project")){s.saveProjectManually()}.disabled(s.audio==nil)
                     Divider()
                     Button(t("کپی متن ویرایش‌شده","Copy edited text")){s.copyTranscript()}.disabled(s.completed.isEmpty)
                     Button(t("متن خام (TXT)","Raw transcript (TXT)")){s.openResult("txt")}.disabled(s.stem==nil)
@@ -946,7 +1278,7 @@ struct StudioView:View {
                     .font(uiFont(11)).foregroundStyle(s.saveFailed ? Color.red:Color.secondary)
                     .frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,18).padding(.bottom,6)
             }
-            if !s.completed.isEmpty || !s.provisional.isEmpty{
+            if !continuous && (!s.completed.isEmpty || !s.provisional.isEmpty){
                 HStack{
                     Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
                     TextField(t("جستجو در متن","Search transcript"),text:$search).textFieldStyle(.plain)
@@ -965,61 +1297,108 @@ struct StudioView:View {
                     if s.audio==nil && !s.busy && !s.autoStarting{Button{ s.pickAudio() }label:{Label(t("انتخاب فایل","Choose file"),systemImage:"plus")}.buttonStyle(.borderedProminent).controlSize(.large)}
                     Spacer()
                 }.frame(maxWidth:.infinity,maxHeight:.infinity).padding(20)
+            }else if continuous{
+                ScrollView{
+                    Text(TranscriptExport.clean(s.completed,s.edits))
+                        .font(["fa","ar","he","ur","ps","sd","yi"].contains(s.detectedLanguage.isEmpty ? s.jobLanguage:s.detectedLanguage) ? .custom("Vazirmatn-Regular",size:16):.system(size:16)).lineSpacing(9).textSelection(.enabled)
+                        .frame(maxWidth:.infinity,alignment:.leading).padding(20)
+                        .environment(\.layoutDirection,["fa","ar","he","ur","ps","sd","yi"].contains(s.detectedLanguage.isEmpty ? s.jobLanguage:s.detectedLanguage) ? .rightToLeft:.leftToRight)
+                }.background(surface,in:RoundedRectangle(cornerRadius:13))
             }else{
                 ScrollViewReader{proxy in
                     ScrollView{
-                        LazyVStack(alignment:.leading,spacing:0){
+                        LazyVStack(alignment:.leading,spacing:6){
                             ForEach(matchingSegments){seg in
-                                segmentRow(seg)
-                                Divider().padding(.leading,12)
+                                segmentRow(seg,width:width-36)
                             }
                             Color.clear.frame(height:1).id("end")
-                        }.padding(.horizontal,18).padding(.vertical,6)
+                        }.padding(.vertical,6)
                     }.onChange(of:s.segmentCount){_,_ in if followLive && search.isEmpty && s.editingID==nil{proxy.scrollTo("end",anchor:.bottom)}}
                     .onChange(of:s.processed){_,_ in if followLive && search.isEmpty && s.editingID==nil{proxy.scrollTo("end",anchor:.bottom)}}
                 }
             }
-        }.frame(maxWidth:.infinity,maxHeight:.infinity).background(Color(nsColor:.textBackgroundColor))
+        }.frame(maxWidth:.infinity,maxHeight:.infinity)
         .onDrop(of:[UTType.fileURL.identifier],isTargeted:nil){providers in
             guard !s.busy,!s.autoStarting,let provider=providers.first else{return false}
             _=provider.loadObject(ofClass:URL.self){url,_ in if let url=url{DispatchQueue.main.async{s.setAudio(url)}}};return true
         }
     }
-    func segmentRow(_ seg:LiveSegment)->some View{
+    func modeButton(_ title:String,_ value:Bool,_ symbol:String)->some View{
+        Button{continuous=value;if value{s.editingID=nil;_=s.saveProject()}}label:{
+            Label(title,systemImage:symbol).font(uiFont(12,.medium)).lineLimit(1).minimumScaleFactor(0.75)
+                .padding(.horizontal,9).padding(.vertical,7)
+                .foregroundStyle(continuous==value ? Color.white:Color.secondary)
+                .background{if continuous==value{RoundedRectangle(cornerRadius:8).fill(actionColor)}}
+        }.buttonStyle(.plain).accessibilityAddTraits(continuous==value ? .isSelected:[])
+    }
+    func segmentRow(_ seg:LiveSegment,width:CGFloat)->some View{
         let pending=s.provisional.contains(where:{$0.id==seg.id})
-        let rtl=["fa","ar","he","ur","ps","sd","yi"].contains(seg.language)
         let active=s.activeSegmentID==seg.id && s.playing
         let editing=s.editingID==seg.id && !pending
-        let font:Font=rtl ? .custom("Vazirmatn-Regular",size:16):.system(size:16)
-        return VStack(alignment:.leading,spacing:9){
-            HStack(spacing:8){
-                Button{ s.playSegment(seg) }label:{Image(systemName:active ? "pause.circle.fill":"play.circle.fill").font(.system(size:21))}
-                    .buttonStyle(.plain).foregroundStyle(accent).help(t("پخش همین بخش","Play this segment"))
-                Text(localizedDigits(TranscriptExport.stamp(seg.start).replacingOccurrences(of:",",with:"."))+" – "+localizedDigits(TranscriptExport.stamp(seg.end).replacingOccurrences(of:",",with:".")))
-                    .lineLimit(1).minimumScaleFactor(0.65)
-                    .font(uiFont(11,.medium).monospacedDigit()).environment(\.layoutDirection,.leftToRight).foregroundStyle(.secondary)
-                Spacer(minLength:2)
-                if pending{Text(t("موقت","Live draft")).font(uiFont(10)).foregroundStyle(.secondary)}
-                else{
-                    if s.edits[seg.id] != nil{Image(systemName:"pencil.circle").foregroundStyle(accent).help(t("ویرایش شده","Edited"))}
-                    Button{
-                        if editing{s.editingID=nil;_=s.saveProject()}
-                        else{s.editingID=seg.id;followLive=false;if s.activeSegmentID != seg.id || !s.playing{s.playSegment(seg)};editorFocus=seg.id}
-                    }label:{Image(systemName:editing ? "checkmark":"pencil")}
-                        .buttonStyle(.bordered).help(editing ? t("پایان ویرایش","Finish editing"):t("ویرایش متن","Edit text"))
-                    if s.edits[seg.id] != nil{
-                        Button{s.edit(seg,seg.text)}label:{Image(systemName:"arrow.uturn.backward")}
-                            .buttonStyle(.plain).help(t("بازگرداندن متن خام","Restore original text"))
+        return Group{
+            if width>=680{
+                HStack(alignment:.center,spacing:12){
+                    segmentActions(seg,pending:pending,editing:editing)
+                    segmentTextView(seg,pending:pending,editing:editing).frame(maxWidth:.infinity,alignment:.leading)
+                    segmentTime(seg).frame(width:126)
+                    segmentPlay(seg,active:active)
+                }
+            }else{
+                VStack(alignment:.leading,spacing:9){
+                    HStack(spacing:8){
+                        segmentPlay(seg,active:active)
+                        segmentTime(seg)
+                        Spacer(minLength:2)
+                        segmentActions(seg,pending:pending,editing:editing)
                     }
+                    segmentTextView(seg,pending:pending,editing:editing)
                 }
             }
+        }.padding(12)
+            .background(active || editing ? accent.opacity(0.15):hoveredSegment==seg.id ? raised:surface,in:RoundedRectangle(cornerRadius:12))
+            .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(active || editing ? accent.opacity(0.9):outline,lineWidth:1))
+            .onHover{hoveredSegment=$0 ? seg.id:nil}
+            .id(seg.id)
+    }
+    func segmentPlay(_ seg:LiveSegment,active:Bool)->some View{
+        Button{s.playSegment(seg)}label:{
+            Image(systemName:active ? "pause.fill":"play.fill").font(.system(size:13,weight:.semibold)).frame(width:34,height:34).foregroundStyle(.white).background(active ? accent:raised,in:Circle())
+        }.buttonStyle(.plain).help(t("پخش همین بخش","Play this segment"))
+    }
+    func segmentTime(_ seg:LiveSegment)->some View{
+        VStack(alignment:.leading,spacing:3){
+            Text(localizedDigits(TranscriptExport.stamp(seg.start).replacingOccurrences(of:",",with:".")))
+            Text(localizedDigits(TranscriptExport.stamp(seg.end).replacingOccurrences(of:",",with:".")))
+        }.font(uiFont(11,.medium).monospacedDigit()).foregroundStyle(.secondary)
+        .environment(\.layoutDirection,.leftToRight).lineLimit(1).minimumScaleFactor(0.8)
+        .accessibilityLabel(t("شروع و پایان قطعه","Segment start and end"))
+    }
+    func segmentActions(_ seg:LiveSegment,pending:Bool,editing:Bool)->some View{
+        HStack(spacing:6){
+            if pending{Text(t("موقت","Live draft")).font(uiFont(10)).foregroundStyle(.secondary)}
+            else{
+                Button{
+                    if editing{s.editingID=nil;_=s.saveProject()}
+                    else{s.editingID=seg.id;followLive=false;if s.activeSegmentID != seg.id || !s.playing{s.playSegment(seg)};editorFocus=seg.id}
+                }label:{Image(systemName:editing ? "checkmark":"pencil").frame(width:27,height:27).background(editing ? accent.opacity(0.6):raised,in:RoundedRectangle(cornerRadius:7))}
+                .buttonStyle(.plain).help(editing ? t("پایان ویرایش","Finish editing"):t("ویرایش متن","Edit text"))
+                if s.edits[seg.id] != nil{
+                    Button{s.edit(seg,seg.text)}label:{Image(systemName:"arrow.uturn.backward").frame(width:27,height:27).background(raised,in:RoundedRectangle(cornerRadius:7))}
+                        .buttonStyle(.plain).help(t("بازگرداندن متن خام","Restore original text"))
+                }
+            }
+        }
+    }
+    func segmentTextView(_ seg:LiveSegment,pending:Bool,editing:Bool)->some View{
+        let rtl=["fa","ar","he","ur","ps","sd","yi"].contains(seg.language)
+        let font:Font=rtl ? .custom("Vazirmatn-Regular",size:15):.system(size:15)
+        return Group{
             if editing{
                 TextField(t("متن بخش","Segment text"),text:Binding(get:{s.segmentText(seg)},set:{s.edit(seg,$0)}),axis:.vertical)
                     .textFieldStyle(.roundedBorder).font(font).lineLimit(2...20).focused($editorFocus,equals:seg.id)
-                    .multilineTextAlignment(rtl ? .trailing:.leading)
-                    .environment(\.layoutDirection,rtl ? .rightToLeft:.leftToRight)
+                    .multilineTextAlignment(.leading).environment(\.layoutDirection,rtl ? .rightToLeft:.leftToRight)
             }else{
-                Button{ s.playSegment(seg) }label:{
+                Button{s.playSegment(seg)}label:{
                     Text(s.segmentText(seg).isEmpty ? t("متن حذف شده","Text removed"):s.segmentText(seg))
                         .font(font).lineSpacing(6)
                         .frame(maxWidth:.infinity,alignment:.leading)
@@ -1028,24 +1407,62 @@ struct StudioView:View {
                 }.buttonStyle(.plain).opacity(pending ? 0.75:1)
                     .help(t("برای شنیدن این قسمت روی متن کلیک کنید","Click text to listen to this segment"))
             }
-        }.padding(12)
-            .background(active ? accent.opacity(0.10):Color.clear,in:RoundedRectangle(cornerRadius:8))
-            .id(seg.id)
+        }
     }
+
     var playerBar:some View{
-        HStack(spacing:12){
-            Button{ s.seek(max(0,s.playbackTime-10)) }label:{Image(systemName:"gobackward.10")}.buttonStyle(.plain)
-                .help(t("۱۰ ثانیه عقب","Back 10 seconds"))
-            Button{ s.togglePlayback() }label:{Image(systemName:s.playing ? "pause.fill":"play.fill").font(.system(size:16,weight:.semibold)).frame(width:22)}
-                .buttonStyle(.bordered).accessibilityLabel(s.playing ? t("توقف پخش","Pause playback"):t("پخش","Play"))
-            Button{ s.seek(s.playbackTime+10) }label:{Image(systemName:"goforward.10")}.buttonStyle(.plain)
-                .help(t("۱۰ ثانیه جلو","Forward 10 seconds"))
-            Text(localizedDigits(Studio.clock(s.playbackTime))).font(uiFont(11).monospacedDigit())
-            Slider(value:Binding(get:{min(s.playbackTime,max(1,s.duration))},set:{s.seek($0)}),in:0...max(1,s.duration))
-                .accessibilityLabel(t("موقعیت پخش","Playback position"))
-            Text(localizedDigits(Studio.clock(s.duration))).font(uiFont(11).monospacedDigit()).foregroundStyle(.secondary)
-        }.padding(14).disabled(s.audio==nil || s.duration<=0)
-            .environment(\.layoutDirection,.leftToRight)
+        VStack(spacing:7){
+            HStack(spacing:12){
+                Menu{
+                    ForEach([Float(0.5),0.75,1,1.25,1.5,2],id:\.self){rate in
+                        Button{ s.changeSpeed(rate) }label:{if s.playbackSpeed==rate{Label(String(format:"%.2g×",rate),systemImage:"checkmark")}else{Text(String(format:"%.2g×",rate))}}
+                    }
+                }label:{Text(String(format:"%.2g×",s.playbackSpeed)).font(.system(size:12,weight:.medium))}.fixedSize()
+                Button{s.seek(max(0,s.playbackTime-10))}label:{Image(systemName:"gobackward.10").font(.system(size:17))}.buttonStyle(.plain)
+                Button{s.togglePlayback()}label:{
+                    Image(systemName:s.playing ? "pause.fill":"play.fill").font(.system(size:18,weight:.semibold)).foregroundStyle(.white).frame(width:44,height:44).background(actionColor,in:Circle())
+                }.buttonStyle(.plain).accessibilityLabel(s.playing ? t("توقف پخش","Pause playback"):t("پخش","Play"))
+                Button{s.seek(s.playbackTime+10)}label:{Image(systemName:"goforward.10").font(.system(size:17))}.buttonStyle(.plain)
+                if !s.waveform.isEmpty{
+                    GeometryReader{geo in
+                        let progress=s.duration>0 ? max(0,min(1,s.playbackTime/s.duration)):0
+                        Canvas{ctx,size in
+                            let step=size.width/CGFloat(max(1,s.waveform.count))
+                            for (i,v) in s.waveform.enumerated(){
+                                let h=max(2,CGFloat(v)*size.height*0.88)
+                                let rect=CGRect(x:CGFloat(i)*step,y:(size.height-h)/2,width:max(1,step*0.55),height:h)
+                                ctx.fill(Path(roundedRect:rect,cornerRadius:1),with:.color(Double(i)/Double(s.waveform.count)<=progress ? accent:Color.secondary.opacity(0.55)))
+                            }
+                            let x=size.width*progress
+                            ctx.fill(Path(ellipseIn:CGRect(x:x-4,y:size.height/2-4,width:8,height:8)),with:.color(.white))
+                        }
+                        .contentShape(Rectangle()).gesture(DragGesture(minimumDistance:0).onChanged{value in
+                            s.seek(max(0,min(1,value.location.x/max(1,geo.size.width)))*s.duration)
+                        })
+                        .accessibilityLabel(t("موج صوت و موقعیت پخش","Audio waveform and playback position"))
+                    }.frame(height:38)
+                }else{
+                    Slider(value:Binding(get:{min(s.playbackTime,max(1,s.duration))},set:{s.seek($0)}),in:0...max(1,s.duration)).accessibilityLabel(t("موقعیت پخش","Playback position"))
+                }
+                Button{volumeOpen.toggle()}label:{Image(systemName:s.volume==0 ? "speaker.slash":"speaker.wave.2").font(.system(size:15))}
+                    .buttonStyle(.bordered).help(t("بلندی صدا","Volume"))
+                    .popover(isPresented:$volumeOpen){
+                        HStack{
+                            Button{s.changeVolume(0)}label:{Image(systemName:"speaker.slash")}.buttonStyle(.plain)
+                            Slider(value:Binding(get:{Double(s.volume)},set:{s.changeVolume(Float($0))}),in:0...1)
+                            Button{s.changeVolume(1)}label:{Image(systemName:"speaker.wave.3")}.buttonStyle(.plain)
+                        }.padding(16).frame(width:215)
+                    }
+            }
+            HStack{
+                Text(localizedDigits(Studio.clock(s.playbackTime)))
+                Spacer()
+                if s.waveformLoading{Text(t("در حال ساخت موج صوت","Preparing waveform")).foregroundStyle(.secondary)}
+                Spacer()
+                Text(localizedDigits(Studio.clock(s.duration))).foregroundStyle(.secondary)
+            }.font(uiFont(11).monospacedDigit())
+        }.padding(13).background(surface,in:RoundedRectangle(cornerRadius:15)).overlay(RoundedRectangle(cornerRadius:15).strokeBorder(outline))
+        .disabled(s.audio==nil || s.duration<=0).environment(\.layoutDirection,.leftToRight)
     }
 
     func groupTitle(_ title:String,_ icon:String)->some View {
@@ -1084,49 +1501,230 @@ struct StudioView:View {
             Spacer()
         }
     }
+    func inspectorAction(_ title:String,_ symbol:String,enabled:Bool=true,action:@escaping()->Void)->some View{
+        Button(action:action){
+            HStack(spacing:9){
+                Image(systemName:symbol).frame(width:20).foregroundStyle(.secondary)
+                Text(title).font(uiFont(12,.medium))
+                Spacer()
+            }.padding(10).frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+                .background(surface,in:RoundedRectangle(cornerRadius:8))
+        }.buttonStyle(.plain).disabled(!enabled || s.dialogOpen)
+    }
+    func expandableCard<Content:View>(_ title:String,_ symbol:String,_ subtitle:String,expanded:Binding<Bool>,@ViewBuilder content:()->Content)->some View{
+        VStack(alignment:.leading,spacing:0){
+            Button{withAnimation(.easeInOut(duration:0.16)){expanded.wrappedValue.toggle()}}label:{
+                HStack(spacing:10){
+                    Image(systemName:symbol).font(.system(size:15)).foregroundStyle(.secondary).frame(width:22)
+                    VStack(alignment:.leading,spacing:4){
+                        Text(title).font(uiFont(13,.medium))
+                        Text(subtitle).font(uiFont(11)).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength:0)
+                }.padding(12).frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityValue(expanded.wrappedValue ? t("باز","Expanded"):t("بسته","Collapsed"))
+            if expanded.wrappedValue{
+                VStack(alignment:.leading,spacing:8){content()}.padding(.horizontal,10).padding(.bottom,10)
+            }
+        }.background(raised,in:RoundedRectangle(cornerRadius:11))
+    }
     var inspector:some View{
-        ScrollView{
-            VStack(alignment:.leading,spacing:20){
-                HStack{
-                    Text(t("تنظیمات پردازش","Transcription settings")).font(uiFont(17,.semibold))
-                    Spacer()
-                    Image(systemName:"slider.horizontal.3").foregroundStyle(.secondary)
-                }
-                VStack(alignment:.leading,spacing:10){
-                    groupTitle(t("فایل ورودی","Source"),"waveform")
+        VStack(spacing:14){
+            HStack{
+                Text(t("تنظیمات پردازش","Transcription settings")).font(uiFont(16,.semibold))
+                Spacer()
+                Image(systemName:"slider.horizontal.3").foregroundStyle(.secondary)
+            }
+            ScrollView{
+                VStack(alignment:.leading,spacing:12){
                     importSection
-                }
-                Divider()
-                VStack(alignment:.leading,spacing:10){
-                    groupTitle(t("تشخیص گفتار","Recognition"),"sparkle.magnifyingglass")
                     speechChoice()
                     modelChoice()
-                    Label(s.selectedReady ? t("مدل آماده پردازش است","Model ready for transcription"):s.externalPartial[s.model] ? t("دانلود مدل در جریان است","External download in progress"):t("مدل هنگام شروع قابل دانلود است","Download this model when starting"),systemImage:s.selectedReady ? "checkmark.circle.fill":"arrow.down.circle")
-                        .font(uiFont(12)).foregroundStyle(s.selectedReady ? Color.green:Color.orange)
-                    Button{ s.page = .models }label:{Label(t("مدیریت مدل‌ها","Manage models"),systemImage:"arrow.up.right")}.buttonStyle(.bordered).controlSize(.regular)
-                }
-                Divider()
-                VStack(alignment:.leading,spacing:10){
-                    groupTitle(t("ذخیره خروجی","Output"),"folder")
-                    HStack{ForEach(["TXT","SRT","LOG"],id:\.self){ext in Text(ext).font(.system(size:11,weight:.medium)).padding(.horizontal,7).padding(.vertical,4).background(.quaternary,in:RoundedRectangle(cornerRadius:5))};Spacer()}
-                    Text(s.displayOutputPath).font(.system(size:11)).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle).textSelection(.enabled).environment(\.layoutDirection,.leftToRight)
-                    HStack{
-                        Button(t("تغییر پوشه","Change")){s.pickDestination()}.disabled(s.busy || s.autoStarting)
-                        Button{ s.openFolder() }label:{Label("Finder",systemImage:"arrow.up.right.square")}
-                    }.buttonStyle(.bordered)
-                }
-                if !s.dependenciesReady || !s.volumeReady{
-                    Label(t("وابستگی‌ها یا پوشه مدل در دسترس نیستند.","Dependencies or model folder unavailable."),systemImage:"exclamationmark.triangle").font(uiFont(12)).foregroundStyle(.orange)
-                    Link(t("راهنمای نصب","Installation guide"),destination:Studio.repository)
-                }
-                if s.autoStarting{
-                    Label(t("پس از تایید مدل، تبدیل آغاز می‌شود.","Transcription starts once the model is verified."),systemImage:"arrow.down.circle").font(uiFont(12)).foregroundStyle(.secondary)
-                    Button(t("نمایش دانلود","Show download")){s.page = .models}
-                }
-            }.padding(20)
-        }.frame(maxWidth:.infinity,maxHeight:.infinity)
-        .background(Color(nsColor:.controlBackgroundColor))
+                    Label(s.selectedReady ? t("مدل آماده پردازش است","Model ready"):t("مدل نیاز به دانلود دارد","Model download required"),systemImage:s.selectedReady ? "checkmark.circle.fill":"arrow.down.circle")
+                        .font(uiFont(11)).foregroundStyle(s.selectedReady ? Color.green:Color.orange)
+                    Button{s.page = .models}label:{Label(t("مدیریت مدل‌ها","Manage models"),systemImage:"arrow.up.right")}.buttonStyle(.plain).foregroundStyle(accent).font(uiFont(12))
+                    expandableCard(t("خروجی","Output"),"doc.text","TXT · SRT · LOG",expanded:$outputExpanded){
+                        Text(s.displayOutputPath).font(.system(size:11)).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle).environment(\.layoutDirection,.leftToRight)
+                        inspectorAction(t("تغییر پوشه خروجی","Change output folder"),"folder",enabled:!s.busy && !s.autoStarting){s.pickDestination()}
+                        inspectorAction(t("نمایش در Finder","Show in Finder"),"arrow.up.right.square"){s.openFolder()}
+                    }
+                    expandableCard(t("تنظیمات پیشرفته","Advanced settings"),"gearshape",t("فایل‌ها و پروژه‌ها","Files and projects"),expanded:$advancedExpanded){
+                        inspectorAction(t("باز کردن فایل صوتی","Open media"),"waveform",enabled:!s.busy && !s.autoStarting){s.pickAudio()}
+                        inspectorAction(t("باز کردن پروژه","Open project"),"folder",enabled:!s.busy && !s.autoStarting){s.openProject()}
+                        inspectorAction(t("ذخیره پروژه","Save project"),"square.and.arrow.down",enabled:s.audio != nil){s.saveProjectManually()}
+                    }
+                    if s.canResume{
+                        VStack(alignment:.leading,spacing:6){
+                            Label(t("ادامه پروژه","Resume project"),systemImage:"clock.arrow.circlepath").font(uiFont(12,.medium))
+                            Text(t("آخرین نقطه ذخیره‌شده: ","Saved checkpoint: ")+localizedDigits(Studio.clock(s.checkpoint))).font(uiFont(12)).foregroundStyle(.secondary)
+                        }.padding(12).frame(maxWidth:.infinity,alignment:.leading).background(raised,in:RoundedRectangle(cornerRadius:10))
+                    }
+                    if !s.dependenciesReady || !s.volumeReady{
+                        Label(t("وابستگی‌ها یا پوشه مدل در دسترس نیستند.","Dependencies or model folder unavailable."),systemImage:"exclamationmark.triangle").font(uiFont(11)).foregroundStyle(.orange)
+                        Link(t("راهنمای نصب","Installation guide"),destination:Studio.repository)
+                    }
+                    if s.autoStarting{Button(t("نمایش دانلود","Show download")){s.page = .models}}
+                }.frame(maxWidth:.infinity,alignment:.leading)
+            }
+            primaryAction
+            Button{s.restartFromBeginning()}label:{
+                Label(t("شروع از ابتدا","Start from beginning"),systemImage:"arrow.counterclockwise").font(uiFont(13,.medium))
+                    .frame(maxWidth:.infinity).padding(.vertical,11).background(raised,in:RoundedRectangle(cornerRadius:10))
+            }.buttonStyle(.plain).disabled(s.busy || s.autoStarting || s.audio==nil)
+        }.padding(16).background(surface,in:RoundedRectangle(cornerRadius:17)).overlay(RoundedRectangle(cornerRadius:17).strokeBorder(outline))
+        .padding(.vertical,18).padding(.trailing,10)
     }
+
+    func percent(_ value:Double?)->String{
+        guard let value=value,value.isFinite else{return "—"}
+        return localizedDigits(String(format:"%.1f",value))+"%"
+    }
+    func memoryLabel(_ value:Double?)->String{
+        guard let value=value,value.isFinite,value>=0 else{return "—"}
+        return prettyBytes(Int64(value))
+    }
+    func thermalLabel(_ state:ProcessInfo.ThermalState)->String{
+        switch state{
+        case .nominal:return t("عادی","Normal")
+        case .fair:return t("گرم","Fair")
+        case .serious:return t("فشار حرارتی بالا","Serious")
+        case .critical:return t("بحرانی","Critical")
+        @unknown default:return t("نامشخص","Unknown")
+        }
+    }
+    var thermalColor:Color{
+        switch monitor.current.thermal{
+        case .nominal:return .secondary
+        case .fair:return .orange
+        case .serious,.critical:return .red
+        @unknown default:return .secondary
+        }
+    }
+    var monitorWidget:some View{
+        Button{s.page = .monitor}label:{
+            VStack(alignment:.leading,spacing:9){
+                HStack(spacing:5){
+                    Image(systemName:"chart.line.uptrend.xyaxis").font(.system(size:12))
+                    Text(t("مانیتورینگ","Monitoring")).font(uiFont(11,.semibold)).lineLimit(1)
+                    Spacer(minLength:0)
+                    Image(systemName:"chevron.forward").font(.system(size:9,weight:.semibold))
+                }.foregroundStyle(s.page == .monitor ? accent:Color.primary)
+                HStack{
+                    Text("CPU").font(.system(size:10,weight:.medium)).foregroundStyle(.secondary)
+                    Spacer(minLength:3)
+                    Text(percent(monitor.current.appCPU.map{$0/Double(monitor.cores)})).font(uiFont(12,.medium)).monospacedDigit()
+                }
+                monitorSparkline(monitor.history.map{$0.appCPU.map{$0/Double(monitor.cores)}},height:25,color:accent)
+                HStack{
+                    Text("RAM").font(.system(size:10,weight:.medium)).foregroundStyle(.secondary)
+                    Spacer(minLength:3)
+                    Text(memoryLabel(monitor.current.appRAM)).font(uiFont(11,.medium)).lineLimit(1).minimumScaleFactor(0.75)
+                }
+                HStack(spacing:4){
+                    Image(systemName:"thermometer.medium").foregroundStyle(thermalColor)
+                    Text(thermalLabel(monitor.current.thermal)).font(uiFont(10)).foregroundStyle(thermalColor).lineLimit(1)
+                }
+            }.padding(10).frame(maxWidth:.infinity,alignment:.leading)
+                .background(raised,in:RoundedRectangle(cornerRadius:10))
+                .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(s.page == .monitor ? accent.opacity(0.6):outline))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+        .help(t("مشاهده مصرف سخت‌افزاری برنامه","Open hardware monitoring"))
+        .accessibilityLabel(t("مانیتورینگ سخت‌افزاری برنامه","App hardware monitoring"))
+    }
+    func monitorSparkline(_ values:[Double?],height:CGFloat,color:Color)->some View{
+        Canvas{ctx,size in
+            var grid=Path()
+            for fraction in [0.0,0.5,1.0]{
+                let y=CGFloat(fraction)*size.height
+                grid.move(to:CGPoint(x:0,y:y));grid.addLine(to:CGPoint(x:size.width,y:y))
+            }
+            ctx.stroke(grid,with:.color(Color.secondary.opacity(0.14)),lineWidth:1)
+            var path=Path(),started=false
+            for (i,item) in values.enumerated(){
+                guard let v=item,v.isFinite else{started=false;continue}
+                let x=size.width*CGFloat(i)/CGFloat(max(1,values.count-1))
+                let y=size.height*(1-CGFloat(max(0,min(100,v)))/100)
+                if started{path.addLine(to:CGPoint(x:x,y:y))}else{path.move(to:CGPoint(x:x,y:y));started=true}
+            }
+            ctx.stroke(path,with:.color(color),style:StrokeStyle(lineWidth:1.6,lineCap:.round,lineJoin:.round))
+        }.frame(height:height).environment(\.layoutDirection,.leftToRight)
+        .accessibilityHidden(true)
+    }
+    func monitorCard(_ title:String,_ value:String,_ note:String,_ symbol:String,series:[Double?]=[])->some View{
+        VStack(alignment:.leading,spacing:12){
+            Label(title,systemImage:symbol).font(uiFont(13,.medium)).foregroundStyle(.secondary)
+            Text(value).font(uiFont(28,.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+            Text(note).font(uiFont(11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            if !series.isEmpty{monitorSparkline(series,height:40,color:accent)}
+        }.padding(17).frame(maxWidth:.infinity,minHeight:190,maxHeight:190,alignment:.topLeading)
+            .background(surface,in:RoundedRectangle(cornerRadius:13))
+            .overlay(RoundedRectangle(cornerRadius:13).strokeBorder(outline))
+    }
+    var monitoring:some View{
+        let v=monitor.current
+        let appSeries=monitor.history.map{$0.appCPU.map{$0/Double(monitor.cores)}}
+        let sysSeries=monitor.history.map{$0.systemCPU}
+        let ramSeries=monitor.history.map{snapshot in snapshot.memoryUsed.map{100*$0/max(1,snapshot.memoryTotal)}}
+        return ScrollView{
+            VStack(alignment:.leading,spacing:22){
+                pageHeader(t("مانیتورینگ سیستم","System monitoring"),t("نمای زنده مصرف منابع مک و Whisper Local","Live resource usage of your Mac and Whisper Local"),"chart.line.uptrend.xyaxis")
+                HStack{
+                    Label(s.busy ? t("در حال رونویسی","Transcribing"):s.downloadBusy ? t("در حال دانلود مدل","Downloading model"):t("آماده‌به‌کار","Idle"),systemImage:"waveform").font(uiFont(13,.medium))
+                    Spacer()
+                    Text(t("به‌روزرسانی هر ۳ ثانیه","Updates every 3 seconds")).font(uiFont(11)).foregroundStyle(.secondary)
+                    if !monitor.history.isEmpty{Circle().fill(accent).frame(width:7,height:7)}
+                }.padding(13).background(surface,in:RoundedRectangle(cornerRadius:10))
+                groupTitle(t("مصرف Whisper Local","Whisper Local usage"),"waveform")
+                LazyVGrid(columns:[GridItem(.adaptive(minimum:220),spacing:12)],spacing:12){
+                    monitorCard(t("CPU برنامه","App CPU"),percent(v.appCPU.map{$0/Double(monitor.cores)}),t("از ظرفیت کل پردازنده؛ مجموع هسته‌ها: ","Total CPU capacity; per-core sum: ")+percent(v.appCPU),"cpu",series:appSeries)
+                    monitorCard(t("حافظه برنامه","App memory"),memoryLabel(v.appRAM),t("مجموع RSS برنامه و پردازش‌های فرزند؛ ممکن است حافظه مشترک دوباره شمرده شود.","Sum of app and child RSS; shared memory may be counted more than once."),"memorychip")
+                    monitorCard(t("پردازش‌های فعال","Active processes"),v.processSampleOK ? localizedDigits(String(v.processes.count)):"—",t("رابط برنامه، موتور Whisper و ابزارهای وابسته","Interface, Whisper engine and helper processes"),"square.stack.3d.up")
+                }
+                groupTitle(t("مصرف کل سیستم","Mac system usage"),"desktopcomputer")
+                LazyVGrid(columns:[GridItem(.adaptive(minimum:220),spacing:12)],spacing:12){
+                    monitorCard(t("CPU سیستم","System CPU"),percent(v.systemCPU),localizedDigits(String(monitor.cores))+t(" هسته منطقی فعال"," active logical cores"),"cpu",series:sysSeries)
+                    monitorCard(t("حافظه سیستم","System memory"),memoryLabel(v.memoryUsed),t("برآورد حافظه مصرفی از ","Estimated used out of ")+memoryLabel(v.memoryTotal),"memorychip",series:ramSeries)
+                    monitorCard("Swap",memoryLabel(v.swapUsed),t("حافظه مجازی استفاده‌شده در کل سیستم","System-wide virtual memory in use"),"arrow.left.arrow.right")
+                    monitorCard(t("فضای آزاد دیسک","Disk free"),memoryLabel(v.diskFree),t("فضای قابل دسترس در دیسک خانگی مک","Available capacity on Mac home volume"),"internaldrive")
+                    monitorCard(t("وضعیت حرارتی","Thermal state"),monitor.history.isEmpty ? "—":thermalLabel(v.thermal),t("وضعیت فشار حرارتی گزارش‌شده توسط macOS؛ نه دمای سنسور","macOS thermal pressure, not a sensor temperature"),"thermometer.medium")
+                    monitorCard(t("حالت کم‌مصرف","Low Power Mode"),monitor.history.isEmpty ? "—":v.lowPower ? t("فعال","On"):t("غیرفعال","Off"),t("تنظیم انرژی سیستم","System energy setting"),"battery.75")
+                }
+                Panel{
+                    VStack(alignment:.leading,spacing:12){
+                        groupTitle(t("جزئیات پردازش‌های برنامه","App process details"),"list.bullet.rectangle")
+                        HStack{
+                            Text(t("پردازش","Process")).frame(maxWidth:.infinity,alignment:.leading)
+                            Text("PID").frame(width:65,alignment:.trailing)
+                            Text("CPU").frame(width:75,alignment:.trailing)
+                            Text("RSS").frame(width:95,alignment:.trailing)
+                        }.font(uiFont(11,.medium)).foregroundStyle(.secondary)
+                        Divider()
+                        if v.processes.isEmpty{Text(t("در انتظار نمونه معتبر","Waiting for a valid sample")).font(uiFont(12)).foregroundStyle(.secondary)}
+                        ForEach(v.processes){row in
+                            HStack{
+                                Text(row.name).font(.system(size:12,weight:.medium)).lineLimit(1).frame(maxWidth:.infinity,alignment:.leading)
+                                Text(localizedDigits(String(row.id))).frame(width:65,alignment:.trailing)
+                                Text(percent(row.cpu)).frame(width:75,alignment:.trailing)
+                                Text(memoryLabel(row.rss)).frame(width:95,alignment:.trailing)
+                            }.font(uiFont(12)).monospacedDigit()
+                            Divider()
+                        }
+                        Text(t("در این جدول ۱۰۰٪ CPU معادل یک هسته است و مجموع می‌تواند بیشتر از ۱۰۰٪ باشد. درصد کارت برنامه نسبت به ظرفیت همه هسته‌ها محاسبه می‌شود.","In this table 100% CPU equals one core. The app card normalizes the total to all active cores.")).font(uiFont(11)).foregroundStyle(.secondary)
+                    }
+                }
+                Panel{
+                    VStack(alignment:.leading,spacing:9){
+                        groupTitle(t("شتاب‌دهی و انرژی","Acceleration & energy"),"bolt")
+                        Label("Apple Silicon · Metal",systemImage:"cpu").font(uiFont(13,.medium))
+                        Text(t("موتور برای Metal پیکربندی شده است؛ این نشان‌دهنده اندازه‌گیری درصد GPU نیست. توان مصرفی بر حسب وات، درصد GPU و دمای دقیق تراشه در این نسخه اندازه‌گیری نمی‌شوند.","The engine is configured for Metal; this is not a GPU utilization measurement. Power in watts, GPU utilization and exact chip temperature are not measured in this version.")).font(uiFont(12)).foregroundStyle(.secondary)
+                        Text(t("نمودارها ۴۰ نمونه اخیر را نشان می‌دهند. پایش روی مک و بدون ارسال اطلاعات به سرور انجام می‌شود.","Charts show the latest 40 samples. Monitoring stays on this Mac; no telemetry is sent.")).font(uiFont(11)).foregroundStyle(.secondary)
+                    }
+                }
+            }.padding(pageInset).frame(maxWidth:pageContentWidth,alignment:.leading).frame(maxWidth:.infinity,alignment:.top)
+        }.background(base)
+    }
+
     var management:some View{
         ScrollView{
             VStack(alignment:.leading,spacing:22){
@@ -1152,8 +1750,8 @@ struct StudioView:View {
                         }.buttonStyle(.bordered)
                     }
                 }
-            }.padding(26).frame(maxWidth:850,alignment:.leading).frame(maxWidth:.infinity,alignment:.top)
-        }.background(Color(nsColor:.windowBackgroundColor))
+            }.padding(pageInset).frame(maxWidth:pageContentWidth,alignment:.leading).frame(maxWidth:.infinity,alignment:.top)
+        }.background(base)
     }
     func modelRow(_ i:Int)->some View{
         let headlines=[t("سبک و سریع","Lightweight"),t("تعادل سرعت و دقت","Balanced"),t("بیشترین دقت","Highest accuracy")]
@@ -1225,7 +1823,7 @@ struct StudioView:View {
                 Panel{
                     VStack(alignment:.leading,spacing:12){
                         groupTitle(t("اطلاعات محصول","Product information"),"info.circle")
-                        LabeledContent(t("نسخه برنامه","Version")){Text(localizedDigits("1.7.0")+" · Apple Silicon").font(uiFont(13))}
+                        LabeledContent(t("نسخه برنامه","Version")){Text(localizedDigits("2.3.0")+" · Apple Silicon").font(uiFont(13))}
                         Divider()
                         LabeledContent(t("توسعه‌دهنده","Developer")){Link("imoein.com",destination:URL(string:"https://imoein.com")!)}
                         LabeledContent(t("وب‌سایت محصول","Product website")){Link("whisper.imoein.com",destination:Studio.website)}
@@ -1234,8 +1832,8 @@ struct StudioView:View {
                         Button{ s.page = .about }label:{Label(t("درباره محصول","About the product"),systemImage:"arrow.up.right")}.buttonStyle(.bordered)
                     }
                 }
-            }.padding(26).frame(maxWidth:760,alignment:.leading).frame(maxWidth:.infinity,alignment:.top)
-        }.background(Color(nsColor:.windowBackgroundColor))
+            }.padding(pageInset).frame(maxWidth:pageContentWidth,alignment:.leading).frame(maxWidth:.infinity,alignment:.top)
+        }.background(base)
     }
     func folderRow(_ title:String,_ path:String,_ enabled:Bool,_ action:@escaping()->Void)->some View{
         Button(action:action){
@@ -1258,7 +1856,7 @@ struct StudioView:View {
                     VStack(alignment:.leading,spacing:6){
                         Text("Whisper Local").font(.system(size:32,weight:.semibold))
                         Text(t("صدای شما، متن شما، دستگاه شما.","Your voice. Your text. Your device.")).font(uiFont(18,.medium))
-                        Text(t("نسخه ","Version ")+localizedDigits("1.7.0")+" · Apple Silicon · Public Preview").font(uiFont(12)).foregroundStyle(.secondary)
+                        Text(t("نسخه ","Version ")+localizedDigits("2.3.0")+" · Apple Silicon").font(uiFont(12)).foregroundStyle(.secondary)
                     }
                     Spacer()
                 }.padding(.vertical,10)
@@ -1278,62 +1876,37 @@ struct StudioView:View {
                         Text(t("محصولی مستقل از imoein.com","An independent product by imoein.com")).font(uiFont(14,.medium))
                         Link("imoein.com",destination:URL(string:"https://imoein.com")!)
                         Link("whisper.imoein.com",destination:Studio.website)
-                        Link(t("سورس عمومی، انتشارها و گزارش مشکلات","Public source, releases and issue tracker"),destination:Studio.repository)
+                        Link(t("سورس عمومی پروژه","Public source code"),destination:Studio.repository)
+                        Link(t("دانلود نسخه‌ها","Download releases"),destination:Studio.repository.appendingPathComponent("releases"))
+                        Link(t("ارسال بازخورد و گزارش مشکل","Send feedback or report an issue"),destination:Studio.repository.appendingPathComponent("issues"))
                     }
                 }
                 Panel{
                     VStack(alignment:.leading,spacing:10){
                         groupTitle(t("مجوز و وضعیت انتشار","License & release status"),"doc.text")
                         Text("Apache License 2.0").font(.system(size:15,weight:.semibold))
-                        Text(t("موتور Whisper.cpp با مجوز MIT و فونت وزیرمتن با مجوز OFL منتشر شده‌اند. نسخه فعلی پیش‌نمایش عمومی است و هنوز تایید Notarization اپل ندارد.","Whisper.cpp is MIT-licensed and Vazirmatn is OFL-licensed. This public preview is not yet notarized by Apple.")).font(uiFont(12)).foregroundStyle(.secondary)
+                        Text(t("موتور Whisper.cpp با مجوز MIT و فونت وزیرمتن با مجوز OFL منتشر شده‌اند. برنامه از طریق GitHub به صورت عمومی در دسترس است. فایل نصب هنوز تایید Notarization اپل ندارد.","Whisper.cpp is MIT-licensed and Vazirmatn is OFL-licensed. The app is publicly available on GitHub. The installer is not yet notarized by Apple.")).font(uiFont(12)).foregroundStyle(.secondary)
                     }
                 }
-            }.padding(30).frame(maxWidth:820,alignment:.leading).frame(maxWidth:.infinity,alignment:.top)
-        }.background(Color(nsColor:.windowBackgroundColor))
+            }.padding(pageInset).frame(maxWidth:pageContentWidth,alignment:.leading).frame(maxWidth:.infinity,alignment:.top)
+        }.background(base)
     }
 
 }
-final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolbarDelegate,NSToolbarItemValidation{
+final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
     let studio=Studio()
     var window:NSWindow!
     var toolbarObserver:AnyCancellable?
     var brandAccessory:NSTitlebarAccessoryViewController?
-    let sidebarID=NSToolbarItem.Identifier("toggleSidebar")
-    let openID=NSToolbarItem.Identifier("openMedia")
-    let copyID=NSToolbarItem.Identifier("copyTranscript")
-    let modelsID=NSToolbarItem.Identifier("manageModels")
-    let aboutID=NSToolbarItem.Identifier("about")
-    @objc func toggleSidebar(){studio.sidebarVisible.toggle()}
     @objc func toggleInspector(){studio.inspectorVisible.toggle()}
+    @objc func showMonitoring(){studio.page = .monitor}
     @objc func openMedia(){studio.pickAudio()}
     @objc func openProject(){studio.openProject()}
-    @objc func saveProject(){_=studio.saveProject()}
+    @objc func saveProject(){studio.saveProjectManually()}
     @objc func restartTranscript(){studio.restartFromBeginning()}
     @objc func copyText(){studio.copyTranscript()}
     @objc func manageModels(){studio.page = .models}
     @objc func showInfo(){studio.page = .about}
-    func toolbarAllowedItemIdentifiers(_ toolbar:NSToolbar)->[NSToolbarItem.Identifier]{[sidebarID,openID,copyID,modelsID,aboutID,.flexibleSpace,.space]}
-    func toolbarDefaultItemIdentifiers(_ toolbar:NSToolbar)->[NSToolbarItem.Identifier]{[openID,.flexibleSpace,modelsID,copyID,aboutID,sidebarID]}
-    func toolbar(_ toolbar:NSToolbar,itemForItemIdentifier id:NSToolbarItem.Identifier,willBeInsertedIntoToolbar flag:Bool)->NSToolbarItem?{
-        let item=NSToolbarItem(itemIdentifier:id)
-        var icon:String;var label:String;var action:Selector
-        switch id{
-        case sidebarID:icon=studio.fa ? "sidebar.right":"sidebar.left";label=studio.tr("نمایش یا پنهان کردن سایدبار","Toggle sidebar");action=#selector(toggleSidebar)
-        case openID:icon="folder";label=studio.tr("باز کردن فایل","Open media");action=#selector(openMedia)
-        case copyID:icon="doc.on.doc";label=studio.tr("کپی متن","Copy transcript");action=#selector(copyText)
-        case modelsID:icon="cpu";label=studio.tr("مدل‌ها","Models");action=#selector(manageModels)
-        case aboutID:icon="info.circle";label=studio.tr("درباره","About");action=#selector(showInfo)
-        default:return nil
-        }
-        item.label=label;item.paletteLabel=label;item.toolTip=label;item.image=NSImage(systemSymbolName:icon,accessibilityDescription:label)
-        item.target=self;item.action=action
-        return item
-    }
-    func validateToolbarItem(_ item:NSToolbarItem)->Bool{
-        if item.itemIdentifier==openID{return !studio.busy && !studio.autoStarting}
-        if item.itemIdentifier==copyID{return !studio.completed.isEmpty}
-        return true
-    }
     func installBrand(){
         if let old=brandAccessory,let index=window.titlebarAccessoryViewControllers.firstIndex(where:{$0 === old}){window.removeTitlebarAccessoryViewController(at:index)}
         let vc=NSTitlebarAccessoryViewController()
@@ -1356,30 +1929,24 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
         window.titleVisibility = .hidden
         window.addTitlebarAccessoryViewController(vc);brandAccessory=vc
     }
-    func installToolbar(){
-        let bar=NSToolbar(identifier:"WhisperLocalToolbar.v2")
-        bar.delegate=self;bar.allowsUserCustomization=true;bar.autosavesConfiguration=true;bar.displayMode = .iconOnly
-        window.toolbar=bar;window.toolbarStyle = .unified
-    }
     func installMenu(){
         let main=NSMenu()
-        let appItem=NSMenuItem();main.addItem(appItem);let appMenu=NSMenu()
+        let appItem=NSMenuItem(title:"Whisper Local",action:nil,keyEquivalent:"");main.addItem(appItem);let appMenu=NSMenu(title:"Whisper Local")
         appMenu.addItem(withTitle:studio.tr("درباره Whisper Local","About Whisper Local"),action:#selector(showInfo),keyEquivalent:"").target=self
         appMenu.addItem(.separator());appMenu.addItem(withTitle:studio.tr("خروج از Whisper Local","Quit Whisper Local"),action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q");appItem.submenu=appMenu
-        let fileItem=NSMenuItem();main.addItem(fileItem);let fileMenu=NSMenu(title:studio.tr("فایل","File"))
+        let fileItem=NSMenuItem(title:studio.tr("فایل","File"),action:nil,keyEquivalent:"");main.addItem(fileItem);let fileMenu=NSMenu(title:studio.tr("فایل","File"))
         fileMenu.addItem(withTitle:studio.tr("باز کردن فایل","Open media"),action:#selector(openMedia),keyEquivalent:"o").target=self
         fileMenu.addItem(withTitle:studio.tr("باز کردن پروژه","Open project"),action:#selector(openProject),keyEquivalent:"").target=self
         fileMenu.addItem(withTitle:studio.tr("ذخیره پروژه","Save project"),action:#selector(saveProject),keyEquivalent:"s").target=self
         fileMenu.addItem(withTitle:studio.tr("شروع تبدیل از ابتدا","Transcribe from beginning"),action:#selector(restartTranscript),keyEquivalent:"").target=self
         fileMenu.addItem(withTitle:studio.tr("بستن پنجره","Close Window"),action:#selector(NSWindow.performClose(_:)),keyEquivalent:"w");fileItem.submenu=fileMenu
-        let editItem=NSMenuItem();main.addItem(editItem);let editMenu=NSMenu(title:studio.tr("ویرایش","Edit"))
+        let editItem=NSMenuItem(title:studio.tr("ویرایش","Edit"),action:nil,keyEquivalent:"");main.addItem(editItem);let editMenu=NSMenu(title:studio.tr("ویرایش","Edit"))
         for (title,action,key) in [(studio.tr("برش","Cut"),#selector(NSText.cut(_:)),"x"),(studio.tr("کپی","Copy"),#selector(NSText.copy(_:)),"c"),(studio.tr("چسباندن","Paste"),#selector(NSText.paste(_:)),"v"),(studio.tr("انتخاب همه","Select All"),#selector(NSText.selectAll(_:)),"a")]{editMenu.addItem(withTitle:title,action:action,keyEquivalent:key)}
         editItem.submenu=editMenu
-        let viewItem=NSMenuItem();main.addItem(viewItem);let viewMenu=NSMenu(title:studio.tr("نمایش","View"))
-        let sidebarItem=viewMenu.addItem(withTitle:studio.tr("نمایش یا پنهان کردن سایدبار","Toggle Sidebar"),action:#selector(toggleSidebar),keyEquivalent:"s")
-        sidebarItem.target=self;sidebarItem.keyEquivalentModifierMask=[.command,.option]
+        let viewItem=NSMenuItem(title:studio.tr("نمایش","View"),action:nil,keyEquivalent:"");main.addItem(viewItem);let viewMenu=NSMenu(title:studio.tr("نمایش","View"))
         let inspectorItem=viewMenu.addItem(withTitle:studio.tr("نمایش یا پنهان کردن تنظیمات","Toggle Inspector"),action:#selector(toggleInspector),keyEquivalent:"i")
         inspectorItem.target=self;inspectorItem.keyEquivalentModifierMask=[.command,.option]
+        viewMenu.addItem(.separator());viewMenu.addItem(withTitle:studio.tr("مانیتورینگ سیستم","System Monitoring"),action:#selector(showMonitoring),keyEquivalent:"").target=self
         viewItem.submenu=viewMenu;NSApp.mainMenu=main
     }
     func applicationDidFinishLaunching(_ notification:Notification){
@@ -1390,21 +1957,24 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
         }
         let loaded=["Regular","Medium","SemiBold"].allSatisfy{NSFont(name:"Vazirmatn-"+$0,size:14) != nil}
         try? (loaded ? "Vazirmatn: all 3 weights loaded" : "Vazirmatn: registration incomplete").write(toFile:Studio.root+"/font-status.txt",atomically:true,encoding:.utf8)
-        window=NSWindow(contentRect:NSRect(x:0,y:0,width:1180,height:790),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+        window=NSWindow(contentRect:NSRect(x:0,y:0,width:1380,height:860),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         window.title="Whisper Local";window.minSize=NSSize(width:800,height:620)
         window.isReleasedWhenClosed=false;window.delegate=self
         window.contentView=NSHostingView(rootView:StudioView(s:studio))
-        installToolbar();installMenu();installBrand()
-        toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installToolbar();self?.installBrand()}}
+        window.toolbar=nil;installMenu();installBrand()
+        toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
         window.center();window.makeKeyAndOrderFront(nil);window.makeFirstResponder(nil);NSApp.activate(ignoringOtherApps:true)
         if studio.captureMode,let i=CommandLine.arguments.firstIndex(of:"--capture-ui"),CommandLine.arguments.count>i+1{
             let folder=URL(fileURLWithPath:CommandLine.arguments[i+1],isDirectory:true)
             try? FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
-            window.setContentSize(NSSize(width:1180,height:790))
+            window.setContentSize(NSSize(width:1380,height:860))
             window.appearance=NSAppearance(named:CommandLine.arguments.contains("--capture-dark") ? .darkAqua:.aqua)
             studio.fa=true;studio.speechLanguage="fa";studio.model=1
+            if CommandLine.arguments.contains("--test-dialogs"){
+                testDialogs(folder,phase:0,remaining:30);return
+            }
             if CommandLine.arguments.contains("--capture-layout"){
-                let cases=[(true,true),(false,true),(false,false),(true,false),(true,true)]
+                let cases=[(true,true),(true,false),(true,true)]
                 let sequence=[true,false].flatMap{fa in [1180.0,800.0].flatMap{width in cases.map{(fa,width,$0.0,$0.1)}}}
                 captureLayouts(folder,sequence,0)
                 return
@@ -1413,8 +1983,10 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
                 studio.model=0;studio.speechLanguage="auto"
                 studio.destination=folder.appendingPathComponent("test-output")
                 studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[m+1]))
-                studio.run()
-                waitToCapture(folder,remaining:90)
+                if CommandLine.arguments.contains("--test-resume-integration"){
+                    studio.start="00:00:02";studio.speechLanguage="en"
+                    studio.run();testResume(folder,phase:0,remaining:180,old:nil,first:[],editedID:nil)
+                }else{studio.run();waitToCapture(folder,remaining:90)}
             }else{
                 waitToCapture(folder,remaining:0)
             }
@@ -1423,12 +1995,79 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
     func captureLayouts(_ folder:URL,_ sequence:[(Bool,Double,Bool,Bool)],_ index:Int){
         guard index<sequence.count else{NSApp.terminate(nil);return}
         let (fa,width,side,inspector)=sequence[index]
-        studio.fa=fa;studio.sidebarVisible=side;studio.inspectorVisible=inspector
+        studio.fa=fa;studio.inspectorVisible=inspector
         window.setContentSize(NSSize(width:width,height:720))
         DispatchQueue.main.asyncAfter(deadline:.now()+0.65){
             let name="layout-\(fa ? "fa":"en")-\(Int(width))-\(index)-\(side ? "side":"no-side")-\(inspector ? "inspector":"no-inspector").png"
             self.capture(folder.appendingPathComponent(name))
             self.captureLayouts(folder,sequence,index+1)
+        }
+    }
+    func testDialogs(_ folder:URL,phase:Int,remaining:Int){
+        func report(_ result:String){try? result.write(to:folder.appendingPathComponent("dialogs-test.txt"),atomically:true,encoding:.utf8)}
+        if phase==0{
+            studio.pickAudio()
+        }else if phase==1{
+            studio.openProject()
+        }else if phase==2{
+            guard studio.duration>0 else{
+                guard remaining>0 else{report("FAIL media duration");NSApp.terminate(nil);return}
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.3){self.testDialogs(folder,phase:phase,remaining:remaining-1)};return
+            }
+            studio.saveProjectManually()
+        }else{
+            report("PASS: native open media, open project and Save As sheets appeared and cancelled correctly")
+            capture(folder.appendingPathComponent("dialogs-workspace.png"));NSApp.terminate(nil);return
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.7){
+            guard self.studio.dialogOpen,let sheet=self.window.attachedSheet as? NSSavePanel else{report("FAIL sheet phase \(phase)");NSApp.terminate(nil);return}
+            self.capture(folder.appendingPathComponent("sheet-\(phase).png"))
+            sheet.cancel(nil)
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                guard !self.studio.dialogOpen else{report("FAIL sheet cancellation");NSApp.terminate(nil);return}
+                if phase==1{
+                    if let m=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>m+1{self.studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[m+1]))}
+                }
+                self.testDialogs(folder,phase:phase+1,remaining:30)
+            }
+        }
+    }
+    func testResume(_ folder:URL,phase:Int,remaining:Int,old:URL?,first:[LiveSegment],editedID:String?){
+        func report(_ message:String){
+            try? message.write(to:folder.appendingPathComponent("resume-test.txt"),atomically:true,encoding:.utf8)
+        }
+        if studio.busy{
+            guard remaining>0 else{studio.stop();report("FAIL timeout");return}
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.5){self.testResume(folder,phase:phase,remaining:remaining-1,old:old,first:first,editedID:editedID)}
+            return
+        }
+        if phase==0{
+            guard studio.state == .stopped,abs(studio.checkpoint-62)<0.01,let url=studio.projectURL,let seg=studio.completed.first else{report("FAIL initial checkpoint: "+String(studio.checkpoint));NSApp.terminate(nil);return}
+            studio.edit(seg,"[edited] "+seg.text)
+            let segments=studio.completed
+            guard studio.saveProject(),studio.loadProject(url),studio.canResume,studio.edits[seg.id]=="[edited] "+seg.text else{report("FAIL save/reopen");NSApp.terminate(nil);return}
+            report("PASS stopped at 62 seconds, saved and reopened with edits; resuming")
+            capture(folder.appendingPathComponent("resume-checkpoint.png"))
+            guard studio.resumeTranscription() else{report("FAIL resume start");return}
+            testResume(folder,phase:1,remaining:180,old:url,first:segments,editedID:seg.id)
+        }else if phase==1{
+            guard studio.state == .done,studio.projectURL==old,abs(studio.processed-studio.sourceLength)<0.02,
+                Array(studio.completed.prefix(first.count))==first,studio.completed.count>first.count,
+                Set(studio.completed.map(\.id)).count==studio.completed.count,
+                studio.completed.dropFirst(first.count).allSatisfy({$0.start>=62-0.01}),
+                editedID.flatMap({studio.edits[$0]}) != nil else{report("FAIL resumed output: "+String(studio.processed));NSApp.terminate(nil);return}
+            report("PASS resume: old segments and edits retained, unique IDs, full duration; testing restart")
+            capture(folder.appendingPathComponent("resume-complete.png"))
+            studio.restartFromBeginning()
+            guard studio.busy,studio.jobStart==0 else{report("FAIL restart start");return}
+            testResume(folder,phase:2,remaining:180,old:old,first:first,editedID:editedID)
+        }else{
+            guard studio.state == .done,studio.jobStart==0,studio.projectURL != old,let old=old,
+                let saved=try? JSONDecoder().decode(TranscriptProject.self,from:Data(contentsOf:old)),
+                saved.finished==true,editedID.flatMap({saved.edits[$0]}) != nil,studio.edits.isEmpty else{report("FAIL restart preservation");NSApp.terminate(nil);return}
+            report("PASS: actual stop at 62s; project saved and reopened; resumed at exact checkpoint; prior text and edits preserved; unique segment IDs; restart at zero created separate project and preserved old project")
+            capture(folder.appendingPathComponent("restart-complete.png"))
+            NSApp.terminate(nil)
         }
     }
     func waitToCapture(_ folder:URL,remaining:Int){
@@ -1456,7 +2095,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
                 let didPlay=self.studio.playing || self.studio.playbackTime>seg.start+0.05
                 DispatchQueue.main.asyncAfter(deadline:.now()+max(2,seg.end-seg.start+1)){
                     let stopped = !self.studio.playing && self.studio.activeSegmentID==nil
-                    let status="project roundtrip: PASS; edited export: PASS; playback started: \(didPlay); segment stopped: \(stopped)"
+                    let status="project roundtrip: PASS; edited export: PASS; playback started: \(didPlay); segment stopped: \(stopped); waveform bins: \(self.studio.waveform.count)"
                     try? status.write(to:folder.appendingPathComponent("editor-test.txt"),atomically:true,encoding:.utf8)
                     self.studio.editingID=nil
                     self.studio.fa=false
@@ -1484,11 +2123,25 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
                         self.studio.page = .about
                         DispatchQueue.main.asyncAfter(deadline:.now()+1.5){
                             self.capture(folder.appendingPathComponent("whisper-about-fa.png"))
-                            NSApp.terminate(nil)
+                            self.studio.page = .monitor
+                            DispatchQueue.main.asyncAfter(deadline:.now()+3.5){
+                                self.capture(folder.appendingPathComponent("whisper-monitor-fa.png"))
+                                self.studio.fa=false
+                                self.capturePagesEN(folder,index:0)
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+    func capturePagesEN(_ folder:URL,index:Int){
+        let pages:[(WorkspacePage,String)]=[(.models,"models"),(.settings,"settings"),(.about,"about"),(.monitor,"monitor")]
+        guard index<pages.count else{NSApp.terminate(nil);return}
+        studio.page=pages[index].0
+        DispatchQueue.main.asyncAfter(deadline:.now()+1.2){
+            self.capture(folder.appendingPathComponent("whisper-"+pages[index].1+"-en.png"))
+            self.capturePagesEN(folder,index:index+1)
         }
     }
     func capture(_ url:URL){
@@ -1505,6 +2158,17 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
         if studio.busy || studio.downloadBusy{return .terminateCancel};return studio.saveProject() ? .terminateNow:.terminateCancel
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool{true}
+}
+if CommandLine.arguments.contains("--test-monitor"){
+    let rows=ResourceMonitor.parseProcesses("1 0 0.1 100 /sbin/launchd\n10 1 4.0 1024 /App\n11 10 60.0 2048 /whisper-worker\n12 11 2.0 512 /ffmpeg\n13 1 80.0 9999 /Other\n14 10 0.1 100 /bin/ps",root:10)
+    precondition(Set(rows.map(\.id))==Set([10,11,12]))
+    precondition(rows.reduce(0){$0+$1.rss}==3670016)
+    precondition(ResourceMonitor.cpuPercent([0,0,0,0],[20,10,60,10])==40)
+    precondition(ResourceMonitor.swap("total = 5120.00M  used = 3819.62M  free = 1300.38M") != nil)
+    precondition(ResourceMonitor.memory("Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages wired down: 100.\nAnonymous pages: 200.\nPages occupied by compressor: 50.\nPages purgeable: 10.")==5570560)
+    if let ps=ResourceMonitor.command("/bin/ps",["-axo","pid=,ppid=,%cpu=,rss=,comm="]){precondition(ResourceMonitor.parseProcesses(ps,root:ProcessInfo.processInfo.processIdentifier).contains{$0.id==ProcessInfo.processInfo.processIdentifier})}else{fatalError("ps unavailable")}
+    precondition(ResourceMonitor.ticks() != nil)
+    print("7 resource monitoring tests passed");exit(0)
 }
 if CommandLine.arguments.contains("--test-editor"){
     let a=LiveSegment(id:"a",start:0.1,end:1.75,text:"Original",language:"en")

@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.3.0 — Consistent workspace and public release
+- Always-visible navigation, unified page widths, centered masked start time, simplified About with releases and feedback links.
+- Includes local 2.0–2.2 improvements: minimal grayscale/blue UI, waveform playback, continuous transcript, hardware monitoring, native file dialogs and resumable transcription projects.
+- Resume at committed 60-second checkpoints; preserve edits and previous projects on restart.
+
 ## 1.7.0 — Transcription and editing studio
 - Timestamp ranges, bounded segment playback, inline editing and original-text restoration.
 - Atomic autosave of editable local projects, reopen, clean TXT and edited SRT export.

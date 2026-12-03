@@ -6,6 +6,10 @@
 
 Whisper Local converts audio and video speech to timestamped text on your Mac without a cloud transcription service. It has a bilingual, native SwiftUI interface with Persian RTL and English LTR layouts, and uses the Metal-accelerated whisper.cpp engine.
 
+## Version 2.3.0
+
+Whisper Local is publicly distributed through GitHub Releases. Feedback and bug reports are welcome through [Issues](https://github.com/iMoein/whisper-local/issues).
+
 ## Screenshots
 
 Actual app views captured with local paths redacted for publication.
@@ -22,9 +26,11 @@ Actual app views captured with local paths redacted for publication.
 
 ![Transcript editor](docs/screenshots/whisper-editor-en.png)
 
+![Hardware monitoring](docs/screenshots/whisper-monitor-en.png)
+
 ## Features
 
-- Native SwiftUI workspace with a unified resizable pane layout, customizable AppKit toolbar, resizable settings inspector and grouped preferences. Built with the installed Xcode 27.2 SDK; standard system controls adopt the current macOS appearance.
+- Minimal native SwiftUI workspace with persistent sidebar navigation, resizable settings inspector, consistent page widths and a centered masked time field.
 - System light/dark appearance, Vazirmatn for Persian and San Francisco for English.
 - Persian (default) or selectable speech language, including automatic detection. Interface language and speech language are independent; transcription does not translate audio.
 - Import or drag/drop audio/video; single masked HH:MM:SS start-time input with validation; supports Persian and Latin digits.
@@ -35,9 +41,12 @@ Actual app views captured with local paths redacted for publication.
 - Live segment previews from whisper.cpp callbacks, committed text, language detection, audio covered/remaining, wall-clock time and estimated processing time.
 - Search and copy the transcript, follow live updates, seek the native media player to timestamps, and export TXT/SRT/LOG. Completed chunks remain after stopping. Provisional text may be revised before a chunk is committed.
 
+- Real audio waveform, playback speed and volume controls, continuous transcript view and segment editing.
+- On-device resource monitoring: CPU, process RSS, system memory estimate, swap, disk capacity and macOS thermal state, updated every three seconds. GPU utilization, watts and sensor temperature are not measured.
+
 ## Transcription and editing studio
 
-Click a transcript segment or its play button to play its original time range; playback stops at the end of that segment. Pencil edits committed text, and the restore control returns it to the original. Each segment has start/end timestamps. Edits are automatically saved to a local `.whisper.json` project alongside raw TXT/SRT files. Reopen a project from File → Open project; its original media must remain accessible at the saved path. Export clean continuous TXT or edited SRT from the transcript toolbar. Restart from beginning preserves the previous project and creates separate output files. Timing is segment-level, not word-level.
+Click a transcript segment or its play button to play its original time range; playback stops at the end of that segment. Pencil edits committed text, and the restore control returns it to the original. Each segment has start/end timestamps. Edits are automatically saved to a local `.whisper.json` project alongside raw TXT/SRT files. Reopen a project from File → Open project; its original media must remain accessible at the saved path. Export clean continuous TXT or edited SRT from the transcript toolbar. Stop and reopen a project, then choose Resume transcription to continue at the last committed 60-second chunk boundary, retaining previous text and edits. The incomplete chunk is reprocessed. The original source file and model must remain available. Restart from beginning preserves the previous project and creates separate output files. Timing is segment-level, not word-level.
 
 ## Models
 
@@ -49,7 +58,7 @@ Click a transcript segment or its play button to play its original time range; p
 
 Model downloads come directly from the [upstream GGML model repository](https://huggingface.co/ggerganov/whisper.cpp). Audio is processed locally, even when no internet connection is available. Model selection checks file size; models downloaded through the app also receive SHA-256 verification before being installed. A partial download is not treated as installed.
 
-## Install (public preview)
+## Install
 
 1. Download the Apple Silicon DMG from [Releases](https://github.com/iMoein/whisper-local/releases), verify the provided checksum, and drag the app into Applications.
 2. Install Python 3 and FFmpeg (including ffprobe), for example using Homebrew:
@@ -61,9 +70,9 @@ Model downloads come directly from the [upstream GGML model repository](https://
 3. Open Whisper Local. Choose a model, click **Download model**, and wait until it is ready. Alternatively select a folder containing a compatible GGML model. Do not have two downloaders write into the same model folder simultaneously.
 4. Choose a media file, speech language, optional starting time and output folder, then start transcription.
 
-Apple Silicon only; the deployment target is macOS 14.0, but older target OS versions have not been independently tested. The preview is ad-hoc signed, **not Developer ID signed or notarized**. macOS Gatekeeper may require explicit approval in Privacy & Security. Only approve builds you trust; do not disable Gatekeeper globally.
+Apple Silicon only; the deployment target is macOS 14.0, but older target OS versions have not been independently tested. The installer is ad-hoc signed, **not Developer ID signed or notarized**. macOS Gatekeeper may require explicit approval in Privacy & Security. Only approve builds you trust; do not disable Gatekeeper globally.
 
-Large V3 may be impractical on 8 GB Macs. Download size is not runtime memory usage. Transcription accuracy varies by language, model, sound quality and domain vocabulary. Automatic detection is performed on independent chunks. ETA is an estimate based on completed audio throughput and becomes available after sufficient audio has been processed. The player supports media formats available to AVFoundation; FFmpeg may transcribe additional formats. Check results against the original audio. Stop preserves completed chunks, but a new transcription does not automatically resume a stopped job.
+Large V3 may be impractical on 8 GB Macs. Download size is not runtime memory usage. Transcription accuracy varies by language, model, sound quality and domain vocabulary. Automatic detection is performed on independent chunks. ETA is an estimate based on completed audio throughput and becomes available after sufficient audio has been processed. The player supports media formats available to AVFoundation; FFmpeg may transcribe additional formats. Check results against the original audio. Stop preserves completed chunks; use Resume transcription rather than Start from beginning to continue a saved job.
 
 ## Build from source
 
