@@ -1,0 +1,11 @@
+Whisper Local
+Copyright 2026 imoein.com
+
+Created and developed at https://imoein.com/whisper-local
+Project code: Apache License, Version 2.0.
+
+Third-party components:
+- whisper.cpp v1.7.6, including ggml: MIT; Copyright (c) 2023-2024 The ggml authors. License: Resources/ThirdParty/whisper.cpp-LICENSE.txt.
+- Vazirmatn v33.003: SIL Open Font License 1.1; see Resources/Fonts/OFL.txt.
+- Whisper model files are obtained separately from their upstream distributors and are not included.
+- Python and FFmpeg are external prerequisites, not redistributed in this release.
