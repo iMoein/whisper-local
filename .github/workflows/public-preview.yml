@@ -1,14 +1,8 @@
-name: Build public preview
+name: Build macOS preview
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/public-preview.yml']
 permissions:
-  contents: write
-concurrency:
-  group: whisper-local-public-preview
-  cancel-in-progress: false
+  contents: read
 jobs:
   package:
     runs-on: macos-15
@@ -21,24 +15,15 @@ jobs:
           command -v cmake || brew install cmake
       - name: Build Apple Silicon packages
         run: bash Scripts/build.sh
-      - name: Verify package checksums
+      - name: Verify packages
         run: |
           cd build
           shasum -a 256 -c SHA256SUMS.txt
           codesign --verify --deep --strict "Whisper Local.app"
-      - name: Publish existing draft preview
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          repo="$GITHUB_REPOSITORY"
-          release="$(gh api "repos/$repo/releases" --jq '.[] | select(.tag_name == "v1.3.0") | .id')"
-          test -n "$release"
-          test "$(gh api "repos/$repo/releases/$release" --jq .draft)" = true
-          for file in build/Whisper-Local-1.3.0-macOS-arm64.dmg build/Whisper-Local-1.3.0-macOS-arm64.zip build/SHA256SUMS.txt; do
-            name="$(basename "$file")"
-            old="$(gh api "repos/$repo/releases/$release/assets" --jq ".[] | select(.name == \"$name\") | .id")"
-            if [[ -n "$old" ]]; then gh api -X DELETE "repos/$repo/releases/assets/$old"; fi
-            gh api -X POST "https://uploads.github.com/repos/$repo/releases/$release/assets?name=$name" -H "Content-Type: application/octet-stream" --input "$file" --jq '{name,size,state}'
-          done
-          gh api -X PATCH "repos/$repo/releases/$release" -F draft=false -F prerelease=true -f target_commitish="$GITHUB_SHA" --jq '{html_url,draft,prerelease}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Whisper-Local-macOS-arm64
+          path: |
+            build/Whisper-Local-*-macOS-arm64.dmg
+            build/Whisper-Local-*-macOS-arm64.zip
+            build/SHA256SUMS.txt

@@ -9,7 +9,7 @@ final class Studio: ObservableObject {
     static let root=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("Whisper Local",isDirectory:true).path
     static let resources=Bundle.main.resourceURL!.path
     static let engine=resources+"/Engine/whisper-worker"
-    static let website=URL(string:"https://imoein.com/whisper-local")!
+    static let website=URL(string:"https://whisper.imoein.com")!
     static let repository=URL(string:"https://github.com/iMoein/whisper-local")!
     static let pythonPaths=["/opt/homebrew/bin/python3","/usr/local/bin/python3","/Library/Developer/CommandLineTools/usr/bin/python3","/Applications/Xcode.app/Contents/Developer/usr/bin/python3"]
     static let ffmpegPaths=["/opt/homebrew/bin/ffmpeg","/usr/local/bin/ffmpeg","/opt/local/bin/ffmpeg"]
@@ -20,9 +20,29 @@ final class Studio: ObservableObject {
     let ids=["small","turbo","large"]
     let files=["ggml-small-q5_1.bin","ggml-large-v3-turbo-q5_0.bin","ggml-large-v3.bin"]
     let names=["Small Q5","Large V3 Turbo Q5","Large V3 Full"]
-    let sizes:[Int64]=[190085487,573000000,3095033483]
-    @Published var fa=UserDefaults.standard.object(forKey:"interfaceFa") as? Bool ?? true { didSet {UserDefaults.standard.set(fa,forKey:"interfaceFa")} }
-    @Published var model=UserDefaults.standard.object(forKey:"selectedModel") as? Int ?? 1 {didSet{UserDefaults.standard.set(model,forKey:"selectedModel")}}
+    let sizes:[Int64]=[190085487,574041195,3095033483]
+    let languageCodes=["fa","en","auto","ar","tr","de","fr","es","nl","ru","zh","ja","ko","pt","it","hi","ur","az","uk","pl","ca","sv","id","fi","vi","he","el","ms","cs","ro","da","hu","ta","no","th","hr","bg","lt","la","mi","ml","cy","sk","te","lv","bn","sr","sl","kn","et","mk","br","eu","is","hy","ne","mn","bs","kk","sq","sw","gl","mr","pa","si","km","sn","yo","so","af","oc","ka","be","tg","sd","gu","am","yi","lo","uz","fo","ht","ps","tk","nn","mt","sa","lb","my","bo","tl","mg","as","tt","haw","ln","ha","ba","jw","su","yue"]
+    @Published var speechLanguage=UserDefaults.standard.string(forKey:"speechLanguage") ?? "fa" {didSet{if !captureMode{UserDefaults.standard.set(speechLanguage,forKey:"speechLanguage")}}}
+    @Published var partialBytes:[Int64]=[0,0,0]
+    @Published var externalPartial=[false,false,false]
+    @Published var downloading:Int?
+    @Published var downloadState=""
+    @Published var downloadError=""
+    private var downloadProc:Process?
+    private var downloadBuffer=Data()
+    private var pauseRequested=false
+    let captureMode=CommandLine.arguments.contains("--capture-ui")
+    var downloadBusy:Bool{downloadProc != nil}
+    var displayModelPath:String{captureMode ? "~/Library/Application Support/Whisper Local/Models" : modelDirectory.path}
+    var displayOutputPath:String{captureMode ? "~/Documents/Whisper Local" : destination.path}
+    func languageName(_ code:String)->String{
+        if code=="auto"{return tr("تشخیص خودکار","Auto-detect")}
+        if code=="fa"{return tr("فارسی","Persian")}
+        let loc=Locale(identifier:fa ? "fa_IR":"en_US")
+        return (loc.localizedString(forLanguageCode:code) ?? code).capitalized(with:loc)+" ("+code.uppercased()+")"
+    }
+    @Published var fa=UserDefaults.standard.object(forKey:"interfaceFa") as? Bool ?? true { didSet {if !captureMode{UserDefaults.standard.set(fa,forKey:"interfaceFa")}} }
+    @Published var model=UserDefaults.standard.object(forKey:"selectedModel") as? Int ?? 1 {didSet{if !captureMode{UserDefaults.standard.set(model,forKey:"selectedModel")}}}
     @Published var audio:URL?
     @Published var destination=URL(fileURLWithPath:UserDefaults.standard.string(forKey:"outputDirectory") ?? FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("Whisper Local",isDirectory:true).path,isDirectory:true)
     @Published var start="00:00"
@@ -43,7 +63,7 @@ final class Studio: ObservableObject {
     var busy:Bool { proc != nil }
     var selectedReady:Bool {modelReady.indices.contains(model) && modelReady[model]}
     init(){
-        if !ids.indices.contains(model){model=1}
+        if !ids.indices.contains(model){model=1};if !languageCodes.contains(speechLanguage){speechLanguage="fa"}
         try? FileManager.default.createDirectory(atPath:Self.root+"/Models",withIntermediateDirectories:true)
         refresh()
         timer=Timer.publish(every:1.5,on:.main,in:.common).autoconnect().sink{[weak self] _ in self?.refresh()}
@@ -54,11 +74,59 @@ final class Studio: ObservableObject {
         dependenciesReady=Self.python != nil && Self.ffmpeg != nil
         modelReady=files.enumerated().map{i,name in
             guard let a=try? FileManager.default.attributesOfItem(atPath:modelDirectory.path+"/"+name),let n=a[.size] as? NSNumber else{return false}
-            return i==0 || i==2 ? n.int64Value==sizes[i] : n.int64Value>570000000
+            return n.int64Value==sizes[i]
         }
-        let a=try? FileManager.default.attributesOfItem(atPath:modelDirectory.path+"/ggml-large-v3.bin.part")
-        downloadBytes=modelReady[2] ? sizes[2] : (a?[.size] as? NSNumber)?.int64Value ?? 0
+        externalPartial=files.map{FileManager.default.fileExists(atPath:modelDirectory.appendingPathComponent($0+".part").path)}
+        partialBytes=files.enumerated().map{i,name in
+            if modelReady[i]{return sizes[i]}
+            let suffix=externalPartial[i] ? ".part" : ".download.part"
+            let a=try? FileManager.default.attributesOfItem(atPath:modelDirectory.appendingPathComponent(name+suffix).path)
+            return min(sizes[i],(a?[.size] as? NSNumber)?.int64Value ?? 0)
+        }
+        downloadBytes=partialBytes[2]
         if busy,let date=startDate{elapsed=Date().timeIntervalSince(date)}
+    }
+    func beginDownload(_ i:Int){
+        guard !downloadBusy,!busy,!modelReady[i],!externalPartial[i],let python=Self.python else{return}
+        let task=Process(),pipe=Pipe()
+        task.executableURL=URL(fileURLWithPath:python)
+        task.arguments=[Self.resources+"/download_model.py",ids[i],modelDirectory.path]
+        task.standardOutput=pipe;task.standardError=pipe
+        downloadProc=task;downloading=i;downloadState="DOWNLOADING";downloadError="";pauseRequested=false;downloadBuffer=Data()
+        pipe.fileHandleForReading.readabilityHandler={[weak self] handle in
+            let data=handle.availableData
+            if data.isEmpty{handle.readabilityHandler=nil;return}
+            DispatchQueue.main.async{self?.consumeDownload(data)}
+        }
+        task.terminationHandler={[weak self] task in DispatchQueue.main.async{
+            guard let self=self else{return}
+            self.downloadProc=nil;self.downloading=nil;self.refresh()
+            if self.pauseRequested || task.terminationStatus==130{self.downloadState="PAUSED"}
+            else if task.terminationStatus==0 && self.modelReady[i]{self.downloadState="DONE"}
+            else{self.downloadState="ERROR";if self.downloadError.isEmpty{self.downloadError=self.tr("دانلود کامل نشد؛ دوباره ادامه دهید.","Download incomplete; resume to retry.")}}
+        }}
+        do{try task.run()}catch{downloadProc=nil;downloading=nil;downloadState="ERROR";downloadError=error.localizedDescription}
+    }
+    func consumeDownload(_ data:Data){
+        downloadBuffer.append(data)
+        while let nl=downloadBuffer.firstIndex(of:10){
+            let line=String(decoding:downloadBuffer.prefix(upTo:nl),as:UTF8.self);downloadBuffer.removeSubrange(...nl)
+            if line.hasPrefix("ERROR "){downloadError=String(line.dropFirst(6))}
+            else if line.hasPrefix("DOWNLOADING"){downloadState="DOWNLOADING"}
+            else if ["VERIFYING","RETRYING","PAUSED","DONE"].contains(line){downloadState=line}
+        }
+    }
+    func pauseDownload(){guard let p=downloadProc,p.isRunning else{return};pauseRequested=true;downloadState="PAUSING";p.terminate()}
+    var downloadTitle:String{
+        switch downloadState {
+        case "VERIFYING":return tr("در حال بررسی صحت فایل","Verifying SHA-256")
+        case "RETRYING":return tr("تلاش مجدد پس از قطع ارتباط","Retrying connection")
+        case "PAUSING":return tr("در حال توقف دانلود","Pausing download")
+        case "PAUSED":return tr("دانلود متوقف شده؛ فایل ناقص محفوظ است","Paused; partial file preserved")
+        case "DONE":return tr("مدل دانلود و تایید شد","Model downloaded and verified")
+        case "ERROR":return tr("دانلود نیاز به بررسی دارد","Download needs attention")
+        default:return tr("در حال دریافت مدل","Downloading model")
+        }
     }
     func pickAudio(){
         let panel=NSOpenPanel()
@@ -98,7 +166,7 @@ final class Studio: ObservableObject {
         guard let seconds=parseStart() else{fail(tr("زمان شروع را مانند 19:30 یا 01:19:30 وارد کنید.","Enter a start time such as 19:30 or 01:19:30."));return}
         let task=Process(),pipe=Pipe()
         task.executableURL=URL(fileURLWithPath:Self.python!)
-        task.arguments=[Self.resources+"/transcribe.py",audio.path,"--start",String(seconds),"--output",destination.path,"--model",ids[model],"--models",modelDirectory.path,"--engine",Self.engine,"--ffmpeg",Self.ffmpeg!]
+        task.arguments=[Self.resources+"/transcribe.py",audio.path,"--start",String(seconds),"--output",destination.path,"--model",ids[model],"--models",modelDirectory.path,"--engine",Self.engine,"--ffmpeg",Self.ffmpeg!,"--language",speechLanguage]
         task.standardOutput=pipe;task.standardError=pipe
         pending=Data();progress=0;error="";lastLog="";stem=nil;elapsed=0;state = .loading;stopRequested=false
         proc=task;startDate=Date()
@@ -251,8 +319,16 @@ struct StudioView:View {
                     Spacer()
                     TextField("00:00",text:$s.start).textFieldStyle(.roundedBorder).font(.system(.body,design:.monospaced)).multilineTextAlignment(.center).frame(width:100).environment(\.layoutDirection,.leftToRight).disabled(s.busy)
                 }
-                HStack{Label(t("زبان گفتار","Speech language"),systemImage:"character.bubble").font(uiFont(12));Spacer();Text(t("فارسی (FA)","Persian (FA)")).font(uiFont(12,.medium))}
-                    .foregroundStyle(.secondary)
+                VStack(alignment:.leading,spacing:6){
+                    HStack{
+                        Label(t("زبان گفتار","Speech language"),systemImage:"character.bubble").font(uiFont(12))
+                        Spacer()
+                        Picker(t("زبان گفتار","Speech language"),selection:$s.speechLanguage){
+                            ForEach(s.languageCodes,id:\.self){code in Text(s.languageName(code)).tag(code)}
+                        }.labelsHidden().frame(maxWidth:200).disabled(s.busy)
+                    }
+                    Text(t("زبان گفتار مستقل از زبان رابط است؛ متن ترجمه نمی‌شود.","Speech language is independent of the interface. Audio is not translated.")).font(uiFont(11)).foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -261,7 +337,7 @@ struct StudioView:View {
             VStack(alignment:.leading,spacing:12){
                 label("folder",t("۳. خروجی","3. Output"))
                 HStack(spacing:8){pill("TXT",accent);pill("SRT",accent);pill("LOG",.secondary);Spacer()}
-                Text(s.destination.path).font(.system(size:11,design:.monospaced)).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle).textSelection(.enabled).environment(\.layoutDirection,.leftToRight)
+                Text(s.displayOutputPath).font(.system(size:11,design:.monospaced)).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle).textSelection(.enabled).environment(\.layoutDirection,.leftToRight)
                 HStack{
                     Button{ s.pickDestination() }label:{Label(t("تغییر پوشه","Change folder"),systemImage:"folder")}.disabled(s.busy)
                     Button{ s.openFolder() }label:{Label(t("باز کردن","Open"),systemImage:"arrow.up.right.square")}
@@ -276,23 +352,17 @@ struct StudioView:View {
                 label("cpu",t("۲. مدل پردازش","2. Model"))
                 ForEach(0..<3,id:\.self){i in modelRow(i)}
                 HStack{
-                    Button(t("پوشه مدل‌ها","Model folder")){s.pickModels()}.disabled(s.busy)
+                    Button(t("پوشه مدل‌ها","Model folder")){s.pickModels()}.disabled(s.busy || s.downloadBusy)
                     Button(t("باز کردن","Open")){s.openModels()}
                     Spacer()
                     Link(t("دریافت مدل","Get models"),destination:URL(string:"https://huggingface.co/ggerganov/whisper.cpp/tree/main")!)
                 }.buttonStyle(.bordered).font(uiFont(11))
-                Text(s.modelDirectory.path).font(.system(size:10,design:.monospaced)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).environment(\.layoutDirection,.leftToRight)
-                if !s.modelReady[2] && s.downloadBytes>0{
-                    VStack(alignment:.leading,spacing:6){
-                        HStack{
-                            Text(t("دریافت مدل کامل","Full model download")).font(uiFont(12,.medium))
-                            Spacer()
-                            Text(String(format:"%.1f%%",min(100,100*Double(s.downloadBytes)/Double(s.sizes[2])))).font(.caption.monospacedDigit())
-                        }
-                        ProgressView(value:min(1,Double(s.downloadBytes)/Double(s.sizes[2])))
-                        Text(t("دریافت شده: ","Received: ")+ByteCountFormatter.string(fromByteCount:s.downloadBytes,countStyle:.file)+" / 3.10 GB")
-                            .font(uiFont(11)).foregroundStyle(.secondary)
-                    }
+                Text(s.displayModelPath).font(.system(size:10,design:.monospaced)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).environment(\.layoutDirection,.leftToRight)
+                if !s.downloadState.isEmpty{
+                    Text(s.downloadTitle).font(uiFont(11,.medium)).foregroundStyle(s.downloadState=="ERROR" ? .red:.secondary)
+                }
+                if !s.downloadError.isEmpty{
+                    Text(s.downloadError).font(uiFont(11)).foregroundStyle(.red).lineLimit(4).textSelection(.enabled)
                 }
                 Label(t("مدل کامل ممکن است روی رم ۸ گیگ کند باشد.","Full model may be demanding on 8 GB RAM."),systemImage:"info.circle").font(uiFont(11)).foregroundStyle(.secondary)
             }
@@ -300,20 +370,42 @@ struct StudioView:View {
     }
     func modelRow(_ i:Int)->some View{
         let details=[t("سبک و سریع • 190 MB","Light & fast · 190 MB"),t("تعادل سرعت و دقت • 574 MB","Balanced · 574 MB"),t("بیشترین دقت • 3.10 GB","Highest accuracy · 3.10 GB")]
-        return Button{
-            s.model=i
-        }label:{
-            HStack(spacing:10){
-                Image(systemName:s.model==i ? "largecircle.fill.circle":"circle").foregroundStyle(s.model==i ? accent:.secondary)
-                VStack(alignment:.leading,spacing:4){
-                    Text(s.names[i]).font(.system(size:13,weight:.semibold))
-                    Text(details[i]).font(uiFont(11)).foregroundStyle(.secondary)
+        return VStack(alignment:.leading,spacing:7){
+            Button{s.model=i}label:{
+                HStack(spacing:10){
+                    Image(systemName:s.model==i ? "largecircle.fill.circle":"circle").foregroundStyle(s.model==i ? accent:.secondary)
+                    VStack(alignment:.leading,spacing:4){
+                        Text(s.names[i]).font(.system(size:13,weight:.semibold))
+                        Text(details[i]).font(uiFont(11)).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength:4)
+                    pill(s.modelReady[i] ? t("آماده","Ready"):t("نصب نشده","Not installed"),s.modelReady[i] ? accent:.orange)
                 }
-                Spacer(minLength:4)
-                pill(s.modelReady[i] ? t("آماده","Ready"):t("آماده نیست","Not ready"),s.modelReady[i] ? accent:.orange)
-            }.padding(10).background(s.model==i ? accent.opacity(0.08):Color.clear,in:RoundedRectangle(cornerRadius:9))
-                .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(s.model==i ? accent:Color.primary.opacity(0.08),lineWidth:1))
-        }.buttonStyle(.plain).disabled(s.busy)
+            }.buttonStyle(.plain).disabled(s.busy)
+            if !s.modelReady[i]{
+                if s.partialBytes[i]>0 || s.downloading==i{
+                    HStack{
+                        Text(ByteCountFormatter.string(fromByteCount:s.partialBytes[i],countStyle:.file)).font(uiFont(11))
+                        Spacer()
+                        Text(String(format:"%.1f%%",100*Double(s.partialBytes[i])/Double(s.sizes[i]))).font(.caption.monospacedDigit())
+                    }.foregroundStyle(.secondary)
+                    ProgressView(value:Double(s.partialBytes[i]),total:Double(s.sizes[i]))
+                }
+                HStack{
+                    if s.externalPartial[i]{
+                        Label(t("دانلود توسط ابزار دیگر","External download"),systemImage:"arrow.down.circle").font(uiFont(11)).foregroundStyle(.secondary)
+                    }else if s.downloading==i{
+                        Button(t("توقف موقت","Pause")){s.pauseDownload()}.disabled(s.downloadState=="PAUSING")
+                        Spacer()
+                        Text(s.downloadTitle).font(uiFont(11)).foregroundStyle(.secondary)
+                    }else{
+                        Button{ s.beginDownload(i) }label:{Label(s.partialBytes[i]>0 ? t("ادامه دانلود","Resume download"):t("دانلود مدل","Download model"),systemImage:"arrow.down.circle")}
+                            .disabled(s.busy || s.downloadBusy || Studio.python==nil)
+                    }
+                }.buttonStyle(.bordered).controlSize(.small)
+            }
+        }.padding(10).background(s.model==i ? accent.opacity(0.08):Color.clear,in:RoundedRectangle(cornerRadius:9))
+            .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(s.model==i ? accent:Color.primary.opacity(0.08),lineWidth:1))
     }
     var processingPanel:some View{
         Panel{
@@ -343,10 +435,10 @@ struct StudioView:View {
         VStack(spacing:16){
             Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:84,height:84)
             Text("Whisper Local").font(.system(size:28,weight:.semibold))
-            Text("Version 1.3.0 · Apple Silicon").font(.system(size:12)).foregroundStyle(.secondary)
+            Text("Version 1.4.0 · Apple Silicon").font(.system(size:12)).foregroundStyle(.secondary)
             Text(t("استودیوی متن‌باز تبدیل گفتار به متن؛ تولید و توسعه در imoein.com","An open-source local transcription studio, created and developed at imoein.com.")).font(uiFont(14)).multilineTextAlignment(.center)
             Divider()
-            Link("imoein.com/whisper-local",destination:Studio.website).environment(\.layoutDirection,.leftToRight)
+            Link("whisper.imoein.com",destination:Studio.website).environment(\.layoutDirection,.leftToRight)
             Link(t("کد منبع و انتشارها در GitHub","Source code and releases on GitHub"),destination:Studio.repository)
             Text(t("مجوز پروژه: Apache License 2.0","Project license: Apache License 2.0")).font(uiFont(13,.medium))
             Text(t("موتور Whisper.cpp با مجوز MIT و فونت وزیرمتن با مجوز OFL منتشر شده‌اند.","Whisper.cpp is MIT-licensed; Vazirmatn is OFL-licensed.")).font(uiFont(11)).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -357,7 +449,7 @@ struct StudioView:View {
         HStack(spacing:12){
             VStack(alignment:.leading,spacing:4){
                 Label(t("فایل‌های شما به سرور ارسال نمی‌شوند.","Your audio stays on this device."),systemImage:"lock.shield").font(uiFont(12)).foregroundStyle(.secondary)
-                Text("Whisper Local 1.3.0 · Apple Silicon").font(uiFont(11)).foregroundStyle(.tertiary)
+                Text("Whisper Local 1.4.0 · Apple Silicon").font(uiFont(11)).foregroundStyle(.tertiary)
             }
             Spacer()
             if s.busy {
@@ -387,14 +479,36 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         window.isReleasedWhenClosed=false;window.delegate=self
         window.contentView=NSHostingView(rootView:StudioView(s:studio))
         window.center();window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)
+        if studio.captureMode,let i=CommandLine.arguments.firstIndex(of:"--capture-ui"),CommandLine.arguments.count>i+1{
+            let folder=URL(fileURLWithPath:CommandLine.arguments[i+1],isDirectory:true)
+            try? FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+            window.setContentSize(NSSize(width:1120,height:940))
+            window.appearance=NSAppearance(named:.aqua)
+            studio.fa=true;studio.speechLanguage="fa";studio.model=1
+            DispatchQueue.main.asyncAfter(deadline:.now()+1.2){
+                self.capture(folder.appendingPathComponent("whisper-local-fa.png"))
+                self.studio.fa=false
+                DispatchQueue.main.asyncAfter(deadline:.now()+1.2){
+                    self.capture(folder.appendingPathComponent("whisper-local-en.png"))
+                    NSApp.terminate(nil)
+                }
+            }
+        }
         let main=NSMenu();let item=NSMenuItem();main.addItem(item)
         let menu=NSMenu();menu.addItem(withTitle:"Quit Whisper Local",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q");item.submenu=menu;NSApp.mainMenu=main
     }
+    func capture(_ url:URL){
+        guard let view=window.contentView else{return}
+        view.layoutSubtreeIfNeeded();view.displayIfNeeded()
+        guard let bitmap=view.bitmapImageRepForCachingDisplay(in:view.bounds) else{return}
+        view.cacheDisplay(in:view.bounds,to:bitmap)
+        if let data=bitmap.representation(using:.png,properties:[:]){try? data.write(to:url)}
+    }
     func windowShouldClose(_ sender:NSWindow)->Bool{
-        if studio.busy{let a=NSAlert();a.messageText=studio.tr("ابتدا پردازش را متوقف کنید.","Stop the current transcription first.");a.runModal();return false};return true
+        if studio.busy || studio.downloadBusy{let a=NSAlert();a.messageText=studio.tr("ابتدا پردازش یا دانلود را متوقف کنید.","Pause the download or stop transcription first.");a.runModal();return false};return true
     }
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply{
-        if studio.busy{return .terminateCancel};return .terminateNow
+        if studio.busy || studio.downloadBusy{return .terminateCancel};return .terminateNow
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool{true}
 }

@@ -1,30 +1,54 @@
 # Whisper Local
 
-**Private transcription studio for Apple Silicon macOS.** Developed at [imoein.com](https://imoein.com/whisper-local) (project site planned).
+**Open-source, private transcription studio for Apple Silicon macOS.** Developed at [imoein.com](https://imoein.com).
 
-Whisper Local is an early open-source desktop application for offline transcription, with Persian and English interfaces and native right-to-left / left-to-right layout. The current speech recognition pipeline targets Persian; the English interface does not change the recognition language.
+[فارسی](README.fa.md) · [Website](https://whisper.imoein.com) · [Releases](https://github.com/iMoein/whisper-local/releases) · [Issues](https://github.com/iMoein/whisper-local/issues)
+
+Whisper Local converts audio and video speech to timestamped text on your Mac without a cloud transcription service. It has a bilingual, native SwiftUI interface with Persian RTL and English LTR layouts, and uses the Metal-accelerated whisper.cpp engine.
+
+## Screenshots
+
+Actual app views captured with local paths redacted for publication.
+
+![Whisper Local — English interface](docs/screenshots/whisper-local-en.png)
+
+![Whisper Local — Persian interface](docs/screenshots/whisper-local-fa.png)
 
 ## Features
-- Native SwiftUI interface, system light/dark mode, Vazirmatn for Persian.
-- Apple Metal acceleration using whisper.cpp 1.7.6; one job at a time.
-- Select or drag an audio/video file, set an optional start timestamp, and choose a model.
-- Small Q5, Large V3 Turbo Q5 and full Large V3 models.
-- Local TXT and SRT exports with timestamps, partial results retained when stopped.
-- Choose your own models/output folders. No cloud transcription API.
 
-## Install (preview)
+- Native SwiftUI, system light/dark appearance, Vazirmatn for Persian and San Francisco for English.
+- Persian (default) or selectable speech language, including automatic detection. Interface language and speech language are independent; transcription does not translate audio.
+- Import or drag/drop audio/video; optional starting timestamp (MM:SS or HH:MM:SS).
+- Model management, in-app downloads with pause/resume, retries, disk-space checks and SHA-256 verification.
+- Configurable shared model and output directories. Existing compatible models can be reused.
+- Apple Metal acceleration; one transcription job at a time.
+- Live transcription progress, elapsed time, local TXT/SRT/LOG outputs. Completed chunks remain after stopping.
 
-1. Download the Apple Silicon DMG from [Releases](https://github.com/iMoein/whisper-local/releases). Drag the app into Applications.
-2. Install Python 3 and FFmpeg (including ffprobe), for example with Homebrew: `brew install python ffmpeg`. Alternatively Python from the Xcode Command Line Tools is supported.
-3. Download one or more matching GGML models from [whisper.cpp models](https://huggingface.co/ggerganov/whisper.cpp/tree/main). Place the files in the folder selected in the app:
-   - `ggml-small-q5_1.bin`
-   - `ggml-large-v3-turbo-q5_0.bin`
-   - `ggml-large-v3.bin`
-4. Open Whisper Local, choose the models folder, choose the audio file, and start transcription.
+## Models
 
-Apple Silicon only. Built with deployment target macOS 14.0; older supported OS versions have not yet been tested. The preview is ad-hoc signed, **not Developer ID signed or notarized**. macOS Gatekeeper may require explicit approval in Privacy & Security. Only approve a build you trust; verify the release checksums. No need to disable Gatekeeper globally.
+| Model | Download size | Trade-off |
+| --- | ---: | --- |
+| Small Q5 | 190 MB | Lightweight and fast |
+| Large V3 Turbo Q5 | 574 MB | Balanced speed and quality |
+| Large V3 Full | 3.10 GB | Highest precision among these options; substantial memory requirements |
 
-Models are not bundled. Large V3 requires substantial unified memory and disk space; 8 GB Macs may encounter memory pressure. Recognition can be inaccurate, especially for technical speech; review results against the source. Stop retains completed chunks, but the next run is not an automatic resume.
+Model downloads come directly from the [upstream GGML model repository](https://huggingface.co/ggerganov/whisper.cpp). Audio is processed locally, even when no internet connection is available. Model selection checks file size; models downloaded through the app also receive SHA-256 verification before being installed. A partial download is not treated as installed.
+
+## Install (public preview)
+
+1. Download the Apple Silicon DMG from [Releases](https://github.com/iMoein/whisper-local/releases), verify the provided checksum, and drag the app into Applications.
+2. Install Python 3 and FFmpeg (including ffprobe), for example using Homebrew:
+
+   ```sh
+   brew install python ffmpeg
+   ```
+
+3. Open Whisper Local. Choose a model, click **Download model**, and wait until it is ready. Alternatively select a folder containing a compatible GGML model. Do not have two downloaders write into the same model folder simultaneously.
+4. Choose a media file, speech language, optional starting time and output folder, then start transcription.
+
+Apple Silicon only; the deployment target is macOS 14.0, but older target OS versions have not been independently tested. The preview is ad-hoc signed, **not Developer ID signed or notarized**. macOS Gatekeeper may require explicit approval in Privacy & Security. Only approve builds you trust; do not disable Gatekeeper globally.
+
+Large V3 may be impractical on 8 GB Macs. Download size is not runtime memory usage. Transcription accuracy varies by language, model, sound quality and domain vocabulary. Automatic detection is performed on independent chunks. Check results against the original audio. Stop preserves completed chunks, but a new transcription does not automatically resume a stopped job.
 
 ## Build from source
 
@@ -35,18 +59,14 @@ brew install cmake python ffmpeg
 bash Scripts/build.sh
 ```
 
-The build script fetches the upstream whisper.cpp v1.7.6 source and compiles the worker with Metal. The app, DMG, ZIP and SHA-256 checksums are generated under `build/`.
+The build script fetches whisper.cpp 1.7.6 and Vazirmatn 33.003 from their upstream repositories, builds the native worker with Metal and creates the app, DMG, ZIP and SHA-256 checksums in `build/`.
 
-## Privacy
+## Privacy & licensing
 
-Audio processing runs locally. Model files must be downloaded separately. The app opens external links only when requested. Output logs and transcripts remain on the device. Do not share transcripts containing personal information without permission.
+No transcription API, account or telemetry is used by the app. Downloads fetch model files from Hugging Face; external links open only when requested. Audio, transcripts and logs remain local. Review files before sharing them.
 
-## License
+Project code: [Apache License 2.0](LICENSE). Third-party licenses remain unchanged: whisper.cpp (MIT), Vazirmatn (SIL OFL 1.1). See [NOTICE](NOTICE).
 
-Project code: [Apache-2.0](LICENSE). Third-party licenses remain unchanged: whisper.cpp (MIT), Vazirmatn (SIL OFL 1.1). See [NOTICE](NOTICE).
+The [Persian README](README.fa.md) contains the same installation, feature and limitation information.
 
-## فارسی
-
-ویسپر لوکال، استودیوی متن‌باز تبدیل گفتار به متن برای مک‌های Apple Silicon است که در imoein.com توسعه یافته است. رابط کاربری فارسی و انگلیسی است؛ موتور تشخیص گفتار فعلا برای فارسی تنظیم شده است.
-
-نسخه اولیه از بخش Releases قابل دریافت است. برای استفاده، Python 3 و FFmpeg را نصب کنید و یکی از مدل‌های GGML بالا را جداگانه دریافت کنید. مسیر پوشه مدل‌ها را داخل برنامه انتخاب کنید. پردازش صوت آفلاین انجام می‌شود و خروجی TXT و SRT در دستگاه ذخیره خواهد شد. نسخه فعلی دارای امضای محلی است و هنوز توسط اپل notarize نشده است.
+Developed at **imoein.com** · [Landing page](https://whisper.imoein.com) (reserved for future design).

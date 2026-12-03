@@ -36,7 +36,9 @@ static void quote(std::ostream& out,const char* value){
 }
 static void progress(whisper_context*,whisper_state*,int n,void*){std::cout<<"PROGRESS "<<n<<std::endl;}
 int main(int argc,char** argv){
- if(argc!=4)return 2;
+ if(argc!=4 && argc!=5)return 2;
+ const std::string lang=argc==5?argv[4]:"fa";
+ if(lang!="auto" && whisper_lang_id(lang.c_str())<0){std::cerr<<"Unsupported language"<<std::endl;return 2;}
  const int threads=std::clamp(atoi(argv[2]),1,8);
  auto cp=whisper_context_default_params();cp.use_gpu=std::string(argv[3])=="metal";cp.flash_attn=false;
  std::unique_ptr<whisper_context,decltype(&whisper_free)> ctx(whisper_init_from_file_with_params(argv[1],cp),whisper_free);
@@ -48,7 +50,7 @@ int main(int argc,char** argv){
    auto samples=wav(line.substr(0,split));
    // Same language and decoding strategy as the existing CLI; clear context between independent chunks.
    auto p=whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH);
-   p.language="fa";p.n_threads=threads;p.translate=false;p.no_context=true;
+   p.language=lang.c_str();p.n_threads=threads;p.translate=false;p.no_context=true;
    p.print_progress=false;p.print_realtime=false;p.print_timestamps=false;p.print_special=false;
    p.progress_callback=progress;
    std::cout<<"PROGRESS 0"<<std::endl;

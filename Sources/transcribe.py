@@ -8,10 +8,11 @@ p.add_argument("--model",choices=["small","turbo","large"],default="small")
 p.add_argument("--models",required=True)
 p.add_argument("--engine",required=True)
 p.add_argument("--ffmpeg",required=True)
+p.add_argument("--language",default="fa")
 a=p.parse_args()
 audio=pathlib.Path(a.audio).resolve()
 models=pathlib.Path(a.models)
-names={"small":("ggml-small-q5_1.bin",190085487),"turbo":("ggml-large-v3-turbo-q5_0.bin",0),"large":("ggml-large-v3.bin",3095033483)}
+names={"small":("ggml-small-q5_1.bin",190085487),"turbo":("ggml-large-v3-turbo-q5_0.bin",574041195),"large":("ggml-large-v3.bin",3095033483)}
 name, size=names[a.model]
 model=models/name
 if not model.is_file() or (size and model.stat().st_size != size):
@@ -33,7 +34,7 @@ signal.signal(signal.SIGTERM,stop); signal.signal(signal.SIGINT,stop)
 print("OUTPUT "+str(stem),flush=True)
 try:
     with tempfile.TemporaryDirectory(prefix="whisper-local-") as td, open(str(stem)+".txt","w",encoding="utf-8") as txt, open(str(stem)+".srt","w",encoding="utf-8") as srt, open(str(stem)+".log","w",encoding="utf-8") as log:
-        worker=subprocess.Popen([a.engine,str(model),"2","metal"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=log,text=True,bufsize=1)
+        worker=subprocess.Popen([a.engine,str(model),"2","metal",a.language],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=log,text=True,bufsize=1)
         if worker.stdout.readline().strip()!="READY": raise RuntimeError("Engine initialization failed; see log")
         print("PROGRESS 0",flush=True)
         i=0; pos=a.start

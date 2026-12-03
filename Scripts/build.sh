@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
-VERSION=1.3.0
+VERSION=1.4.0
 BUILD="$ROOT/build"
 APP="$BUILD/Whisper Local.app"
 mkdir -p "$BUILD" "$APP/Contents/MacOS" "$APP/Contents/Resources/Engine"
@@ -25,7 +25,7 @@ cmake -S "$UP" -B "$BUILD/engine" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITE
 cmake --build "$BUILD/engine" --config Release --target whisper-worker -j 2
 cp "$BUILD/engine/bin/whisper-worker" "$APP/Contents/Resources/Engine/whisper-worker"
 swiftc -swift-version 5 -target arm64-apple-macos14.0 Sources/WhisperLocal.swift -o "$APP/Contents/MacOS/WhisperLocal"
-cp Sources/transcribe.py "$APP/Contents/Resources/"
+cp Sources/transcribe.py Sources/download_model.py "$APP/Contents/Resources/"
 mkdir -p "$APP/Contents/Resources/Fonts" "$BUILD/fonts"
 for weight in Regular Medium SemiBold; do
   f=Vazirmatn-$weight.ttf
