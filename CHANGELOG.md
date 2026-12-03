@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.5.2 — Startup focus
+- Prevent automatic selection of the masked start-time field on launch or navigation; preserve intentional focus and masked entry.
+
+## 2.5.1 — Notifications
+- Separate save status from action errors, dismissible notifications, persistent save failure indicator and retry.
+
+## 2.5.0 — Transcript review and synchronized playback
+- Persist independent approval and edited states; filter review status and display counts.
+- Highlight active segments, follow audio and display synchronized captions during playback.
+- Equal primary action heights and stable centered masked time input.
+
 ## 2.4.0 — Software update checks
 - Optional automatic and manual GitHub stable-release checks, in-app availability notice, release notes, official installer and checksum links.
 - Version ordering, asset URL validation and real GitHub API integration tested. Installation remains user-controlled.

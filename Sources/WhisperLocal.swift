@@ -33,6 +33,33 @@ struct TranscriptProject: Codable {
     var lastRunPath:String?=nil
     var sourceSize:Int64?=nil
     var sourceModified:Double?=nil
+    var approvedIDs:[String]?=nil
+}
+enum NoticeKind {case success,info,error}
+enum NoticeSource:Hashable {case action,save,export,playback,transcription,download}
+struct StudioNotice:Identifiable,Equatable{
+    let id=UUID()
+    let kind:NoticeKind
+    let source:NoticeSource
+    let title:String
+    let message:String
+}
+enum ProjectSaveState {case none,dirty,saved,failed}
+enum ReviewFilter:String,CaseIterable {case all,unreviewed,edited,approved}
+enum TranscriptReview {
+    static func at(_ time:Double,_ segments:[LiveSegment])->LiveSegment?{
+        guard time.isFinite,time>=0 else{return nil}
+        // A half-open interval prevents highlighting the previous line at a shared boundary.
+        return segments.last(where:{$0.start<=time && time<$0.end})
+    }
+    static func matches(_ filter:ReviewFilter,id:String,edits:[String:String],approved:Set<String>)->Bool{
+        switch filter{
+        case .all:return true
+        case .unreviewed:return !approved.contains(id)
+        case .edited:return edits[id] != nil
+        case .approved:return approved.contains(id)
+        }
+    }
 }
 enum TranscriptExport {
     static func text(_ seg:LiveSegment,_ edits:[String:String])->String{edits[seg.id] ?? seg.text}
@@ -104,7 +131,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.4.0"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.5.2"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -223,11 +250,45 @@ final class Studio: ObservableObject {
     @Published var duration:Double=0
     @Published var jobStart:Double=0
     @Published var processed:Double=0
-    @Published var completed:[LiveSegment]=[]
+    @Published var completed:[LiveSegment]=[]{didSet{refreshReadingSegment()}}
     @Published var edits:[String:String]=[:]
+    @Published var approvedIDs:Set<String>=[]
+    @Published private(set) var readingSegmentID:String?
+    var readingSegment:LiveSegment?{guard let id=readingSegmentID else{return nil};return completed.first{$0.id==id}}
+    func refreshReadingSegment(){
+        let id=TranscriptReview.at(playbackTime,completed)?.id
+        if readingSegmentID != id{readingSegmentID=id}
+    }
+    func toggleApproval(_ seg:LiveSegment){
+        guard completed.contains(where:{$0.id==seg.id}) else{return}
+        if approvedIDs.contains(seg.id){approvedIDs.remove(seg.id)}else{approvedIDs.insert(seg.id)}
+        scheduleSave()
+    }
     @Published var editingID:String?
     @Published var activeSegmentID:String?
     @Published var saveStatus=""
+    @Published private(set) var projectSaveState:ProjectSaveState = .none
+    @Published private(set) var lastSavedAt:Date?
+    @Published private(set) var projectSaveError=""
+    @Published private(set) var notices:[StudioNotice]=[]
+    var visibleNotice:StudioNotice?{notices.first(where:{$0.kind == .error}) ?? notices.last}
+    func notify(_ kind:NoticeKind,_ source:NoticeSource,_ title:String,_ message:String=""){
+        if kind == .error,notices.contains(where:{$0.source==source && $0.kind==kind && $0.title==title && $0.message==message}){return}
+        notices.removeAll{$0.source==source || ($0.kind != .error && kind != .error)}
+        let notice=StudioNotice(kind:kind,source:source,title:title,message:message)
+        notices.append(notice)
+        if kind != .error{
+            DispatchQueue.main.asyncAfter(deadline:.now()+4.5){[weak self] in self?.dismissNotice(notice.id)}
+        }
+        NSAccessibility.post(element:NSApp.mainWindow as Any? ?? NSApplication.shared,notification:.announcementRequested,userInfo:[.announcement:title+(message.isEmpty ? "":". "+message),.priority:kind == .error ? NSAccessibilityPriorityLevel.high.rawValue:NSAccessibilityPriorityLevel.medium.rawValue])
+    }
+    func dismissNotice(_ id:UUID){notices.removeAll{$0.id==id}}
+    func clearNotice(_ source:NoticeSource){notices.removeAll{$0.source==source}}
+    func showSaveError(){
+        guard !projectSaveError.isEmpty else{return}
+        notify(.error,.save,tr("ذخیره پروژه ناموفق بود","Project could not be saved"),projectSaveError)
+    }
+    func retryProjectSave(){_ = saveProject(manual:true)}
     @Published var saveFailed=false
     private var saveWork:DispatchWorkItem?
     private var playbackLimit:Double?
@@ -243,9 +304,8 @@ final class Studio: ObservableObject {
         return (v?.fileSize.map(Int64.init),v?.contentModificationDate?.timeIntervalSince1970)
     }
     func showActionError(_ message:String){
-        saveFailed=true;saveStatus=message
-        let a=NSAlert();a.alertStyle = .warning;a.messageText=message
-        if let window=NSApp.keyWindow,window.attachedSheet==nil{a.beginSheetModal(for:window){_ in}}else{a.runModal()}
+        if projectSaveState == .failed && message==saveStatus{showSaveError();return}
+        notify(.error,.action,tr("انجام عملیات ممکن نشد","Could not complete the action"),message)
     }
     func choosePanel(_ panel:NSSavePanel,_ action:@escaping(URL)->Void){
         guard !dialogOpen else{return}
@@ -263,8 +323,9 @@ final class Studio: ObservableObject {
         }
     }
     func saveProjectManually(){
-        guard let audio=audio,duration>0,startValid else{showActionError(tr("ابتدا یک فایل صوتی معتبر باز کنید.","Open a valid media file first."));return}
-        if projectURL != nil{if !saveProject(){showActionError(saveStatus)};return}
+        guard let audio=audio,duration>0 else{showActionError(tr("ابتدا یک فایل صوتی یا ویدیویی معتبر باز کنید.","Open a valid audio or video file first."));return}
+        if projectURL != nil{_ = saveProject(manual:true);return}
+        guard startValid else{showActionError(tr("زمان شروع را اصلاح کنید.","Enter a valid start time."));return}
         guard !busy,!autoStarting else{showActionError(tr("پس از آماده شدن پروژه دوباره تلاش کنید.","Wait until the project is initialized."));return}
         let panel=NSSavePanel();panel.canCreateDirectories=true;panel.directoryURL=destination
         panel.allowedContentTypes=[.json];panel.nameFieldStringValue=audio.deletingPathExtension().lastPathComponent+"-"+UUID().uuidString.prefix(8)+".whisper.json"
@@ -273,7 +334,7 @@ final class Studio: ObservableObject {
             guard url.lastPathComponent.hasSuffix(".whisper.json") else{self.showActionError(self.tr("نام فایل باید به whisper.json ختم شود.","Use the .whisper.json extension."));return}
             self.stem=URL(fileURLWithPath:String(url.path.dropLast(".whisper.json".count)))
             self.jobStart=self.parseStart() ?? 0;self.jobLanguage=self.speechLanguage;self.jobModelID=self.ids[self.model]
-            if !self.saveProject(){self.showActionError(self.saveStatus)}
+            _ = self.saveProject(manual:true)
         }
     }
     @discardableResult func resumeTranscription()->Bool{
@@ -294,25 +355,39 @@ final class Studio: ObservableObject {
     func segmentText(_ seg:LiveSegment)->String{TranscriptExport.text(seg,edits)}
     func edit(_ seg:LiveSegment,_ value:String){
         guard completed.contains(where:{$0.id==seg.id}) else{return}
+        guard value != segmentText(seg) else{return}
+        approvedIDs.remove(seg.id)
         if value==seg.text{edits.removeValue(forKey:seg.id)}else{edits[seg.id]=value}
         scheduleSave()
     }
     func scheduleSave(){
+        if projectSaveState != .failed{projectSaveState = .dirty}
         saveWork?.cancel()
         let work=DispatchWorkItem{[weak self] in _=self?.saveProject()}
         saveWork=work;DispatchQueue.main.asyncAfter(deadline:.now()+0.45,execute:work)
     }
-    @discardableResult func saveProject()->Bool{
+    @discardableResult func saveProject(manual:Bool=false)->Bool{
         saveWork?.cancel();saveWork=nil
-        guard let url=projectURL,let audio=audio else{return edits.isEmpty}
-        guard duration>0 else{return edits.isEmpty}
+        guard let url=projectURL,let audio=audio,duration>0 else{
+            if edits.isEmpty && approvedIDs.isEmpty && completed.isEmpty{
+                projectSaveState = .none;return true
+            }
+            projectSaveState = .failed;saveFailed=true
+            projectSaveError=tr("مسیر ذخیره پروژه هنوز آماده نیست. پروژه را ذخیره کنید و دوباره تلاش کنید.","The project save location is unavailable. Save the project and try again.")
+            saveStatus=projectSaveError;showSaveError();return false
+        }
         do{
-            let project=TranscriptProject(schema:1,mediaPath:audio.path,duration:duration,start:jobStart,language:jobLanguage,segments:completed,edits:edits,processed:processed,finished:state == .done,elapsed:elapsed,detectedLanguage:detectedLanguage,modelID:jobModelID,lastRunPath:lastRun?.path,sourceSize:sourceSize,sourceModified:sourceModified)
+            let project=TranscriptProject(schema:1,mediaPath:audio.path,duration:duration,start:jobStart,language:jobLanguage,segments:completed,edits:edits,processed:processed,finished:state == .done,elapsed:elapsed,detectedLanguage:detectedLanguage,modelID:jobModelID,lastRunPath:lastRun?.path,sourceSize:sourceSize,sourceModified:sourceModified,approvedIDs:approvedIDs.sorted())
             let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
             try encoder.encode(project).write(to:url,options:.atomic)
-            saveFailed=false;saveStatus=tr("پروژه ذخیره شد","Project saved");return true
+            saveFailed=false;saveStatus=tr("پروژه ذخیره شد","Project saved")
+            projectSaveState = .saved;lastSavedAt=Date();projectSaveError="";notices.removeAll{$0.source == .save && $0.kind == .error}
+            if manual{clearNotice(.action);notify(.success,.save,tr("پروژه ذخیره شد","Project saved"),url.lastPathComponent)}
+            return true
         }catch{
-            saveFailed=true;saveStatus=tr("ذخیره پروژه ناموفق: ","Project save failed: ")+error.localizedDescription;return false
+            saveFailed=true;projectSaveError=error.localizedDescription
+            saveStatus=tr("ذخیره پروژه ناموفق: ","Project save failed: ")+projectSaveError
+            projectSaveState = .failed;showSaveError();return false
         }
     }
     func exportEdited(_ timed:Bool){
@@ -320,14 +395,16 @@ final class Studio: ObservableObject {
         let panel=NSSavePanel();panel.canCreateDirectories=true;panel.directoryURL=destination
         panel.allowedContentTypes=[timed ? UTType(filenameExtension:"srt") ?? .plainText:.plainText]
         panel.nameFieldStringValue=(audio?.deletingPathExtension().lastPathComponent ?? "Transcript")+"-edited."+(timed ? "srt":"txt")
-        guard panel.runModal() == .OK,let url=panel.url else{return}
+        choosePanel(panel){[weak self] url in self?.writeEditedExport(timed,to:url)}
+    }
+    func writeEditedExport(_ timed:Bool,to url:URL){
         let raw=stem.map{URL(fileURLWithPath:$0.path+(timed ? ".srt":".txt")).standardizedFileURL}
-        guard url.standardizedFileURL != raw else{saveFailed=true;saveStatus=tr("فایل خام را بازنویسی نکنید.","Choose a different file from the raw transcript.");return}
+        guard url.standardizedFileURL != raw,url.standardizedFileURL != projectURL?.standardizedFileURL else{notify(.error,.export,tr("خروجی ذخیره نشد","Export not saved"),tr("برای حفظ فایل اصلی، نام دیگری برای خروجی انتخاب کنید.","Choose a different filename to preserve the original."));return}
         do{
             let text=timed ? TranscriptExport.subtitles(completed,edits):TranscriptExport.clean(completed,edits)
             try text.write(to:url,atomically:true,encoding:.utf8)
-            saveFailed=false;saveStatus=tr("خروجی ویرایش‌شده ذخیره شد","Edited export saved")
-        }catch{saveFailed=true;saveStatus=error.localizedDescription}
+            notify(.success,.export,tr("خروجی ذخیره شد","Export saved"),url.lastPathComponent)
+        }catch{notify(.error,.export,tr("خروجی ذخیره نشد","Export not saved"),error.localizedDescription)}
     }
     func openProject(){
         guard !busy,!autoStarting else{return}
@@ -356,7 +433,7 @@ final class Studio: ObservableObject {
             setAudio(source)
             stem=URL(fileURLWithPath:String(url.path.dropLast(".whisper.json".count)))
             duration=project.duration;jobStart=project.start;start=Self.clock(project.start);jobLanguage=project.language
-            completed=project.segments;edits=project.edits
+            completed=project.segments;edits=project.edits;approvedIDs=Set(project.approvedIDs ?? []).intersection(Set(completed.map(\.id)))
             jobModelID=project.modelID
             if let id=project.modelID,let i=ids.firstIndex(of:id){model=i}
             if languageCodes.contains(project.language){speechLanguage=project.language}
@@ -364,7 +441,7 @@ final class Studio: ObservableObject {
             elapsed=project.elapsed ?? 0;detectedLanguage=project.detectedLanguage ?? (completed.last?.language ?? "")
             processed=min(sourceLength,max(0,project.processed ?? ((completed.map(\.end).max() ?? jobStart)-jobStart)))
             progress=sourceLength>0 ? min(100,processed/sourceLength*100):0
-            state = project.finished==true ? .done:.stopped; if state == .done{progress=100};saveFailed=false;saveStatus=tr("پروژه برای ویرایش باز شد","Project reopened for editing");return true
+            state = project.finished==true ? .done:.stopped; if state == .done{progress=100};saveFailed=false;saveStatus=tr("پروژه برای ویرایش باز شد","Project reopened for editing");projectSaveState = .saved;lastSavedAt=nil;clearNotice(.action);notify(.success,.action,tr("پروژه باز شد","Project opened"),url.lastPathComponent);return true
         }catch{saveFailed=true;saveStatus=tr("باز کردن پروژه ناموفق: ","Could not open project: ")+error.localizedDescription;return false}
     }
     func confirmRestart()->Bool{
@@ -387,7 +464,7 @@ final class Studio: ObservableObject {
     @Published var detectedLanguage=""
     @Published var jobLanguage=""
     @Published var processingSeconds:Double=0
-    @Published var playbackTime:Double=0
+    @Published var playbackTime:Double=0{didSet{refreshReadingSegment()}}
     @Published var playing=false
     let player=AVPlayer()
     @Published var playbackSpeed:Float=1
@@ -464,12 +541,12 @@ final class Studio: ObservableObject {
         return String(format:"%02d:%02d:%02d",n/3600,n/60%60,n%60)
     }
     func resetTranscript(){
-        saveWork?.cancel();saveWork=nil;edits=[:];editingID=nil;saveStatus="";saveFailed=false;completed=[];provisional=[];processed=0;processingSeconds=0;detectedLanguage="";jobLanguage="";jobStart=0
+        saveWork?.cancel();saveWork=nil;projectSaveState = .none;lastSavedAt=nil;projectSaveError="";clearNotice(.save);clearNotice(.action);clearNotice(.playback);clearNotice(.transcription);clearNotice(.export);edits=[:];approvedIDs=[];readingSegmentID=nil;editingID=nil;saveStatus="";saveFailed=false;completed=[];provisional=[];processed=0;processingSeconds=0;detectedLanguage="";jobLanguage="";jobStart=0
     }
     func copyTranscript(){
         guard !completed.isEmpty else{return}
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(TranscriptExport.clean(completed,edits),forType:.string)
+        if NSPasteboard.general.setString(TranscriptExport.clean(completed,edits),forType:.string){notify(.success,.action,tr("متن کپی شد","Transcript copied"))}else{showActionError(tr("کپی متن انجام نشد.","Could not copy the transcript."))}
     }
     func clearSegmentPlayback(){
         playbackGeneration+=1;playbackLimit=nil;activeSegmentID=nil
@@ -487,8 +564,8 @@ final class Studio: ObservableObject {
             DispatchQueue.main.async{
                 guard let self=self,self.playbackGeneration==generation else{return}
                 guard ok,self.player.currentItem?.status != .failed else{
-                    self.clearSegmentPlayback();self.saveFailed=true
-                    self.saveStatus=self.tr("پخش این فایل در پلیر ممکن نیست.","This media cannot be played in the player.");return
+                    self.clearSegmentPlayback()
+                    self.notify(.error,.playback,self.tr("پخش صوت ناموفق بود","Playback failed"),self.tr("پخش این فایل در پلیر ممکن نیست.","This media cannot be played in the player."));return
                 }
                 self.playbackLimit=end
                 self.boundaryObserver=self.player.addBoundaryTimeObserver(forTimes:[NSValue(time:CMTime(seconds:end,preferredTimescale:600))],queue:.main){[weak self] in
@@ -588,7 +665,7 @@ final class Studio: ObservableObject {
         task.executableURL=URL(fileURLWithPath:python)
         task.arguments=[Self.resources+"/download_model.py",ids[i],modelDirectory.path]
         task.standardOutput=pipe;task.standardError=pipe
-        downloadProc=task;downloading=i;downloadState="DOWNLOADING";downloadError="";pauseRequested=false;downloadBuffer=Data()
+        clearNotice(.download);downloadProc=task;downloading=i;downloadState="DOWNLOADING";downloadError="";pauseRequested=false;downloadBuffer=Data()
         pipe.fileHandleForReading.readabilityHandler={[weak self] handle in
             let data=handle.availableData
             if data.isEmpty{handle.readabilityHandler=nil;return}
@@ -600,9 +677,11 @@ final class Studio: ObservableObject {
             if self.pauseRequested || task.terminationStatus==130{self.downloadState="PAUSED"}
             else if task.terminationStatus==0 && self.modelReady[i]{self.downloadState="DONE"}
             else{self.downloadState="ERROR";if self.downloadError.isEmpty{self.downloadError=self.tr("دانلود کامل نشد؛ دوباره ادامه دهید.","Download incomplete; resume to retry.")}}
+            if self.downloadState=="ERROR"{self.notify(.error,.download,self.tr("دریافت مدل ناموفق بود","Model download failed"),self.downloadError)}
+            else if self.downloadState=="DONE"{self.notify(.success,.download,self.tr("مدل آماده استفاده است","Model ready"),self.names[i])}
             if self.autoStarting{self.finishAutoStart(task.terminationStatus==0 && self.modelReady[i] && !self.pauseRequested)}
         }}
-        do{try task.run()}catch{downloadProc=nil;downloading=nil;downloadState="ERROR";downloadError=error.localizedDescription;finishAutoStart(false)}
+        do{try task.run()}catch{downloadProc=nil;downloading=nil;downloadState="ERROR";downloadError=error.localizedDescription;notify(.error,.download,tr("دریافت مدل ناموفق بود","Model download failed"),downloadError);finishAutoStart(false)}
     }
     func consumeDownload(_ data:Data){
         downloadBuffer.append(data)
@@ -671,7 +750,7 @@ final class Studio: ObservableObject {
         }
     }
     func parseStart()->Double?{TimecodeMask.seconds(start)}
-    func fail(_ message:String){error=message;state = .failed}
+    func fail(_ message:String){error=message;state = .failed;notify(.error,.transcription,tr("پردازش ناموفق بود","Transcription failed"),message)}
     func run(resume:Bool=false){
         guard let audio=audio,!busy else{return}
         guard FileManager.default.fileExists(atPath:audio.path) else{fail(tr("فایل صوتی در دسترس نیست.","Media is unavailable."));return}
@@ -693,7 +772,7 @@ final class Studio: ObservableObject {
             if !keepProject{stem=nil};lastRun=nil
         }
         page = .transcript
-        pending=Data();progress=sourceLength>0 ? 100*resumeBase/sourceLength:0;error="";lastLog="";elapsed=elapsedBase;state = .loading;stopRequested=false
+        clearNotice(.transcription);pending=Data();progress=sourceLength>0 ? 100*resumeBase/sourceLength:0;error="";lastLog="";elapsed=elapsedBase;state = .loading;stopRequested=false
         proc=task;startDate=Date()
         do{
             try task.run()
@@ -713,7 +792,9 @@ final class Studio: ObservableObject {
                     if self.stopRequested || status==130{self.state = .stopped}
                     else if status==0{self.state = .done;self.progress=100}
                     else{self.fail(self.lastLog.isEmpty ? self.tr("پردازش ناموفق بود. فایل گزارش را بررسی کنید.","Transcription failed. Check the log file."):self.lastLog)}
-                    _=self.saveProject()
+                    let saved=self.saveProject()
+                    if self.state == .done{self.notify(.success,.transcription,self.tr("رونویسی تکمیل شد","Transcription complete"),self.tr("متن آماده بازبینی و خروجی است.","The transcript is ready to review and export."))}
+                    else if self.state == .stopped{self.notify(.info,.transcription,self.tr("پردازش متوقف شد","Transcription stopped"),saved ? self.tr("بخش‌های تکمیل‌شده محفوظ هستند.","Completed segments are preserved."):"")}
                 }
             }
         }catch{proc=nil;fail(error.localizedDescription)}
@@ -874,74 +955,94 @@ enum TimecodeMask {
         return Double(parts[0]*3600+parts[1]*60+parts[2])
     }
 }
+final class CenteredTimeEditor:NSTextView{
+    override func layout(){
+        super.layout()
+        if let font=font,let manager=layoutManager{
+            let height=manager.defaultLineHeight(for:font)
+            let inset=NSSize(width:0,height:max(0,(bounds.height-height)/2))
+            if abs(textContainerInset.height-inset.height)>0.25{textContainerInset=inset}
+        }
+    }
+    override func mouseDown(with event:NSEvent){
+        let firstClick=window?.firstResponder !== self
+        super.mouseDown(with:event)
+        if firstClick && window?.firstResponder === self && event.clickCount==1 && isEditable{
+            selectAll(nil)
+        }
+    }
+    override func resignFirstResponder()->Bool{
+        let accepted=super.resignFirstResponder()
+        if accepted{setSelectedRange(NSRange(location:0,length:0))}
+        return accepted
+    }
+}
 struct MaskedTimeInput:NSViewRepresentable {
     @Binding var value:String
     let fa:Bool
     @Environment(\.isEnabled) var enabled
     func makeCoordinator()->Coordinator{Coordinator(self)}
-    func makeNSView(context:Context)->NSView{
-        let container=NSView()
-        let field=NSTextField()
-        field.isBordered=false;field.isBezeled=false;field.drawsBackground=false;field.focusRingType = .default
-        field.alignment = .center;field.baseWritingDirection = .leftToRight
-        field.delegate=context.coordinator
-        field.cell?.usesSingleLineMode=true
-        field.setAccessibilityLabel(fa ? "زمان شروع؛ ساعت، دقیقه و ثانیه":"Start time; hours, minutes, seconds")
-        field.translatesAutoresizingMaskIntoConstraints=false
-        container.addSubview(field)
-        NSLayoutConstraint.activate([
-            field.leadingAnchor.constraint(equalTo:container.leadingAnchor),
-            field.trailingAnchor.constraint(equalTo:container.trailingAnchor),
-            field.centerYAnchor.constraint(equalTo:container.centerYAnchor,constant:fa ? 6:0)
-        ])
-        return container
+    func makeNSView(context:Context)->CenteredTimeEditor{
+        let view=CenteredTimeEditor(frame:NSRect(x:0,y:0,width:180,height:38))
+        view.isRichText=false;view.importsGraphics=false;view.drawsBackground=false
+        view.isVerticallyResizable=false;view.isHorizontallyResizable=false
+        view.isAutomaticQuoteSubstitutionEnabled=false;view.isAutomaticDashSubstitutionEnabled=false
+        view.isAutomaticTextReplacementEnabled=false;view.isAutomaticSpellingCorrectionEnabled=false
+        view.textContainer?.widthTracksTextView=true
+        view.textContainer?.heightTracksTextView=false
+        view.textContainer?.containerSize=NSSize(width:180,height:10000)
+        view.textContainer?.maximumNumberOfLines=1
+        view.textContainer?.lineFragmentPadding=0
+        view.alignment = .center;view.baseWritingDirection = .leftToRight
+        view.delegate=context.coordinator
+        view.setAccessibilityLabel(fa ? "زمان شروع؛ ساعت، دقیقه و ثانیه":"Start time; hours, minutes, seconds")
+        return view
     }
-    func updateNSView(_ container:NSView,context:Context){
-        guard let field=container.subviews.first as? NSTextField else{return}
+    func updateNSView(_ view:CenteredTimeEditor,context:Context){
         context.coordinator.parent=self
-        if let center=container.constraints.first(where:{$0.firstAttribute == .centerY}){center.constant=fa ? 6:0}
-        field.isEnabled=enabled
-        field.font=fa ? NSFont(name:"Vazirmatn-Medium",size:19):NSFont.monospacedDigitSystemFont(ofSize:19,weight:.medium)
-        field.placeholderString=TimecodeMask.local("00:00:00",fa)
+        view.isEditable=enabled;view.isSelectable=enabled
+        let f=(fa ? NSFont(name:"Vazirmatn-Medium",size:19):nil) ?? NSFont.monospacedDigitSystemFont(ofSize:19,weight:.medium)
+        if view.font != f{view.font=f}
+        view.textColor=enabled ? .labelColor:.secondaryLabelColor
         let display=TimecodeMask.local(TimecodeMask.canonical(value),fa)
-        if let editor=field.currentEditor() as? NSTextView{
-            if TimecodeMask.canonical(editor.string) != TimecodeMask.canonical(value){
-                editor.string=display;editor.setSelectedRange(NSRange(location:(display as NSString).length,length:0))
-            }
-        }else if field.stringValue != display{field.stringValue=display}
+        if view.window?.firstResponder !== view || TimecodeMask.canonical(view.string) != TimecodeMask.canonical(value){
+            if view.string != display{view.string=display;view.alignment = .center;view.baseWritingDirection = .leftToRight}
+        }
+        if view.window?.firstResponder !== view && view.selectedRange().length>0{
+            view.setSelectedRange(NSRange(location:0,length:0))
+        }
+        view.needsLayout=true
     }
-    final class Coordinator:NSObject,NSTextFieldDelegate{
+    final class Coordinator:NSObject,NSTextViewDelegate{
         var parent:MaskedTimeInput
         init(_ parent:MaskedTimeInput){self.parent=parent}
-        func controlTextDidBeginEditing(_ notification:Notification){
-            if let field=notification.object as? NSTextField{
-                DispatchQueue.main.async{if let editor=field.currentEditor() as? NSTextView{editor.selectAll(nil)}}
-            }
-        }
-        func controlTextDidChange(_ notification:Notification){
-            guard let field=notification.object as? NSTextField,let editor=field.currentEditor() as? NSTextView else{return}
+        func textDidChange(_ notification:Notification){
+            guard let editor=notification.object as? NSTextView else{return}
             let raw=editor.string
             let pos=min(editor.selectedRange().location,(raw as NSString).length)
-            let prefix=(raw as NSString).substring(to:pos)
-            let before=TimecodeMask.digits(prefix).count
+            let before=TimecodeMask.digits((raw as NSString).substring(to:pos)).count
             let formatted=TimecodeMask.local(TimecodeMask.grouped(raw),parent.fa)
             if formatted != raw{
                 editor.string=formatted
+                editor.alignment = .center;editor.baseWritingDirection = .leftToRight
                 var offset=0;var seen=0
-                for c in formatted {
-                    if seen>=before{break}
-                    offset+=1
-                    if c.wholeNumberValue != nil{seen+=1}
-                }
+                for c in formatted{if seen>=before{break};offset+=1;if c.wholeNumberValue != nil{seen+=1}}
                 editor.setSelectedRange(NSRange(location:min(offset,(formatted as NSString).length),length:0))
             }
             parent.value=TimecodeMask.canonical(raw)
         }
-        func controlTextDidEndEditing(_ notification:Notification){
-            guard let field=notification.object as? NSTextField else{return}
-            let canonical=TimecodeMask.canonical(field.stringValue)
-            parent.value=canonical
-            field.stringValue=TimecodeMask.local(canonical,parent.fa)
+        func textDidEndEditing(_ notification:Notification){
+            guard let view=notification.object as? NSTextView else{return}
+            let canonical=TimecodeMask.canonical(view.string)
+            parent.value=canonical;view.string=TimecodeMask.local(canonical,parent.fa);view.alignment = .center
+        }
+        func textView(_ textView:NSTextView,doCommandBy commandSelector:Selector)->Bool{
+            switch commandSelector{
+            case #selector(NSResponder.insertNewline(_:)):textView.window?.makeFirstResponder(nil);return true
+            case #selector(NSResponder.insertTab(_:)):textView.window?.selectNextKeyView(textView);return true
+            case #selector(NSResponder.insertBacktab(_:)):textView.window?.selectPreviousKeyView(textView);return true
+            default:return false
+            }
         }
     }
 }
@@ -1115,7 +1216,8 @@ struct StudioView:View {
     var outline:Color{Color.primary.opacity(scheme == .dark ? 0.075:0.10)}
     var actionColor:Color{Color(red:0.16,green:0.45,blue:0.75)}
     @State private var continuous=false
-    @State private var editedOnly=false
+    @State private var reviewFilter:ReviewFilter = .all
+    @State private var followPlayback=true
     @State private var hoveredSegment:String?
     @State private var outputExpanded=false
     @State private var advancedExpanded=false
@@ -1185,6 +1287,14 @@ struct StudioView:View {
                     }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 }
                 .frame(width:w.detail,height:geo.size.height)
+                .overlay(alignment:.top){
+                    if let notice=s.visibleNotice{
+                        noticeCard(notice)
+                            .frame(maxWidth:min(420,max(240,w.detail-32)))
+                            .padding(.top,58).padding(.horizontal,16)
+                            .id(notice.id)
+                    }
+                }
                 .clipped()
             }.frame(width:geo.size.width,height:geo.size.height,alignment:.leading)
                 .clipped()
@@ -1197,6 +1307,46 @@ struct StudioView:View {
         .frame(minWidth:780,minHeight:580)
     }
 
+    func noticeCard(_ notice:StudioNotice)->some View{
+        let color:Color=notice.kind == .error ? (scheme == .dark ? Color(red:1,green:0.46,blue:0.45):Color(red:0.73,green:0.15,blue:0.18)):notice.kind == .success ? (scheme == .dark ? Color(red:0.42,green:0.83,blue:0.53):Color(red:0.10,green:0.49,blue:0.24)):accent
+        let symbol=notice.kind == .error ? "exclamationmark.triangle.fill":notice.kind == .success ? "checkmark.circle.fill":"info.circle.fill"
+        return HStack(alignment:.top,spacing:12){
+            Image(systemName:symbol).font(.system(size:20,weight:.medium)).foregroundStyle(color)
+                .frame(width:38,height:38).background(color.opacity(0.10),in:RoundedRectangle(cornerRadius:10))
+            VStack(alignment:.leading,spacing:6){
+                Text(notice.title).font(uiFont(14,.semibold)).foregroundStyle(.primary)
+                if !notice.message.isEmpty{
+                    if notice.message.count<=160{
+                        Text(notice.message).font(uiFont(12)).foregroundStyle(.secondary).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading).fixedSize(horizontal:false,vertical:true)
+                    }else{
+                        ScrollView{Text(notice.message).font(uiFont(12)).foregroundStyle(.secondary).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)}
+                            .frame(height:100)
+                    }
+                }
+                if notice.source == .save && notice.kind == .error{
+                    Button(t("تلاش مجدد برای ذخیره","Retry saving")){s.retryProjectSave()}.buttonStyle(.bordered).controlSize(.small).font(uiFont(12,.medium))
+                }else if notice.source == .transcription && notice.kind == .error && s.stem != nil{
+                    Button(t("مشاهده گزارش","View log")){s.openResult("log")}.buttonStyle(.bordered).controlSize(.small).font(uiFont(12,.medium))
+                }
+                if s.notices.count>1{Text(localizedDigits(String(s.notices.count-1))+t(" پیام دیگر"," more messages")).font(uiFont(10)).foregroundStyle(.secondary)}
+            }.frame(maxWidth:.infinity,alignment:.leading)
+            Button{s.dismissNotice(notice.id)}label:{Image(systemName:"xmark").font(.system(size:11,weight:.semibold)).frame(width:26,height:26).background(raised,in:RoundedRectangle(cornerRadius:7))}
+                .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel(t("بستن پیام","Dismiss notification"))
+        }.padding(14).background(surface,in:RoundedRectangle(cornerRadius:14))
+            .overlay(RoundedRectangle(cornerRadius:14).strokeBorder(color.opacity(0.30),lineWidth:1))
+            .shadow(color:.black.opacity(scheme == .dark ? 0.35:0.12),radius:14,x:0,y:6)
+    }
+    var saveIndicator:some View{
+        let status=s.projectSaveState
+        let title=status == .failed ? t("ذخیره ناموفق","Save failed"):status == .dirty ? t("در انتظار ذخیره","Saving changes"):t("ذخیره شده","Saved")
+        let symbol=status == .failed ? "exclamationmark.circle.fill":status == .dirty ? "clock":"checkmark.icloud"
+        return Button{
+            if status == .failed{s.showSaveError()}
+            else if status == .dirty{s.retryProjectSave()}
+            else{s.notify(.info,.save,title,s.lastSavedAt.map{$0.formatted(date:.omitted,time:.shortened)} ?? "")}
+        }label:{Label(title,systemImage:symbol).font(uiFont(11,.medium)).lineLimit(1).foregroundStyle(status == .failed ? Color.red:Color.secondary)}
+        .buttonStyle(.plain).help(title)
+    }
     func resizeDivider(isSidebar:Bool,actual:CGFloat)->some View{
         Rectangle().fill(Color.clear)
             .overlay(Rectangle().fill(outline).frame(width:1))
@@ -1237,14 +1387,14 @@ struct StudioView:View {
     var primaryAction:some View{
         Group{
             if s.busy {
-                Button(role:.destructive){s.stop()}label:{Label(t("توقف تبدیل","Stop transcription"),systemImage:"stop.fill").frame(maxWidth:.infinity)}
-                    .buttonStyle(.bordered).controlSize(.large).disabled(s.state == .stopping)
+                Button(role:.destructive){s.stop()}label:{Label(t("توقف تبدیل","Stop transcription"),systemImage:"stop.fill").font(uiFont(15,.semibold)).frame(maxWidth:.infinity).frame(height:48).foregroundStyle(.white).background(Color(red:0.72,green:0.23,blue:0.25),in:RoundedRectangle(cornerRadius:11))}
+                    .buttonStyle(.plain).disabled(s.state == .stopping).opacity(s.state == .stopping ? 0.5:1)
             }else if s.autoStarting{
-                Button{s.pauseDownload()}label:{Label(t("توقف دانلود","Pause download"),systemImage:"pause.fill").frame(maxWidth:.infinity)}.buttonStyle(.bordered).controlSize(.large)
+                Button{s.pauseDownload()}label:{Label(t("توقف دانلود","Pause download"),systemImage:"pause.fill").font(uiFont(15,.semibold)).frame(maxWidth:.infinity).frame(height:48).foregroundStyle(.white).background(actionColor,in:RoundedRectangle(cornerRadius:11))}.buttonStyle(.plain)
             }else{
                 Button{_=s.requestStart()}label:{
                     Label(s.canResume ? t("ادامه استخراج متن","Resume transcription"):s.selectedReady ? t("شروع تبدیل","Transcribe"):t("دانلود و تبدیل","Download & transcribe"),systemImage:s.canResume || s.selectedReady ? "play.fill":"arrow.down.circle")
-                        .font(uiFont(15,.semibold)).frame(maxWidth:.infinity).padding(.vertical,12)
+                        .font(uiFont(15,.semibold)).frame(maxWidth:.infinity).frame(height:48)
                         .foregroundStyle(.white).background(actionColor,in:RoundedRectangle(cornerRadius:11))
                 }.buttonStyle(.plain).disabled((!s.canResume && !s.canRequestStart) || s.dialogOpen).opacity(s.canResume || s.canRequestStart ? 1:0.45)
                 .keyboardShortcut(.return,modifiers:[.command])
@@ -1257,7 +1407,10 @@ struct StudioView:View {
                 HStack(alignment:.center,spacing:10){
                     VStack(alignment:.leading,spacing:4){
                         Text(s.audio?.deletingPathExtension().lastPathComponent ?? t("استودیوی رونویسی","Transcription studio")).font(uiFont(23,.semibold)).lineLimit(1)
-                        Text(t("رونویسی، ویرایش و خروجی","Transcribe, edit and export")).font(uiFont(12)).foregroundStyle(.secondary)
+                        HStack(spacing:8){
+                            Text(t("رونویسی، ویرایش و خروجی","Transcribe, edit and export")).font(uiFont(12)).foregroundStyle(.secondary).lineLimit(1)
+                            if s.projectSaveState != .none{Circle().fill(Color.secondary.opacity(0.5)).frame(width:3,height:3);saveIndicator}
+                        }
                     }
                     Spacer(minLength:0)
                     Button{s.openProject()}label:{Image(systemName:"folder")}.buttonStyle(.bordered).help(t("باز کردن پروژه","Open project")).disabled(s.busy || s.autoStarting || s.dialogOpen)
@@ -1327,7 +1480,7 @@ struct StudioView:View {
                 Label(s.effectiveLanguage+" · "+s.names[s.model],systemImage:"cpu").font(uiFont(11)).foregroundStyle(.secondary).lineLimit(1)
                 timeMetrics(width<580 ? 2:4)
             }
-            if s.state == .failed{Text(s.error).font(uiFont(12)).foregroundStyle(.red).textSelection(.enabled).lineLimit(4)}
+            if s.state == .failed{Button{s.notify(.error,.transcription,t("پردازش ناموفق بود","Transcription failed"),s.error)}label:{Label(t("مشاهده جزئیات خطا","View error details"),systemImage:"exclamationmark.circle")}.buttonStyle(.borderless).font(uiFont(12,.medium)).foregroundStyle(.red)}
         }.padding(15).background(surface,in:RoundedRectangle(cornerRadius:15)).overlay(RoundedRectangle(cornerRadius:15).strokeBorder(outline))
     }
     func progressBlock(_ fraction:Double)->some View{
@@ -1362,7 +1515,7 @@ struct StudioView:View {
 
     var matchingSegments:[LiveSegment]{
         let all=s.completed+s.provisional
-        return all.filter{(!editedOnly || s.edits[$0.id] != nil || s.editingID==$0.id) && (search.isEmpty || s.segmentText($0).localizedCaseInsensitiveContains(search) || s.editingID==$0.id)}
+        return all.filter{(TranscriptReview.matches(reviewFilter,id:$0.id,edits:s.edits,approved:s.approvedIDs) || s.editingID==$0.id) && (search.isEmpty || s.segmentText($0).localizedCaseInsensitiveContains(search) || s.editingID==$0.id)}
     }
     func transcriptArea(_ width:CGFloat)->some View{
         VStack(spacing:0){
@@ -1373,8 +1526,15 @@ struct StudioView:View {
                 }.padding(3).background(surface,in:RoundedRectangle(cornerRadius:10))
                 Spacer(minLength:2)
                 Menu{
-                    Toggle(t("فقط ویرایش‌شده‌ها","Edited only"),isOn:$editedOnly)
-                    Toggle(t("دنبال کردن متن","Follow live"),isOn:$followLive)
+                    Picker(t("وضعیت بازبینی","Review status"),selection:$reviewFilter){
+                        Text(t("همه قطعات","All segments")).tag(ReviewFilter.all)
+                        Text(t("نیازمند بازبینی","Needs review")).tag(ReviewFilter.unreviewed)
+                        Text(t("ویرایش‌شده","Edited")).tag(ReviewFilter.edited)
+                        Text(t("تاییدشده","Approved")).tag(ReviewFilter.approved)
+                    }
+                    Divider()
+                    Toggle(t("دنبال کردن استخراج زنده","Follow transcription"),isOn:$followLive)
+                    Toggle(t("دنبال کردن پخش صوت","Follow audio playback"),isOn:$followPlayback)
                 }label:{Image(systemName:"line.3.horizontal.decrease")}.menuStyle(.borderlessButton).fixedSize()
                 if !s.completed.isEmpty{
                     Button{s.exportEdited(false)}label:{Image(systemName:"square.and.arrow.down")}.buttonStyle(.bordered)
@@ -1392,17 +1552,24 @@ struct StudioView:View {
                 }label:{Label(t("خروجی","Export"),systemImage:"square.and.arrow.up")}
                 .menuStyle(.borderlessButton).fixedSize()
             }.padding(.horizontal,18).padding(.top,13).padding(.bottom,9)
-            if !s.saveStatus.isEmpty{
-                Label(s.saveStatus,systemImage:s.saveFailed ? "exclamationmark.triangle":"checkmark.icloud")
-                    .font(uiFont(11)).foregroundStyle(s.saveFailed ? Color.red:Color.secondary)
-                    .frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,18).padding(.bottom,6)
-            }
             if !continuous && (!s.completed.isEmpty || !s.provisional.isEmpty){
                 HStack{
                     Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
                     TextField(t("جستجو در متن","Search transcript"),text:$search).textFieldStyle(.plain)
                     if !search.isEmpty{Button{search=""}label:{Image(systemName:"xmark.circle.fill")}.buttonStyle(.borderless)}
                 }.padding(8).background(.quaternary,in:RoundedRectangle(cornerRadius:8)).padding(.horizontal,18).padding(.bottom,10)
+            }
+            if !s.completed.isEmpty{
+                HStack(spacing:10){
+                    Label(localizedDigits(String(s.approvedIDs.count))+" / "+localizedDigits(String(s.completed.count))+" "+t("تاییدشده","approved"),systemImage:"checkmark.circle")
+                        .foregroundStyle(s.approvedIDs.isEmpty ? Color.secondary:Color.green)
+                    Label(localizedDigits(String(s.edits.count))+" "+t("ویرایش‌شده","edited"),systemImage:"pencil").foregroundStyle(.secondary)
+                    Spacer(minLength:0)
+                    Button{followPlayback.toggle()}label:{Label(t("همگام با صوت","Sync audio"),systemImage:followPlayback ? "link.circle.fill":"link.circle")}
+                        .buttonStyle(.plain).foregroundStyle(followPlayback ? accent:Color.secondary)
+                        .help(t("پیمایش خودکار هنگام پخش","Auto-scroll during playback"))
+                }.font(uiFont(11,.medium)).padding(.horizontal,18).padding(.bottom,9)
+                if followPlayback && (s.playing || s.readingSegmentID != nil){ playbackCaption }
             }
             if s.segmentCount==0{
                 VStack(spacing:12){
@@ -1432,8 +1599,17 @@ struct StudioView:View {
                             }
                             Color.clear.frame(height:1).id("end")
                         }.padding(.vertical,6)
-                    }.onChange(of:s.segmentCount){_,_ in if followLive && search.isEmpty && s.editingID==nil{proxy.scrollTo("end",anchor:.bottom)}}
-                    .onChange(of:s.processed){_,_ in if followLive && search.isEmpty && s.editingID==nil{proxy.scrollTo("end",anchor:.bottom)}}
+                    }.onChange(of:s.segmentCount){_,_ in if followLive && !s.playing && reviewFilter == .all && search.isEmpty && s.editingID==nil{proxy.scrollTo("end",anchor:.bottom)}}
+                    .onChange(of:s.processed){_,_ in if followLive && !s.playing && reviewFilter == .all && search.isEmpty && s.editingID==nil{proxy.scrollTo("end",anchor:.bottom)}}
+                    .onChange(of:s.readingSegmentID){_,id in
+                        if followPlayback && search.isEmpty && reviewFilter == .all && s.editingID==nil,let id=id{proxy.scrollTo(id,anchor:.center)}
+                    }
+                    .onChange(of:s.playing){_,playing in
+                        if playing && followPlayback && search.isEmpty && reviewFilter == .all && s.editingID==nil,let id=s.readingSegmentID{proxy.scrollTo(id,anchor:.center)}
+                    }
+                    .onChange(of:followPlayback){_,enabled in
+                        if enabled && search.isEmpty && reviewFilter == .all && s.editingID==nil,let id=s.readingSegmentID{proxy.scrollTo(id,anchor:.center)}
+                    }
                 }
             }
         }.frame(maxWidth:.infinity,maxHeight:.infinity)
@@ -1441,6 +1617,24 @@ struct StudioView:View {
             guard !s.busy,!s.autoStarting,let provider=providers.first else{return false}
             _=provider.loadObject(ofClass:URL.self){url,_ in if let url=url{DispatchQueue.main.async{s.setAudio(url)}}};return true
         }
+    }
+    var playbackCaption:some View{
+        VStack(alignment:.leading,spacing:7){
+            HStack{
+                Label(t("متن همگام با پخش","Playback transcript"),systemImage:"waveform").font(uiFont(11,.medium)).foregroundStyle(accent)
+                Spacer()
+                Text(localizedDigits(Studio.clock(s.playbackTime))).font(uiFont(11).monospacedDigit()).foregroundStyle(.secondary)
+            }
+            if let seg=s.readingSegment{
+                Text(s.segmentText(seg)).font(["fa","ar","he","ur","ps","sd","yi"].contains(seg.language) ? .custom("Vazirmatn-Regular",size:16):.system(size:16))
+                    .lineSpacing(5).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
+                    .environment(\.layoutDirection,["fa","ar","he","ur","ps","sd","yi"].contains(seg.language) ? .rightToLeft:.leftToRight)
+            }else{
+                Text(t("در این بازه متن ثبت‌شده‌ای وجود ندارد.","No committed transcript at this position.")).font(uiFont(12)).foregroundStyle(.secondary)
+            }
+        }.padding(12).background(accent.opacity(0.08),in:RoundedRectangle(cornerRadius:10))
+            .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(accent.opacity(0.25)))
+            .padding(.horizontal,8).padding(.bottom,8)
     }
     func modeButton(_ title:String,_ value:Bool,_ symbol:String)->some View{
         Button{continuous=value;if value{s.editingID=nil;_=s.saveProject()}}label:{
@@ -1453,6 +1647,8 @@ struct StudioView:View {
     func segmentRow(_ seg:LiveSegment,width:CGFloat)->some View{
         let pending=s.provisional.contains(where:{$0.id==seg.id})
         let active=s.activeSegmentID==seg.id && s.playing
+        let current=s.readingSegmentID==seg.id && s.playing
+        let approved=s.approvedIDs.contains(seg.id)
         let editing=s.editingID==seg.id && !pending
         return Group{
             if width>=680{
@@ -1474,8 +1670,8 @@ struct StudioView:View {
                 }
             }
         }.padding(12)
-            .background(active || editing ? accent.opacity(0.15):hoveredSegment==seg.id ? raised:surface,in:RoundedRectangle(cornerRadius:12))
-            .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(active || editing ? accent.opacity(0.9):outline,lineWidth:1))
+            .background(active || current || editing ? accent.opacity(0.15):approved ? Color.green.opacity(0.045):hoveredSegment==seg.id ? raised:surface,in:RoundedRectangle(cornerRadius:12))
+            .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(active || current || editing ? accent.opacity(0.9):approved ? Color.green.opacity(0.45):s.edits[seg.id] != nil ? Color.orange.opacity(0.40):outline,lineWidth:1))
             .onHover{hoveredSegment=$0 ? seg.id:nil}
             .id(seg.id)
     }
@@ -1496,6 +1692,10 @@ struct StudioView:View {
         HStack(spacing:6){
             if pending{Text(t("موقت","Live draft")).font(uiFont(10)).foregroundStyle(.secondary)}
             else{
+                Button{s.toggleApproval(seg)}label:{
+                    Image(systemName:s.approvedIDs.contains(seg.id) ? "checkmark.seal.fill":"checkmark.seal").frame(width:27,height:27)
+                        .foregroundStyle(s.approvedIDs.contains(seg.id) ? Color.green:Color.secondary).background(raised,in:RoundedRectangle(cornerRadius:7))
+                }.buttonStyle(.plain).disabled(editing).help(s.approvedIDs.contains(seg.id) ? t("لغو تایید","Undo approval"):t("تایید متن","Approve text"))
                 Button{
                     if editing{s.editingID=nil;_=s.saveProject()}
                     else{s.editingID=seg.id;followLive=false;if s.activeSegmentID != seg.id || !s.playing{s.playSegment(seg)};editorFocus=seg.id}
@@ -1511,7 +1711,14 @@ struct StudioView:View {
     func segmentTextView(_ seg:LiveSegment,pending:Bool,editing:Bool)->some View{
         let rtl=["fa","ar","he","ur","ps","sd","yi"].contains(seg.language)
         let font:Font=rtl ? .custom("Vazirmatn-Regular",size:15):.system(size:15)
-        return Group{
+        return VStack(alignment:.leading,spacing:6){
+            if !pending{
+                HStack(spacing:8){
+                    if s.approvedIDs.contains(seg.id){Label(t("تاییدشده","Approved"),systemImage:"checkmark.seal.fill").foregroundStyle(Color.green)}
+                    if s.edits[seg.id] != nil{Label(t("ویرایش‌شده","Edited"),systemImage:"pencil").foregroundStyle(Color.orange)}
+                    if !s.approvedIDs.contains(seg.id) && s.edits[seg.id]==nil{Text(t("بازبینی نشده","Unreviewed")).foregroundStyle(.secondary)}
+                }.font(uiFont(10)).lineLimit(1)
+            }
             if editing{
                 TextField(t("متن بخش","Segment text"),text:Binding(get:{s.segmentText(seg)},set:{s.edit(seg,$0)}),axis:.vertical)
                     .textFieldStyle(.roundedBorder).font(font).lineLimit(2...20).focused($editorFocus,equals:seg.id)
@@ -1855,7 +2062,7 @@ struct StudioView:View {
                 }.font(uiFont(12)).foregroundStyle(scheme == .dark ? Color.white:Color.primary).padding(12).background(scheme == .dark ? Color(white:0.16):Color(white:0.94),in:RoundedRectangle(cornerRadius:10))
                 ForEach(0..<3,id:\.self){i in modelRow(i)}
                 if !s.downloadState.isEmpty{Text(s.downloadTitle).font(uiFont(13,.medium)).foregroundStyle(s.downloadState=="ERROR" ? Color.red:Color.secondary)}
-                if !s.downloadError.isEmpty{Text(s.downloadError).font(uiFont(12)).foregroundStyle(.red).textSelection(.enabled)}
+                if s.downloadState=="ERROR"{Button{s.notify(.error,.download,t("دریافت مدل ناموفق بود","Model download failed"),s.downloadError)}label:{Label(t("مشاهده جزئیات خطا","View error details"),systemImage:"exclamationmark.circle")}.buttonStyle(.borderless).font(uiFont(12,.medium)).foregroundStyle(.red)}
                 Panel{
                     VStack(alignment:.leading,spacing:12){
                         groupTitle(t("مدل‌های موجود و محل ذخیره","Existing models & storage"),"externaldrive")
@@ -2052,6 +2259,9 @@ struct StudioView:View {
     }
 
 }
+final class StudioHostingView:NSHostingView<StudioView>{
+    override var acceptsFirstResponder:Bool{true}
+}
 final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
     let studio=Studio()
     var window:NSWindow!
@@ -2122,10 +2332,13 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:1380,height:860),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         window.title="Whisper Local";window.minSize=NSSize(width:800,height:620)
         window.isReleasedWhenClosed=false;window.delegate=self
-        window.contentView=NSHostingView(rootView:StudioView(s:studio))
+        let host=StudioHostingView(rootView:StudioView(s:studio))
+        window.contentView=host
+        window.initialFirstResponder=host
+        window.makeFirstResponder(host)
         window.toolbar=nil;installMenu();installBrand()
         toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
-        window.center();window.makeKeyAndOrderFront(nil);window.makeFirstResponder(nil);NSApp.activate(ignoringOtherApps:true)
+        window.center();window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true);window.makeFirstResponder(host)
         if !studio.captureMode{
             DispatchQueue.main.asyncAfter(deadline:.now()+2){[weak self] in self?.studio.checkUpdates()}
             updateTimer=Timer.scheduledTimer(withTimeInterval:3600,repeats:true){[weak self] _ in self?.studio.checkUpdates()}
@@ -2163,6 +2376,15 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
                 }
                 return
             }
+            if CommandLine.arguments.contains("--test-start-focus"){
+                testStartupFocus(folder);return
+            }
+            if CommandLine.arguments.contains("--test-notices-integration"){
+                testNotices(folder);return
+            }
+            if CommandLine.arguments.contains("--test-review-integration"){
+                testReview(folder);return
+            }
             if CommandLine.arguments.contains("--test-dialogs"){
                 testDialogs(folder,phase:0,remaining:30);return
             }
@@ -2182,6 +2404,179 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
                 }else{studio.run();waitToCapture(folder,remaining:90)}
             }else{
                 waitToCapture(folder,remaining:0)
+            }
+        }
+    }
+    func testStartupFocus(_ folder:URL){
+        func report(_ message:String){
+            try? message.write(to:folder.appendingPathComponent("focus-test.txt"),atomically:true,encoding:.utf8)
+            NSApp.terminate(nil)
+        }
+        func find(_ v:NSView)->CenteredTimeEditor?{
+            if let t=v as? CenteredTimeEditor{return t}
+            for child in v.subviews{if let t=find(child){return t}}
+            return nil
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+1.5){
+            guard let content=self.window.contentView,let field=find(content) else{report("FAIL missing editor");return}
+            guard self.window.firstResponder !== field,field.selectedRange().length==0 else{report("FAIL initial focus: "+String(describing:self.window.firstResponder));return}
+            self.capture(folder.appendingPathComponent("startup-fa.png"))
+            self.studio.fa=false
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                guard let content=self.window.contentView,let field=find(content),self.window.firstResponder !== field,field.selectedRange().length==0 else{report("FAIL English focus");return}
+                self.capture(folder.appendingPathComponent("startup-en.png"))
+                guard self.window.makeFirstResponder(field) else{report("FAIL intentional focus");return}
+                field.selectAll(nil);field.insertText("001930",replacementRange:field.selectedRange())
+                guard self.studio.start=="00:19:30" else{report("FAIL masked typing "+self.studio.start);return}
+                self.window.makeFirstResponder(content)
+                guard field.selectedRange().length==0 else{report("FAIL deselection");return}
+                self.studio.page = .models
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                    self.studio.page = .transcript
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                        guard let content=self.window.contentView,let editor=find(content),self.window.firstResponder !== editor,editor.selectedRange().length==0 else{report("FAIL focus after navigation");return}
+                        report("PASS: Persian and English launch unfocused, intentional focus and masked entry work, selection clears on blur, navigation does not steal focus")
+                    }
+                }
+            }
+        }
+    }
+    func testNotices(_ folder:URL){
+        func report(_ message:String){
+            try? message.write(to:folder.appendingPathComponent("notices-test.txt"),atomically:true,encoding:.utf8)
+        }
+        studio.saveProjectManually()
+        guard studio.visibleNotice?.kind == .error,studio.projectSaveState == .none else{report("FAIL validation notification");NSApp.terminate(nil);return}
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
+            self.capture(folder.appendingPathComponent("notice-error-fa.png"))
+            if let notice=self.studio.visibleNotice{self.studio.dismissNotice(notice.id)}
+            guard self.studio.visibleNotice==nil,let m=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>m+1 else{report("FAIL dismissal or media");NSApp.terminate(nil);return}
+            self.studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[m+1]))
+            self.testNoticesReady(folder,remaining:40,report:report)
+        }
+    }
+    func testNoticesReady(_ folder:URL,remaining:Int,report:@escaping(String)->Void){
+        if studio.duration<2{
+            guard remaining>0 else{report("FAIL media duration");NSApp.terminate(nil);return}
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.5){self.testNoticesReady(folder,remaining:remaining-1,report:report)};return
+        }
+        let seg=LiveSegment(id:"notice-test",start:0,end:1,text:"Sample transcript",language:"en")
+        let good=folder.appendingPathComponent("notice-project")
+        studio.stem=good;studio.completed=[seg];studio.processed=1;studio.jobLanguage="en"
+        guard studio.saveProject(),studio.projectSaveState == .saved,studio.visibleNotice==nil else{report("FAIL quiet autosave");NSApp.terminate(nil);return}
+        studio.edit(seg,"Edited sample")
+        guard studio.projectSaveState == .dirty else{report("FAIL dirty indicator");NSApp.terminate(nil);return}
+        studio.stem=folder.appendingPathComponent("missing-parent/project")
+        guard !studio.saveProject(),studio.projectSaveState == .failed,studio.visibleNotice?.source == .save else{report("FAIL real write error");NSApp.terminate(nil);return}
+        let first=studio.visibleNotice?.id
+        _=studio.saveProject()
+        guard first==studio.visibleNotice?.id else{report("FAIL deduplication");NSApp.terminate(nil);return}
+        studio.notify(.success,.action,"Unrelated action")
+        guard studio.visibleNotice?.source == .save else{report("FAIL priority");NSApp.terminate(nil);return}
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
+            self.capture(folder.appendingPathComponent("notice-save-failure-fa.png"))
+            if let n=self.studio.visibleNotice{self.studio.dismissNotice(n.id)}
+            guard self.studio.projectSaveState == .failed else{report("FAIL error indicator lost");NSApp.terminate(nil);return}
+            self.studio.showSaveError()
+            guard self.studio.visibleNotice?.source == .save else{report("FAIL reopen error");NSApp.terminate(nil);return}
+            self.studio.stem=good
+            self.studio.retryProjectSave()
+            guard self.studio.projectSaveState == .saved,self.studio.visibleNotice?.kind == .success,self.studio.visibleNotice?.source == .save else{report("FAIL retry");NSApp.terminate(nil);return}
+            let saved=self.studio.visibleNotice?.id
+            _=self.studio.saveProject()
+            guard self.studio.visibleNotice?.id==saved else{report("FAIL autosave hides manual success");NSApp.terminate(nil);return}
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
+                self.capture(folder.appendingPathComponent("notice-success-fa.png"))
+                self.studio.fa=false
+                self.studio.showActionError("Open a valid audio or video file first.")
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
+                    self.capture(folder.appendingPathComponent("notice-error-en.png"))
+                    DispatchQueue.main.asyncAfter(deadline:.now()+4.7){
+                        guard self.studio.visibleNotice?.kind == .error,self.studio.projectSaveState == .saved else{report("FAIL persistent error or save state");NSApp.terminate(nil);return}
+                        if let n=self.studio.visibleNotice{self.studio.dismissNotice(n.id)}
+                        guard self.studio.visibleNotice==nil else{report("FAIL timed success dismissal");NSApp.terminate(nil);return}
+                        self.capture(folder.appendingPathComponent("notice-cleared-en.png"))
+                        report("PASS: validation, quiet autosave, dirty status, real write failure, deduplication, priority, persistent failure after dismissal, retry, manual success, timeout and independent save state")
+                        NSApp.terminate(nil)
+                    }
+                }
+            }
+        }
+    }
+    func testReview(_ folder:URL){
+        func report(_ message:String){
+            try? message.write(to:folder.appendingPathComponent("review-test.txt"),atomically:true,encoding:.utf8)
+        }
+        guard let m=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>m+1 else{report("FAIL no media");NSApp.terminate(nil);return}
+        let media=URL(fileURLWithPath:CommandLine.arguments[m+1])
+        studio.setAudio(media)
+        testReviewReady(folder,remaining:40,report:report)
+    }
+    func testReviewReady(_ folder:URL,remaining:Int,report:@escaping(String)->Void){
+        if studio.duration<=5.5{
+            guard remaining>0 else{report("FAIL media duration: \(studio.duration)");NSApp.terminate(nil);return}
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.5){self.testReviewReady(folder,remaining:remaining-1,report:report)};return
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.3){
+            let a=LiveSegment(id:"review-a",start:0,end:1.5,text:"Sample first segment",language:"en")
+            let b=LiveSegment(id:"review-b",start:1.5,end:3.5,text:"Sample second segment",language:"en")
+            let c=LiveSegment(id:"review-c",start:4.5,end:5.5,text:"Sample third segment",language:"en")
+            guard self.studio.duration>5.5 else{report("FAIL media duration");NSApp.terminate(nil);return}
+            self.studio.stem=folder.appendingPathComponent("review")
+            self.studio.completed=[a,b,c];self.studio.processed=5.5;self.studio.jobLanguage="en"
+            self.studio.toggleApproval(a)
+            self.studio.edit(b,"Second revised")
+            self.studio.toggleApproval(b)
+            guard self.studio.approvedIDs==Set([a.id,b.id]),let project=self.studio.projectURL,self.studio.saveProject(),self.studio.loadProject(project),
+                self.studio.approvedIDs==Set([a.id,b.id]),self.studio.edits[b.id]=="Second revised" else{report("FAIL review persistence");NSApp.terminate(nil);return}
+            self.studio.edit(b,"Second revised again")
+            guard self.studio.approvedIDs==Set([a.id]),self.studio.edits[b.id]=="Second revised again" else{report("FAIL invalidate approval");NSApp.terminate(nil);return}
+            self.studio.seek(0)
+            self.studio.togglePlayback()
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.8){
+                guard self.studio.playing,self.studio.readingSegmentID==a.id else{report("FAIL first playback segment");NSApp.terminate(nil);return}
+                self.capture(folder.appendingPathComponent("review-playing-first.png"))
+                DispatchQueue.main.asyncAfter(deadline:.now()+1.3){
+                    guard self.studio.playing,self.studio.readingSegmentID==b.id else{report("FAIL next playback segment: "+String(self.studio.playbackTime));NSApp.terminate(nil);return}
+                    self.capture(folder.appendingPathComponent("review-playing-second.png"))
+                    self.studio.togglePlayback()
+                    self.studio.seek(4)
+                    guard self.studio.readingSegmentID==nil else{report("FAIL silence gap");NSApp.terminate(nil);return}
+                    self.studio.seek(4.6)
+                    guard self.studio.readingSegmentID==c.id else{report("FAIL seek");NSApp.terminate(nil);return}
+                    self.studio.seek(0)
+                    self.testTimeFocus(folder,report:report)
+                }
+            }
+        }
+    }
+    func testTimeFocus(_ folder:URL,report:@escaping(String)->Void){
+        func find(_ v:NSView)->CenteredTimeEditor?{
+            if let t=v as? CenteredTimeEditor{return t}
+            for child in v.subviews{if let t=find(child){return t}}
+            return nil
+        }
+        guard let content=window.contentView,let field=find(content) else{report("FAIL no time field");NSApp.terminate(nil);return}
+        // The reopened unfinished project disables start time. Use a completed test project.
+        studio.state = .done
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+            self.window.makeFirstResponder(nil)
+            field.layoutSubtreeIfNeeded()
+            guard let lm=field.layoutManager,let tc=field.textContainer else{report("FAIL text layout");NSApp.terminate(nil);return}
+            lm.ensureLayout(for:tc)
+            let before=lm.usedRect(for:tc).offsetBy(dx:field.textContainerOrigin.x,dy:field.textContainerOrigin.y)
+            self.capture(folder.appendingPathComponent("time-unfocused.png"))
+            guard self.window.makeFirstResponder(field) else{report("FAIL focus");NSApp.terminate(nil);return}
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.4){
+                field.layoutSubtreeIfNeeded();lm.ensureLayout(for:tc)
+                let after=lm.usedRect(for:tc).offsetBy(dx:field.textContainerOrigin.x,dy:field.textContainerOrigin.y)
+                self.capture(folder.appendingPathComponent("time-focused.png"))
+                guard abs(before.midY-after.midY)<0.5,abs(before.midX-after.midX)<0.5,abs(after.midY-field.bounds.midY)<2 else{report("FAIL center: "+String(describing:before)+" / "+String(describing:after)+" bounds "+String(describing:field.bounds));NSApp.terminate(nil);return}
+                field.selectAll(nil);field.insertText("۰۰۰۰۰۳",replacementRange:field.selectedRange())
+                self.window.makeFirstResponder(nil)
+                guard self.studio.start=="00:00:03" else{report("FAIL time entry: "+self.studio.start);NSApp.terminate(nil);return}
+                report("PASS: review persistence, independent approval, edits invalidate approval, global playback follows next segment, silence and seek, focus alignment, masked Persian input")
+                NSApp.terminate(nil)
             }
         }
     }
@@ -2379,6 +2774,25 @@ if CommandLine.arguments.contains("--test-monitor"){
     if let ps=ResourceMonitor.command("/bin/ps",["-axo","pid=,ppid=,%cpu=,rss=,comm="]){precondition(ResourceMonitor.parseProcesses(ps,root:ProcessInfo.processInfo.processIdentifier).contains{$0.id==ProcessInfo.processInfo.processIdentifier})}else{fatalError("ps unavailable")}
     precondition(ResourceMonitor.ticks() != nil)
     print("7 resource monitoring tests passed");exit(0)
+}
+if CommandLine.arguments.contains("--test-review"){
+    let a=LiveSegment(id:"a",start:1,end:2,text:"A",language:"en")
+    let b=LiveSegment(id:"b",start:2,end:3,text:"B",language:"en")
+    precondition(TranscriptReview.at(0,[a,b])==nil)
+    precondition(TranscriptReview.at(1,[a,b])==a)
+    precondition(TranscriptReview.at(2,[a,b])==b)
+    precondition(TranscriptReview.at(3,[a,b])==nil)
+    precondition(TranscriptReview.at(.nan,[a,b])==nil)
+    precondition(TranscriptReview.matches(.edited,id:"a",edits:["a":"X"],approved:[]))
+    precondition(!TranscriptReview.matches(.approved,id:"a",edits:["a":"X"],approved:[]))
+    precondition(TranscriptReview.matches(.approved,id:"a",edits:[:],approved:["a"]))
+    precondition(!TranscriptReview.matches(.unreviewed,id:"a",edits:[:],approved:["a"]))
+    let old=TranscriptProject(schema:1,mediaPath:"/example.wav",duration:4,start:0,language:"en",segments:[a,b],edits:[:])
+    let decoded=try! JSONDecoder().decode(TranscriptProject.self,from:JSONEncoder().encode(old))
+    precondition(decoded.approvedIDs==nil)
+    var revised=old;revised.approvedIDs=["a"]
+    precondition((try! JSONDecoder().decode(TranscriptProject.self,from:JSONEncoder().encode(revised))).approvedIDs==["a"])
+    print("11 review and timeline tests passed");exit(0)
 }
 if CommandLine.arguments.contains("--test-editor"){
     let a=LiveSegment(id:"a",start:0.1,end:1.75,text:"Original",language:"en")
