@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.1 — Title bar and timecode refinements
+- Native title-bar accessory with app icon and name above the navigation sidebar in each interface direction.
+- Single masked timecode field, automatic colon insertion and Persian/Latin digit input.
+- Eight executable timecode-format and validation tests.
+
 ## 1.6.0 — Product interface polish
 - Segmented, validated timecode input; Persian numeric typography and adaptive dark-mode contrast.
 - Searchable language popovers, full-row model and language selectors, simplified navigation and branded workspace header.

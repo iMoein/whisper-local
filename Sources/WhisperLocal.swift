@@ -250,14 +250,7 @@ final class Studio: ObservableObject {
     }
     func openFolder(){do{try FileManager.default.createDirectory(at:destination,withIntermediateDirectories:true);NSWorkspace.shared.open(destination)}catch{fail(error.localizedDescription)}}
     func openResult(_ ext:String){guard let stem=stem else{return};let url=URL(fileURLWithPath:stem.path+"."+ext);if FileManager.default.fileExists(atPath:url.path){NSWorkspace.shared.open(url)}}
-    func parseStart()->Double?{
-        let normalized=start.map{ c in c.wholeNumberValue.map(String.init) ?? String(c)}.joined()
-        let parts=normalized.trimmingCharacters(in:.whitespacesAndNewlines).split(separator:":",omittingEmptySubsequences:false)
-        guard parts.count==2 || parts.count==3 else{return nil}
-        let nums=parts.compactMap{Double($0)}
-        guard nums.count==parts.count,nums.allSatisfy({$0.isFinite && $0>=0}),nums.last!<60,parts.count==2 || nums[1]<60 else{return nil}
-        return nums.reduce(0){$0*60+$1}
-    }
+    func parseStart()->Double?{TimecodeMask.seconds(start)}
     func fail(_ message:String){error=message;state = .failed}
     func run(){
         guard let audio=audio,!busy else{return}
@@ -420,55 +413,104 @@ struct ChoiceRow:View {
         }
     }
 }
+enum TimecodeMask {
+    static func digits(_ text:String)->String{
+        text.compactMap{c in c.wholeNumberValue.flatMap{$0 < 10 ? String($0):nil}}.joined()
+    }
+    static func grouped(_ raw:String)->String{
+        let d=Array(digits(raw).prefix(6))
+        return stride(from:0,to:d.count,by:2).map{String(d[$0..<min($0+2,d.count)])}.joined(separator:":")
+    }
+    static func canonical(_ raw:String)->String{
+        let d=String(digits(raw).prefix(6))
+        return grouped(String(repeating:"0",count:6-d.count)+d)
+    }
+    static func local(_ text:String,_ fa:Bool)->String{
+        guard fa else{return text}
+        let chars=Array("۰۱۲۳۴۵۶۷۸۹")
+        return text.map{c in c.wholeNumberValue.flatMap{$0<10 ? String(chars[$0]):nil} ?? String(c)}.joined()
+    }
+    static func seconds(_ text:String)->Double?{
+        let d=digits(text)
+        guard d.count<=6 else{return nil}
+        let parts=canonical(d).split(separator:":").compactMap{Int($0)}
+        guard parts.count==3,parts[1]<60,parts[2]<60 else{return nil}
+        return Double(parts[0]*3600+parts[1]*60+parts[2])
+    }
+}
+struct MaskedTimeInput:NSViewRepresentable {
+    @Binding var value:String
+    let fa:Bool
+    @Environment(\.isEnabled) var enabled
+    func makeCoordinator()->Coordinator{Coordinator(self)}
+    func makeNSView(context:Context)->NSTextField{
+        let field=NSTextField()
+        field.isBordered=true;field.isBezeled=true;field.bezelStyle = .roundedBezel
+        field.alignment = .center;field.baseWritingDirection = .leftToRight
+        field.delegate=context.coordinator
+        field.cell?.usesSingleLineMode=true
+        field.setAccessibilityLabel(fa ? "زمان شروع؛ ساعت، دقیقه و ثانیه":"Start time; hours, minutes, seconds")
+        return field
+    }
+    func updateNSView(_ field:NSTextField,context:Context){
+        context.coordinator.parent=self
+        field.isEnabled=enabled
+        field.font=fa ? NSFont(name:"Vazirmatn-Medium",size:16):NSFont.monospacedDigitSystemFont(ofSize:16,weight:.medium)
+        field.placeholderString=TimecodeMask.local("00:00:00",fa)
+        if field.currentEditor()==nil{
+            let display=TimecodeMask.local(TimecodeMask.canonical(value),fa)
+            if field.stringValue != display{field.stringValue=display}
+        }
+    }
+    final class Coordinator:NSObject,NSTextFieldDelegate{
+        var parent:MaskedTimeInput
+        init(_ parent:MaskedTimeInput){self.parent=parent}
+        func controlTextDidBeginEditing(_ notification:Notification){
+            if let field=notification.object as? NSTextField{
+                DispatchQueue.main.async{if let editor=field.currentEditor() as? NSTextView{editor.selectAll(nil)}}
+            }
+        }
+        func controlTextDidChange(_ notification:Notification){
+            guard let field=notification.object as? NSTextField,let editor=field.currentEditor() as? NSTextView else{return}
+            let raw=editor.string
+            let pos=min(editor.selectedRange().location,(raw as NSString).length)
+            let prefix=(raw as NSString).substring(to:pos)
+            let before=TimecodeMask.digits(prefix).count
+            let formatted=TimecodeMask.local(TimecodeMask.grouped(raw),parent.fa)
+            if formatted != raw{
+                editor.string=formatted
+                var offset=0;var seen=0
+                for c in formatted {
+                    if seen>=before{break}
+                    offset+=1
+                    if c.wholeNumberValue != nil{seen+=1}
+                }
+                editor.setSelectedRange(NSRange(location:min(offset,(formatted as NSString).length),length:0))
+            }
+            parent.value=TimecodeMask.canonical(raw)
+        }
+        func controlTextDidEndEditing(_ notification:Notification){
+            guard let field=notification.object as? NSTextField else{return}
+            let canonical=TimecodeMask.canonical(field.stringValue)
+            parent.value=canonical
+            field.stringValue=TimecodeMask.local(canonical,parent.fa)
+        }
+    }
+}
 struct TimecodeField:View {
     @Binding var value:String
     let fa:Bool
     let maximum:Double
-    @State private var parts=["00","00","00"]
-    @FocusState private var focus:Int?
-    private func ascii(_ x:String)->String{x.compactMap{$0.wholeNumberValue.map(String.init)}.joined()}
-    private func local(_ x:String)->String{
-        guard fa else{return x}
-        let digits=Array("۰۱۲۳۴۵۶۷۸۹")
-        return x.map{c in c.wholeNumberValue.flatMap{$0<10 ? String(digits[$0]):nil} ?? String(c)}.joined()
+    var invalid:Bool{
+        guard let seconds=TimecodeMask.seconds(value) else{return true}
+        return maximum>0 && seconds>=maximum
     }
-    private func sync(){
-        let nums=value.split(separator:":").map{ascii(String($0))}
-        let normalized=nums.count==2 ? ["00"]+nums:nums
-        if normalized.count==3{parts=normalized.map{String(format:"%02d",Int($0) ?? 0)}}
-    }
-    private func store(){value=parts.map{String(format:"%02d",Int($0) ?? 0)}.joined(separator:":")}
-    private var seconds:Double{Double(Int(parts[0]) ?? 0)*3600+Double(Int(parts[1]) ?? 0)*60+Double(Int(parts[2]) ?? 0)}
-    private var invalid:Bool{(Int(parts[1]) ?? 0)>59 || (Int(parts[2]) ?? 0)>59 || (maximum>0 && seconds>=maximum)}
     var body:some View{
         VStack(alignment:.leading,spacing:6){
-            HStack(spacing:5){
-                ForEach(0..<3,id:\.self){i in
-                    if i>0{Text(":").foregroundStyle(.secondary)}
-                    VStack(spacing:4){
-                        TextField("00",text:Binding(get:{local(parts[i])},set:{raw in
-                            if raw.contains(":"){
-                                let p=raw.split(separator:":").map{ascii(String($0))}
-                                let q=p.count==2 ? ["00"]+p:p
-                                if q.count==3,q.allSatisfy({!$0.isEmpty && $0.count<=2}){parts=q;store();focus=nil;return}
-                            }
-                            let digits=ascii(raw)
-                            parts[i]=String(digits.suffix(2));store()
-                            if digits.count==2 && i<2{focus=i+1}
-                        })).textFieldStyle(.roundedBorder)
-                            .font(fa ? .custom("Vazirmatn-Medium",size:15):.system(size:15,weight:.medium,design:.monospaced))
-                            .multilineTextAlignment(.center).focused($focus,equals:i)
-                            .frame(minWidth:43,maxWidth:.infinity)
-                            .accessibilityLabel((fa ? ["ساعت","دقیقه","ثانیه"]:["Hours","Minutes","Seconds"])[i])
-                        Text((fa ? ["ساعت","دقیقه","ثانیه"]:["HR","MIN","SEC"])[i]).font(fa ? .custom("Vazirmatn-Regular",size:10):.system(size:10)).foregroundStyle(.secondary)
-                    }
-                }
-            }.environment(\.layoutDirection,.leftToRight)
-            if invalid{Text(fa ? "زمان شروع معتبر نیست.":"Enter a valid start time.").font(.caption).foregroundStyle(.red)}
-        }.onAppear{sync()}.onChange(of:focus){old,new in
-            if let i=old{parts[i]=String(format:"%02d",Int(parts[i]) ?? 0);store()}
-            if new != nil{DispatchQueue.main.async{if let editor=NSApp.keyWindow?.firstResponder as? NSTextView{editor.selectAll(nil)}}}
-        }.onChange(of:value){_,_ in if focus==nil{sync()}}
+            MaskedTimeInput(value:$value,fa:fa).frame(height:30)
+                .environment(\.layoutDirection,.leftToRight)
+            if invalid{Text(fa ? "زمان شروع معتبر نیست.":"Enter a valid start time.").font(fa ? .custom("Vazirmatn-Regular",size:11):.system(size:11)).foregroundStyle(.red)}
+        }
     }
 }
 
@@ -504,11 +546,6 @@ struct StudioView:View {
                     sidebarRow(.models,t("مدل‌ها","Models"),"cpu")
                     sidebarRow(.settings,t("تنظیمات","Settings"),"gearshape")
                     sidebarRow(.about,t("درباره","About"),"info.circle")
-                }header:{
-                    HStack(spacing:9){
-                        Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:33,height:33)
-                        Text("Whisper Local").font(.system(size:12,weight:.semibold)).foregroundStyle(scheme == .dark ? Color.white:Color.black)
-                    }.padding(.vertical,8).accessibilityAddTraits(.isHeader)
                 }
             }.listStyle(.sidebar)
                 .navigationSplitViewColumnWidth(min:170,ideal:194,max:260)
@@ -546,7 +583,6 @@ struct StudioView:View {
     var workspace:some View{
         VStack(spacing:0){
             HStack(alignment:.center,spacing:12){
-                Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:43,height:43)
                 VStack(alignment:.leading,spacing:4){
                     Text(t("رونویسی زنده","Live transcription")).font(uiFont(24,.semibold))
                     Text(s.audio?.lastPathComponent ?? t("فایل صوتی یا ویدیویی را وارد کنید","Import an audio or video file")).font(uiFont(12)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
@@ -602,7 +638,7 @@ struct StudioView:View {
             VStack(alignment:.leading,spacing:7){
                 Text(t("شروع از","Start at")).font(uiFont(12,.medium))
                 TimecodeField(value:$s.start,fa:s.fa,maximum:s.duration).disabled(s.busy || s.autoStarting)
-                Text(t("ساعت، دقیقه و ثانیه؛ برای کل فایل صفر بگذارید.","Hours, minutes and seconds; leave at zero for the entire file.")).font(uiFont(11)).foregroundStyle(.secondary)
+                Text(t("ساعت:دقیقه:ثانیه؛ مثلا ۰۰:۱۹:۳۰","HH:MM:SS; for example 00:19:30")).font(uiFont(11)).foregroundStyle(.secondary)
             }
         }
     }
@@ -911,7 +947,7 @@ struct StudioView:View {
                 Panel{
                     VStack(alignment:.leading,spacing:12){
                         groupTitle(t("اطلاعات محصول","Product information"),"info.circle")
-                        LabeledContent(t("نسخه برنامه","Version")){Text(localizedDigits("1.6.0")+" · Apple Silicon").font(uiFont(13))}
+                        LabeledContent(t("نسخه برنامه","Version")){Text(localizedDigits("1.6.1")+" · Apple Silicon").font(uiFont(13))}
                         Divider()
                         LabeledContent(t("توسعه‌دهنده","Developer")){Link("imoein.com",destination:URL(string:"https://imoein.com")!)}
                         LabeledContent(t("وب‌سایت محصول","Product website")){Link("whisper.imoein.com",destination:Studio.website)}
@@ -944,7 +980,7 @@ struct StudioView:View {
                     VStack(alignment:.leading,spacing:6){
                         Text("Whisper Local").font(.system(size:32,weight:.semibold))
                         Text(t("صدای شما، متن شما، دستگاه شما.","Your voice. Your text. Your device.")).font(uiFont(18,.medium))
-                        Text(t("نسخه ","Version ")+localizedDigits("1.6.0")+" · Apple Silicon · Public Preview").font(uiFont(12)).foregroundStyle(.secondary)
+                        Text(t("نسخه ","Version ")+localizedDigits("1.6.1")+" · Apple Silicon · Public Preview").font(uiFont(12)).foregroundStyle(.secondary)
                     }
                     Spacer()
                 }.padding(.vertical,10)
@@ -983,6 +1019,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
     let studio=Studio()
     var window:NSWindow!
     var toolbarObserver:AnyCancellable?
+    var brandAccessory:NSTitlebarAccessoryViewController?
     let openID=NSToolbarItem.Identifier("openMedia")
     let copyID=NSToolbarItem.Identifier("copyTranscript")
     let modelsID=NSToolbarItem.Identifier("manageModels")
@@ -1011,6 +1048,28 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
         if item.itemIdentifier==openID{return !studio.busy && !studio.autoStarting}
         if item.itemIdentifier==copyID{return !studio.completed.isEmpty}
         return true
+    }
+    func installBrand(){
+        if let old=brandAccessory,let index=window.titlebarAccessoryViewControllers.firstIndex(where:{$0 === old}){window.removeTitlebarAccessoryViewController(at:index)}
+        let vc=NSTitlebarAccessoryViewController()
+        let box=NSView(frame:NSRect(x:0,y:0,width:178,height:34))
+        let image=NSImageView(image:NSApp.applicationIconImage)
+        image.imageScaling = .scaleProportionallyUpOrDown
+        let title=NSTextField(labelWithString:"Whisper Local")
+        title.font = .systemFont(ofSize:13,weight:.semibold)
+        title.textColor = .labelColor
+        image.translatesAutoresizingMaskIntoConstraints=false;title.translatesAutoresizingMaskIntoConstraints=false
+        box.addSubview(image);box.addSubview(title)
+        let rtl=studio.fa
+        NSLayoutConstraint.activate([
+            image.widthAnchor.constraint(equalToConstant:26),image.heightAnchor.constraint(equalToConstant:26),
+            image.centerYAnchor.constraint(equalTo:box.centerYAnchor),title.centerYAnchor.constraint(equalTo:box.centerYAnchor),
+            rtl ? image.trailingAnchor.constraint(equalTo:box.trailingAnchor,constant:-10):image.leadingAnchor.constraint(equalTo:box.leadingAnchor,constant:10),
+            rtl ? title.trailingAnchor.constraint(equalTo:image.leadingAnchor,constant:-8):title.leadingAnchor.constraint(equalTo:image.trailingAnchor,constant:8)
+        ])
+        vc.view=box;vc.layoutAttribute=rtl ? .right:.left
+        window.titleVisibility = .hidden
+        window.addTitlebarAccessoryViewController(vc);brandAccessory=vc
     }
     func installToolbar(){
         let bar=NSToolbar(identifier:"WhisperLocalToolbar")
@@ -1041,8 +1100,8 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
         window.title="Whisper Local";window.minSize=NSSize(width:800,height:620)
         window.isReleasedWhenClosed=false;window.delegate=self
         window.contentView=NSHostingView(rootView:StudioView(s:studio))
-        installToolbar();installMenu()
-        toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installToolbar()}}
+        installToolbar();installMenu();installBrand()
+        toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installToolbar();self?.installBrand()}}
         window.center();window.makeKeyAndOrderFront(nil);window.makeFirstResponder(nil);NSApp.activate(ignoringOtherApps:true)
         if studio.captureMode,let i=CommandLine.arguments.firstIndex(of:"--capture-ui"),CommandLine.arguments.count>i+1{
             let folder=URL(fileURLWithPath:CommandLine.arguments[i+1],isDirectory:true)
@@ -1090,7 +1149,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
         }
     }
     func capture(_ url:URL){
-        guard let view=window.contentView else{return}
+        guard let view=window.contentView?.superview else{return}
         view.layoutSubtreeIfNeeded();view.displayIfNeeded()
         guard let bitmap=view.bitmapImageRepForCachingDisplay(in:view.bounds) else{return}
         view.cacheDisplay(in:view.bounds,to:bitmap)
@@ -1103,6 +1162,17 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
         if studio.busy || studio.downloadBusy{return .terminateCancel};return .terminateNow
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool{true}
+}
+if CommandLine.arguments.contains("--test-timecode"){
+    let cases:[(String,String,Double?)]=[
+        ("1930","00:19:30",1170),("۰۱:۱۹:۳۰","01:19:30",4770),("123456","12:34:56",45296),
+        ("00:60:00","00:60:00",nil),("00:00:60","00:00:60",nil),("","00:00:00",0),
+        ("١٩٣٠","00:19:30",1170),("5","00:00:05",5)
+    ]
+    for (input,expected,seconds) in cases {
+        precondition(TimecodeMask.canonical(input)==expected && TimecodeMask.seconds(input)==seconds,"Timecode test failed: "+input)
+    }
+    print("8 timecode tests passed");exit(0)
 }
 let app=NSApplication.shared
 let delegate=AppDelegate()
