@@ -64,7 +64,114 @@ enum TranscriptExport {
 struct MediaEvent: Decodable {let duration:Double;let start:Double;let requested:String}
 struct CommitEvent: Decodable {let segments:[LiveSegment];let processed:Double;let language:String;let seconds:Double}
 enum JobState { case idle, loading, running, stopping, done, stopped, failed }
+struct UpdateRelease:Decodable {
+    struct Asset:Decodable {
+        let name:String
+        let browser_download_url:String
+        let size:Int64
+    }
+    let tag_name:String
+    let draft:Bool
+    let prerelease:Bool
+    let body:String?
+    let assets:[Asset]
+    static let endpoint=URL(string:"https://api.github.com/repos/iMoein/whisper-local/releases/latest")!
+    static let releases=URL(string:"https://github.com/iMoein/whisper-local/releases")!
+    static func version(_ raw:String)->[Int]?{
+        let text=raw.hasPrefix("v") ? String(raw.dropFirst()):raw
+        let parts=text.split(separator:".",omittingEmptySubsequences:false)
+        guard parts.count==3 else{return nil}
+        var nums:[Int]=[]
+        for part in parts{
+            guard !part.isEmpty,part.allSatisfy({$0.isASCII && $0.isNumber}),let n=Int(part),n>=0 else{return nil}
+            nums.append(n)
+        }
+        return nums
+    }
+    var number:String{tag_name.hasPrefix("v") ? String(tag_name.dropFirst()):tag_name}
+    func isNewer(than installed:String)->Bool{
+        guard !draft,!prerelease,let a=Self.version(installed),let b=Self.version(tag_name) else{return false}
+        return a.lexicographicallyPrecedes(b)
+    }
+    var page:URL{Self.releases.appendingPathComponent("tag").appendingPathComponent(tag_name)}
+    func asset(_ name:String)->Asset?{
+        guard Self.version(tag_name) != nil,!draft,!prerelease else{return nil}
+        let expected=Self.releases.appendingPathComponent("download").appendingPathComponent(tag_name).appendingPathComponent(name)
+        return assets.first{$0.name==name && $0.size>0 && $0.browser_download_url==expected.absoluteString}
+    }
+    var dmg:Asset?{asset("Whisper-Local-"+number+"-macOS-arm64.dmg")}
+    var checksum:Asset?{asset("SHA256SUMS.txt")}
+}
+enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.4.0"}
+    @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
+        didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
+    }
+    @Published var updateState:UpdateCheckState = .idle
+    @Published var updateRelease:UpdateRelease?
+    @Published var updateCheckedAt:Date?
+    @Published var updateError:String=""
+    private var updateLastAttempt:Date?
+    private var updateTask:URLSessionDataTask?
+    private lazy var updateSession:URLSession={
+        let config=URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest=15;config.timeoutIntervalForResource=25
+        config.httpShouldSetCookies=false;config.httpCookieStorage=nil;config.urlCredentialStorage=nil
+        return URLSession(configuration:config)
+    }()
+    func checkUpdates(manual:Bool=false,installed:String?=nil,completion:(()->Void)?=nil){
+        guard updateTask==nil else{return}
+        if !manual{
+            guard automaticUpdates,!captureMode else{return}
+            if let last=updateLastAttempt,Date().timeIntervalSince(last)<6*3600{return}
+        }
+        updateLastAttempt=Date();updateState = .checking;updateError=""
+        var request=URLRequest(url:UpdateRelease.endpoint)
+        request.setValue("application/vnd.github+json",forHTTPHeaderField:"Accept")
+        request.setValue("WhisperLocal/"+Self.appVersion,forHTTPHeaderField:"User-Agent")
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let currentVersion=installed ?? Self.appVersion
+        updateTask=updateSession.dataTask(with:request){[weak self] data,response,error in
+            var release:UpdateRelease?
+            var code=""
+            if error != nil{code="network"}
+            else if let response=response as? HTTPURLResponse{
+                if response.statusCode==403 || response.statusCode==429{code="rate"}
+                else if response.statusCode==404{code="missing"}
+                else if response.statusCode != 200{code="server"}
+                else if let data=data,data.count<2_000_000,let decoded=try? JSONDecoder().decode(UpdateRelease.self,from:data),
+                    !decoded.draft,!decoded.prerelease,UpdateRelease.version(decoded.tag_name) != nil,UpdateRelease.version(currentVersion) != nil{release=decoded}
+                else{code="invalid"}
+            }else{code="network"}
+            DispatchQueue.main.async{
+                guard let self=self else{return}
+                self.updateTask=nil
+                if let release=release{
+                    self.updateCheckedAt=Date()
+                    self.updateRelease=release.isNewer(than:currentVersion) ? release:nil
+                    self.updateState=self.updateRelease==nil ? .current:.available
+                }else{self.updateError=code;self.updateState = .failed}
+                completion?()
+            }
+        }
+        updateTask?.resume()
+    }
+    var updateErrorMessage:String{
+        switch updateError{
+        case "rate":return tr("محدودیت درخواست GitHub؛ کمی بعد دوباره بررسی کنید.","GitHub rate limit; try again later.")
+        case "missing":return tr("نسخه عمومی در GitHub پیدا نشد.","No public release was found on GitHub.")
+        case "invalid":return tr("اطلاعات نسخه قابل اعتبارسنجی نبود.","Release information could not be validated.")
+        case "server":return tr("GitHub پاسخ ناموفق داد؛ دوباره تلاش کنید.","GitHub returned an error; try again.")
+        default:return tr("ارتباط با GitHub برقرار نشد. اینترنت را بررسی کنید.","Could not reach GitHub. Check your internet connection.")
+        }
+    }
+    func openUpdateDownload(){
+        guard let release=updateRelease else{return}
+        if let asset=release.dmg,let url=URL(string:asset.browser_download_url){NSWorkspace.shared.open(url)}
+        else{NSWorkspace.shared.open(release.page)}
+    }
+
     static let root=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("Whisper Local",isDirectory:true).path
     static let resources=Bundle.main.resourceURL!.path
     static let engine=resources+"/Engine/whisper-worker"
@@ -1049,6 +1156,18 @@ struct StudioView:View {
                         sidebarRow(.settings,t("تنظیمات","Settings"),"gearshape")
                         sidebarRow(.about,t("درباره","About"),"info.circle")
                         Spacer()
+                        if let release=s.updateRelease{
+                            Button{s.page = .settings}label:{
+                                HStack(spacing:7){
+                                    Image(systemName:"arrow.down.circle.fill").foregroundStyle(accent)
+                                    VStack(alignment:.leading,spacing:4){
+                                        Text(t("نسخه جدید","Update available")).font(uiFont(11,.semibold))
+                                        Text(localizedDigits(release.number)).font(uiFont(12)).foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength:0)
+                                }.padding(10).frame(maxWidth:.infinity,alignment:.leading).background(raised,in:RoundedRectangle(cornerRadius:10)).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
                         monitorWidget
                     }.padding(12).frame(width:w.sidebar,height:geo.size.height)
                         .background(surface).clipped()
@@ -1802,6 +1921,7 @@ struct StudioView:View {
         ScrollView{
             VStack(alignment:.leading,spacing:20){
                 pageHeader(t("تنظیمات","Settings"),t("تجربه کار با ویسپر لوکال را شخصی‌سازی کنید.","Personalize your Whisper Local experience."),"gearshape")
+                updatePanel
                 Panel{
                     VStack(alignment:.leading,spacing:12){
                         groupTitle(t("رابط کاربری","Appearance"),"paintbrush")
@@ -1823,7 +1943,7 @@ struct StudioView:View {
                 Panel{
                     VStack(alignment:.leading,spacing:12){
                         groupTitle(t("اطلاعات محصول","Product information"),"info.circle")
-                        LabeledContent(t("نسخه برنامه","Version")){Text(localizedDigits("2.3.0")+" · Apple Silicon").font(uiFont(13))}
+                        LabeledContent(t("نسخه برنامه","Version")){Text(localizedDigits(Studio.appVersion)+" · Apple Silicon").font(uiFont(13))}
                         Divider()
                         LabeledContent(t("توسعه‌دهنده","Developer")){Link("imoein.com",destination:URL(string:"https://imoein.com")!)}
                         LabeledContent(t("وب‌سایت محصول","Product website")){Link("whisper.imoein.com",destination:Studio.website)}
@@ -1834,6 +1954,45 @@ struct StudioView:View {
                 }
             }.padding(pageInset).frame(maxWidth:pageContentWidth,alignment:.leading).frame(maxWidth:.infinity,alignment:.top)
         }.background(base)
+    }
+    var updatePanel:some View{
+        Panel{
+            VStack(alignment:.leading,spacing:13){
+                groupTitle(t("به‌روزرسانی نرم‌افزار","Software update"),"arrow.triangle.2.circlepath")
+                LabeledContent(t("نسخه نصب‌شده","Installed version")){Text(localizedDigits(Studio.appVersion)).font(uiFont(13,.medium))}
+                Toggle(t("بررسی خودکار نسخه جدید","Automatically check for updates"),isOn:$s.automaticUpdates)
+                    .toggleStyle(.switch).font(uiFont(13))
+                    .onChange(of:s.automaticUpdates){_,enabled in if enabled{s.checkUpdates(manual:true)}}
+                Text(t("هنگام اجرای برنامه و هر شش ساعت، نسخه عمومی GitHub بررسی می‌شود. هیچ فایل صوتی یا متنی ارسال نمی‌شود.","Checks GitHub on launch and every six hours while running. No audio or transcript is sent.")).font(uiFont(11)).foregroundStyle(.secondary)
+                Divider()
+                HStack(spacing:10){
+                    if s.updateState == .checking{ProgressView().controlSize(.small);Text(t("در حال بررسی نسخه‌ها…","Checking for updates…"))}
+                    else if s.updateState == .failed{Label(s.updateErrorMessage,systemImage:"exclamationmark.circle").foregroundStyle(.orange)}
+                    else if let release=s.updateRelease{Label(t("نسخه جدید آماده دریافت است: ","New version available: ")+localizedDigits(release.number),systemImage:"arrow.down.circle.fill").foregroundStyle(accent)}
+                    else if s.updateState == .current{Label(t("برنامه به‌روز است","You're up to date"),systemImage:"checkmark.circle.fill").foregroundStyle(.green)}
+                    else{Text(t("هنوز بررسی نشده است","Not checked yet")).foregroundStyle(.secondary)}
+                    Spacer(minLength:4)
+                    Button(t("بررسی به‌روزرسانی","Check for updates")){s.checkUpdates(manual:true)}.buttonStyle(.bordered).disabled(s.updateState == .checking)
+                }.font(uiFont(13))
+                if let date=s.updateCheckedAt{Text(t("آخرین بررسی موفق: ","Last successful check: ")+date.formatted(Date.FormatStyle(date:.abbreviated,time:.shortened,locale:Locale(identifier:s.fa ? "fa_IR":"en_US")))).font(uiFont(11)).foregroundStyle(.secondary)}
+                if let release=s.updateRelease{
+                    VStack(alignment:.leading,spacing:12){
+                        Text(t("تغییرات نسخه ","What's new in ")+localizedDigits(release.number)).font(uiFont(14,.semibold))
+                        if let body=release.body,!body.isEmpty{
+                            ScrollView{Text(body).font(uiFont(12)).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)}.frame(maxHeight:150)
+                        }
+                        HStack{
+                            Button{s.openUpdateDownload()}label:{
+                                Label(release.dmg != nil ? t("دریافت فایل نصب","Download installer"):t("مشاهده نسخه","View release"),systemImage:"arrow.down.circle")
+                            }.buttonStyle(.borderedProminent)
+                            Link(t("جزئیات انتشار","Release details"),destination:release.page)
+                            if let checksum=release.checksum,let url=URL(string:checksum.browser_download_url){Link("SHA-256",destination:url)}
+                        }
+                        Text(t("فایل نصب در مرورگر دریافت می‌شود. ابتدا پروژه را ذخیره کنید و پردازش را متوقف کنید؛ پس از بستن برنامه، نسخه جدید را در همان محل جایگزین کنید. فایل نصب هنوز Notarization اپل ندارد.","The installer downloads in your browser. Save your project, stop processing and quit the app before replacing it in the same location. The installer is not yet notarized by Apple.")).font(uiFont(11)).foregroundStyle(.secondary)
+                    }.padding(13).frame(maxWidth:.infinity,alignment:.leading).background(raised,in:RoundedRectangle(cornerRadius:10))
+                }
+            }
+        }
     }
     func folderRow(_ title:String,_ path:String,_ enabled:Bool,_ action:@escaping()->Void)->some View{
         Button(action:action){
@@ -1856,7 +2015,7 @@ struct StudioView:View {
                     VStack(alignment:.leading,spacing:6){
                         Text("Whisper Local").font(.system(size:32,weight:.semibold))
                         Text(t("صدای شما، متن شما، دستگاه شما.","Your voice. Your text. Your device.")).font(uiFont(18,.medium))
-                        Text(t("نسخه ","Version ")+localizedDigits("2.3.0")+" · Apple Silicon").font(uiFont(12)).foregroundStyle(.secondary)
+                        Text(t("نسخه ","Version ")+localizedDigits(Studio.appVersion)+" · Apple Silicon").font(uiFont(12)).foregroundStyle(.secondary)
                     }
                     Spacer()
                 }.padding(.vertical,10)
@@ -1897,6 +2056,8 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
     let studio=Studio()
     var window:NSWindow!
     var toolbarObserver:AnyCancellable?
+    var updateTimer:Timer?
+    @objc func checkForUpdates(){studio.page = .settings;studio.checkUpdates(manual:true)}
     var brandAccessory:NSTitlebarAccessoryViewController?
     @objc func toggleInspector(){studio.inspectorVisible.toggle()}
     @objc func showMonitoring(){studio.page = .monitor}
@@ -1933,6 +2094,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         let main=NSMenu()
         let appItem=NSMenuItem(title:"Whisper Local",action:nil,keyEquivalent:"");main.addItem(appItem);let appMenu=NSMenu(title:"Whisper Local")
         appMenu.addItem(withTitle:studio.tr("درباره Whisper Local","About Whisper Local"),action:#selector(showInfo),keyEquivalent:"").target=self
+        appMenu.addItem(withTitle:studio.tr("بررسی به‌روزرسانی","Check for Updates…"),action:#selector(checkForUpdates),keyEquivalent:"").target=self
         appMenu.addItem(.separator());appMenu.addItem(withTitle:studio.tr("خروج از Whisper Local","Quit Whisper Local"),action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q");appItem.submenu=appMenu
         let fileItem=NSMenuItem(title:studio.tr("فایل","File"),action:nil,keyEquivalent:"");main.addItem(fileItem);let fileMenu=NSMenu(title:studio.tr("فایل","File"))
         fileMenu.addItem(withTitle:studio.tr("باز کردن فایل","Open media"),action:#selector(openMedia),keyEquivalent:"o").target=self
@@ -1964,12 +2126,43 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         window.toolbar=nil;installMenu();installBrand()
         toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
         window.center();window.makeKeyAndOrderFront(nil);window.makeFirstResponder(nil);NSApp.activate(ignoringOtherApps:true)
+        if !studio.captureMode{
+            DispatchQueue.main.asyncAfter(deadline:.now()+2){[weak self] in self?.studio.checkUpdates()}
+            updateTimer=Timer.scheduledTimer(withTimeInterval:3600,repeats:true){[weak self] _ in self?.studio.checkUpdates()}
+        }
         if studio.captureMode,let i=CommandLine.arguments.firstIndex(of:"--capture-ui"),CommandLine.arguments.count>i+1{
             let folder=URL(fileURLWithPath:CommandLine.arguments[i+1],isDirectory:true)
             try? FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
             window.setContentSize(NSSize(width:1380,height:860))
             window.appearance=NSAppearance(named:CommandLine.arguments.contains("--capture-dark") ? .darkAqua:.aqua)
             studio.fa=true;studio.speechLanguage="fa";studio.model=1
+            if CommandLine.arguments.contains("--test-update-live"){
+                studio.page = .settings
+                studio.checkUpdates(manual:true,installed:"2.2.0"){[weak self] in
+                    guard let self=self else{return}
+                    let found=self.studio.updateRelease
+                    let result=(self.studio.updateState == .available && found?.dmg != nil && found?.checksum != nil) ? "PASS: real GitHub release detected from older installed version; DMG and checksum validated":"FAIL: "+self.studio.updateErrorMessage
+                    try? result.write(to:folder.appendingPathComponent("update-live.txt"),atomically:true,encoding:.utf8)
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.7){[self] in
+                        self.capture(folder.appendingPathComponent("update-available-test.png"))
+                        self.studio.checkUpdates(manual:true){[weak self] in
+                        guard let self=self else{return}
+                        let status=self.studio.updateState == .current ? "PASS: current version does not show a false update":"FAIL: "+self.studio.updateErrorMessage
+                        try? status.write(to:folder.appendingPathComponent("update-current.txt"),atomically:true,encoding:.utf8)
+                        self.studio.fa=true
+                        DispatchQueue.main.asyncAfter(deadline:.now()+1){
+                            self.capture(folder.appendingPathComponent("whisper-settings-fa.png"))
+                            self.studio.fa=false
+                            DispatchQueue.main.asyncAfter(deadline:.now()+1){
+                                self.capture(folder.appendingPathComponent("whisper-settings-en.png"))
+                                NSApp.terminate(nil)
+                            }
+                        }
+                        }
+                    }
+                }
+                return
+            }
             if CommandLine.arguments.contains("--test-dialogs"){
                 testDialogs(folder,phase:0,remaining:30);return
             }
@@ -2158,6 +2351,23 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         if studio.busy || studio.downloadBusy{return .terminateCancel};return studio.saveProject() ? .terminateNow:.terminateCancel
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool{true}
+}
+if CommandLine.arguments.contains("--test-update"){
+    let a=UpdateRelease.Asset(name:"Whisper-Local-2.10.0-macOS-arm64.dmg",browser_download_url:"https://github.com/iMoein/whisper-local/releases/download/v2.10.0/Whisper-Local-2.10.0-macOS-arm64.dmg",size:123)
+    let good=UpdateRelease(tag_name:"v2.10.0",draft:false,prerelease:false,body:nil,assets:[a])
+    precondition(good.isNewer(than:"2.9.9"))
+    precondition(!good.isNewer(than:"2.10.0"))
+    precondition(!good.isNewer(than:"3.0.0"))
+    precondition(UpdateRelease.version("v2.4.0")==[2,4,0])
+    precondition(UpdateRelease.version("v2.4.0-beta.1")==nil)
+    precondition(UpdateRelease.version("2..4")==nil)
+    precondition(good.dmg?.size==123)
+    precondition(good.checksum==nil)
+    let bad=UpdateRelease.Asset(name:a.name,browser_download_url:"https://example.com/file.dmg",size:123)
+    precondition(UpdateRelease(tag_name:good.tag_name,draft:false,prerelease:false,body:nil,assets:[bad]).dmg==nil)
+    precondition(!UpdateRelease(tag_name:good.tag_name,draft:true,prerelease:false,body:nil,assets:[]).isNewer(than:"2.0.0"))
+    precondition(!UpdateRelease(tag_name:good.tag_name,draft:false,prerelease:true,body:nil,assets:[]).isNewer(than:"2.0.0"))
+    print("11 update tests passed");exit(0)
 }
 if CommandLine.arguments.contains("--test-monitor"){
     let rows=ResourceMonitor.parseProcesses("1 0 0.1 100 /sbin/launchd\n10 1 4.0 1024 /App\n11 10 60.0 2048 /whisper-worker\n12 11 2.0 512 /ffmpeg\n13 1 80.0 9999 /Other\n14 10 0.1 100 /bin/ps",root:10)

@@ -6,7 +6,7 @@
 
 Whisper Local converts audio and video speech to timestamped text on your Mac without a cloud transcription service. It has a bilingual, native SwiftUI interface with Persian RTL and English LTR layouts, and uses the Metal-accelerated whisper.cpp engine.
 
-## Version 2.3.0
+## Version 2.4.0
 
 Whisper Local is publicly distributed through GitHub Releases. Feedback and bug reports are welcome through [Issues](https://github.com/iMoein/whisper-local/issues).
 
@@ -47,6 +47,10 @@ Actual app views captured with local paths redacted for publication.
 ## Transcription and editing studio
 
 Click a transcript segment or its play button to play its original time range; playback stops at the end of that segment. Pencil edits committed text, and the restore control returns it to the original. Each segment has start/end timestamps. Edits are automatically saved to a local `.whisper.json` project alongside raw TXT/SRT files. Reopen a project from File → Open project; its original media must remain accessible at the saved path. Export clean continuous TXT or edited SRT from the transcript toolbar. Stop and reopen a project, then choose Resume transcription to continue at the last committed 60-second chunk boundary, retaining previous text and edits. The incomplete chunk is reprocessed. The original source file and model must remain available. Restart from beginning preserves the previous project and creates separate output files. Timing is segment-level, not word-level.
+
+## Software updates
+
+From 2.4.0 onward, Whisper Local checks GitHub Releases at launch and every six hours while running (optional). Use Settings → Software update or the Whisper Local menu to check manually. A new stable release displays an in-app notification, release notes, and the official DMG download link; SHA-256 checksums are linked when available. Download in the browser, verify the checksum, save your work, quit the app and replace the old app. No silent download or installation is performed. Models and project files remain separate. Only public release metadata is requested; no audio or transcript is sent.
 
 ## Models
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.4.0 — Software update checks
+- Optional automatic and manual GitHub stable-release checks, in-app availability notice, release notes, official installer and checksum links.
+- Version ordering, asset URL validation and real GitHub API integration tested. Installation remains user-controlled.
+
 ## 2.3.0 — Consistent workspace and public release
 - Always-visible navigation, unified page widths, centered masked start time, simplified About with releases and feedback links.
 - Includes local 2.0–2.2 improvements: minimal grayscale/blue UI, waveform playback, continuous transcript, hardware monitoring, native file dialogs and resumable transcription projects.
