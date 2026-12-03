@@ -14,13 +14,20 @@ Actual app views captured with local paths redacted for publication.
 
 ![Whisper Local — Persian interface](docs/screenshots/whisper-local-fa.png)
 
+![Model library](docs/screenshots/whisper-models-fa.png)
+
+![Settings](docs/screenshots/whisper-settings-fa.png)
+
+![About Whisper Local](docs/screenshots/whisper-about-fa.png)
+
 ## Features
 
 - Native SwiftUI workspace with NavigationSplitView, customizable AppKit toolbar, resizable settings inspector and grouped preferences. Built with the installed Xcode 27.2 SDK; standard system controls adopt the current macOS appearance.
 - System light/dark appearance, Vazirmatn for Persian and San Francisco for English.
 - Persian (default) or selectable speech language, including automatic detection. Interface language and speech language are independent; transcription does not translate audio.
-- Import or drag/drop audio/video; optional starting timestamp (MM:SS or HH:MM:SS).
-- Model management, in-app downloads with pause/resume, retries, disk-space checks and SHA-256 verification.
+- Import or drag/drop audio/video; segmented HH:MM:SS start-time input with validation.
+- Searchable language selection and full-row model/language controls. Persian UI uses Vazirmatn for numeric counters as well as text.
+- Model library, in-app downloads with pause/resume, retries, disk-space checks and SHA-256 verification. Download & transcribe downloads the selected missing model with explicit user approval, verifies it, and starts the requested transcription.
 - Configurable shared model and output directories. Existing compatible models can be reused.
 - Apple Metal acceleration; one transcription job at a time.
 - Live segment previews from whisper.cpp callbacks, committed text, language detection, audio covered/remaining, wall-clock time and estimated processing time.

@@ -6,7 +6,7 @@ import CoreText
 import AVFoundation
 
 enum WorkspacePage: String, CaseIterable, Identifiable {
-    case transcript, models, settings
+    case transcript, models, settings, about
     var id:String{rawValue}
 }
 struct LiveSegment: Codable, Identifiable, Equatable {
@@ -38,7 +38,24 @@ final class Studio: ObservableObject {
     let languageCodes=["fa","en","auto","ar","tr","de","fr","es","nl","ru","zh","ja","ko","pt","it","hi","ur","az","uk","pl","ca","sv","id","fi","vi","he","el","ms","cs","ro","da","hu","ta","no","th","hr","bg","lt","la","mi","ml","cy","sk","te","lv","bn","sr","sl","kn","et","mk","br","eu","is","hy","ne","mn","bs","kk","sq","sw","gl","mr","pa","si","km","sn","yo","so","af","oc","ka","be","tg","sd","gu","am","yi","lo","uz","fo","ht","ps","tk","nn","mt","sa","lb","my","bo","tl","mg","as","tt","haw","ln","ha","ba","jw","su","yue"]
     @Published var speechLanguage=UserDefaults.standard.string(forKey:"speechLanguage") ?? "fa" {didSet{if !captureMode{UserDefaults.standard.set(speechLanguage,forKey:"speechLanguage")}}}
     @Published var page:WorkspacePage? = .transcript
-    @Published var showAbout=false
+    @Published var autoStarting=false
+    private var autoStartSignature:[String]?
+    private var jobSignature:[String]{[audio?.path ?? "",String(model),speechLanguage,start,destination.path,modelDirectory.path]}
+    var startValid:Bool{guard let x=parseStart() else{return false};return duration<=0 || x<duration}
+    var canRequestStart:Bool{
+        audio != nil && startValid && volumeReady && dependenciesReady && !busy && !autoStarting && (selectedReady || (!downloadBusy && !externalPartial[model]))
+    }
+    func requestStart(){
+        guard canRequestStart else{return}
+        if selectedReady{run();return}
+        autoStartSignature=jobSignature;autoStarting=true;beginDownload(model)
+        if !downloadBusy{autoStartSignature=nil;autoStarting=false}
+    }
+    func finishAutoStart(_ success:Bool){
+        let shouldStart=success && autoStartSignature==jobSignature && selectedReady
+        autoStartSignature=nil;autoStarting=false
+        if shouldStart{run()}
+    }
     @Published var duration:Double=0
     @Published var jobStart:Double=0
     @Published var processed:Double=0
@@ -111,7 +128,7 @@ final class Studio: ObservableObject {
     @Published var model=UserDefaults.standard.object(forKey:"selectedModel") as? Int ?? 1 {didSet{if !captureMode{UserDefaults.standard.set(model,forKey:"selectedModel")}}}
     @Published var audio:URL?
     @Published var destination=URL(fileURLWithPath:UserDefaults.standard.string(forKey:"outputDirectory") ?? FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("Whisper Local",isDirectory:true).path,isDirectory:true)
-    @Published var start="00:00"
+    @Published var start="00:00:00"
     @Published var state:JobState = .idle
     @Published var progress=0.0
     @Published var error=""
@@ -175,8 +192,9 @@ final class Studio: ObservableObject {
             if self.pauseRequested || task.terminationStatus==130{self.downloadState="PAUSED"}
             else if task.terminationStatus==0 && self.modelReady[i]{self.downloadState="DONE"}
             else{self.downloadState="ERROR";if self.downloadError.isEmpty{self.downloadError=self.tr("دانلود کامل نشد؛ دوباره ادامه دهید.","Download incomplete; resume to retry.")}}
+            if self.autoStarting{self.finishAutoStart(task.terminationStatus==0 && self.modelReady[i] && !self.pauseRequested)}
         }}
-        do{try task.run()}catch{downloadProc=nil;downloading=nil;downloadState="ERROR";downloadError=error.localizedDescription}
+        do{try task.run()}catch{downloadProc=nil;downloading=nil;downloadState="ERROR";downloadError=error.localizedDescription;finishAutoStart(false)}
     }
     func consumeDownload(_ data:Data){
         downloadBuffer.append(data)
@@ -187,7 +205,7 @@ final class Studio: ObservableObject {
             else if ["VERIFYING","RETRYING","PAUSED","DONE"].contains(line){downloadState=line}
         }
     }
-    func pauseDownload(){guard let p=downloadProc,p.isRunning else{return};pauseRequested=true;downloadState="PAUSING";p.terminate()}
+    func pauseDownload(){guard let p=downloadProc,p.isRunning else{return};pauseRequested=true;autoStartSignature=nil;autoStarting=false;downloadState="PAUSING";p.terminate()}
     var downloadTitle:String{
         switch downloadState {
         case "VERIFYING":return tr("در حال بررسی صحت فایل","Verifying SHA-256")
@@ -200,6 +218,7 @@ final class Studio: ObservableObject {
         }
     }
     func pickAudio(){
+        guard !busy,!autoStarting else{return}
         let panel=NSOpenPanel()
         panel.canChooseDirectories=false;panel.allowsMultipleSelection=false
         panel.allowedContentTypes=[.audio,.movie,.mpeg4Movie]
@@ -207,7 +226,7 @@ final class Studio: ObservableObject {
         if panel.runModal() == .OK,let url=panel.url{setAudio(url)}
     }
     func setAudio(_ url:URL){
-        guard !busy,url.isFileURL else{return}
+        guard !busy,!autoStarting,url.isFileURL else{return}
         mediaTask?.cancel();player.pause();playing=false;playbackTime=0
         audio=url;state = .idle;error="";progress=0;stem=nil;elapsed=0;duration=0;resetTranscript();page = .transcript
         let asset=AVURLAsset(url:url)
@@ -225,6 +244,7 @@ final class Studio: ObservableObject {
         NSWorkspace.shared.open(modelDirectory)
     }
     func pickDestination(){
+        guard !busy,!autoStarting else{return}
         let panel=NSOpenPanel();panel.canChooseFiles=false;panel.canChooseDirectories=true;panel.canCreateDirectories=true;panel.directoryURL=destination
         if panel.runModal() == .OK,let url=panel.url{destination=url;UserDefaults.standard.set(url.path,forKey:"outputDirectory")}
     }
@@ -323,10 +343,141 @@ struct Panel<Content:View>:View {
             .overlay(RoundedRectangle(cornerRadius:16).strokeBorder(Color.primary.opacity(0.09),lineWidth:1))
     }
 }
+struct ChoiceItem:Identifiable {
+    let id:String
+    let title:String
+    var subtitle:String=""
+    var icon:String=""
+}
+struct ChoiceRow:View {
+    let title:String
+    let icon:String
+    let value:String
+    let items:[ChoiceItem]
+    let selection:String
+    let fa:Bool
+    let enabled:Bool
+    let searchable:Bool
+    let choose:(String)->Void
+    @State private var open=false
+    @State private var query=""
+    @FocusState private var searchFocus:Bool
+    @Environment(\.colorScheme) var scheme
+    var font:Font{fa ? .custom("Vazirmatn-Regular",size:13):.system(size:13)}
+    var filtered:[ChoiceItem]{
+        let term=query.trimmingCharacters(in:.whitespacesAndNewlines)
+        return term.isEmpty ? items:items.filter{ $0.title.localizedCaseInsensitiveContains(term) || $0.subtitle.localizedCaseInsensitiveContains(term) || $0.id.localizedCaseInsensitiveContains(term)}
+    }
+    var body:some View {
+        Button{query="";open=true}label:{
+            HStack(spacing:10){
+                Image(systemName:icon).font(.system(size:15)).foregroundStyle(.secondary).frame(width:22)
+                VStack(alignment:.leading,spacing:4){
+                    Text(title).font(font).foregroundStyle(.primary)
+                    Text(value).font(font).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength:8)
+                Image(systemName:"chevron.up.chevron.down").font(.system(size:10,weight:.semibold)).foregroundStyle(.secondary)
+            }.padding(.horizontal,12).padding(.vertical,11)
+                .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+        .background(.quaternary.opacity(0.55),in:RoundedRectangle(cornerRadius:10))
+        .disabled(!enabled)
+        .accessibilityLabel(title).accessibilityValue(value)
+        .popover(isPresented:$open,arrowEdge:.bottom){
+            VStack(alignment:.leading,spacing:9){
+                Text(title).font(fa ? .custom("Vazirmatn-SemiBold",size:15):.system(size:15,weight:.semibold)).padding(.horizontal,4)
+                if searchable{
+                    HStack{
+                        Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                        TextField(fa ? "جستجوی زبان…":"Search languages…",text:$query).textFieldStyle(.plain).focused($searchFocus).font(font)
+                        if !query.isEmpty{Button{query=""}label:{Image(systemName:"xmark.circle.fill")}.buttonStyle(.plain)}
+                    }.padding(9).background(.quaternary,in:RoundedRectangle(cornerRadius:8))
+                }
+                ScrollView{
+                    LazyVStack(spacing:2){
+                        ForEach(filtered){item in
+                            Button{choose(item.id);open=false}label:{
+                                HStack(spacing:10){
+                                    if !item.icon.isEmpty{Image(systemName:item.icon).frame(width:20).foregroundStyle(.secondary)}
+                                    VStack(alignment:.leading,spacing:3){
+                                        Text(item.title).font(font).foregroundStyle(.primary)
+                                        if !item.subtitle.isEmpty{Text(item.subtitle).font(fa ? .custom("Vazirmatn-Regular",size:11):.system(size:11)).foregroundStyle(.secondary)}
+                                    }
+                                    Spacer()
+                                    if selection==item.id{Image(systemName:"checkmark").font(.system(size:12,weight:.semibold)).foregroundStyle(Color.accentColor)}
+                                }.padding(9).frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                                .background(selection==item.id ? (scheme == .dark ? Color(white:0.24):Color(white:0.91)):Color.clear,in:RoundedRectangle(cornerRadius:8))
+                                .accessibilityAddTraits(selection==item.id ? .isSelected:[])
+                        }
+                        if filtered.isEmpty{Text(fa ? "نتیجه‌ای یافت نشد":"No results").font(font).foregroundStyle(.secondary).padding(20)}
+                    }
+                }.frame(height:searchable ? 300:CGFloat(min(5,items.count))*52)
+            }.padding(14).frame(width:315)
+                .environment(\.layoutDirection,fa ? .rightToLeft:.leftToRight)
+                .onAppear{if searchable{searchFocus=true}}
+        }
+    }
+}
+struct TimecodeField:View {
+    @Binding var value:String
+    let fa:Bool
+    let maximum:Double
+    @State private var parts=["00","00","00"]
+    @FocusState private var focus:Int?
+    private func ascii(_ x:String)->String{x.compactMap{$0.wholeNumberValue.map(String.init)}.joined()}
+    private func local(_ x:String)->String{
+        guard fa else{return x}
+        let digits=Array("۰۱۲۳۴۵۶۷۸۹")
+        return x.map{c in c.wholeNumberValue.flatMap{$0<10 ? String(digits[$0]):nil} ?? String(c)}.joined()
+    }
+    private func sync(){
+        let nums=value.split(separator:":").map{ascii(String($0))}
+        let normalized=nums.count==2 ? ["00"]+nums:nums
+        if normalized.count==3{parts=normalized.map{String(format:"%02d",Int($0) ?? 0)}}
+    }
+    private func store(){value=parts.map{String(format:"%02d",Int($0) ?? 0)}.joined(separator:":")}
+    private var seconds:Double{Double(Int(parts[0]) ?? 0)*3600+Double(Int(parts[1]) ?? 0)*60+Double(Int(parts[2]) ?? 0)}
+    private var invalid:Bool{(Int(parts[1]) ?? 0)>59 || (Int(parts[2]) ?? 0)>59 || (maximum>0 && seconds>=maximum)}
+    var body:some View{
+        VStack(alignment:.leading,spacing:6){
+            HStack(spacing:5){
+                ForEach(0..<3,id:\.self){i in
+                    if i>0{Text(":").foregroundStyle(.secondary)}
+                    VStack(spacing:4){
+                        TextField("00",text:Binding(get:{local(parts[i])},set:{raw in
+                            if raw.contains(":"){
+                                let p=raw.split(separator:":").map{ascii(String($0))}
+                                let q=p.count==2 ? ["00"]+p:p
+                                if q.count==3,q.allSatisfy({!$0.isEmpty && $0.count<=2}){parts=q;store();focus=nil;return}
+                            }
+                            let digits=ascii(raw)
+                            parts[i]=String(digits.suffix(2));store()
+                            if digits.count==2 && i<2{focus=i+1}
+                        })).textFieldStyle(.roundedBorder)
+                            .font(fa ? .custom("Vazirmatn-Medium",size:15):.system(size:15,weight:.medium,design:.monospaced))
+                            .multilineTextAlignment(.center).focused($focus,equals:i)
+                            .frame(minWidth:43,maxWidth:.infinity)
+                            .accessibilityLabel((fa ? ["ساعت","دقیقه","ثانیه"]:["Hours","Minutes","Seconds"])[i])
+                        Text((fa ? ["ساعت","دقیقه","ثانیه"]:["HR","MIN","SEC"])[i]).font(fa ? .custom("Vazirmatn-Regular",size:10):.system(size:10)).foregroundStyle(.secondary)
+                    }
+                }
+            }.environment(\.layoutDirection,.leftToRight)
+            if invalid{Text(fa ? "زمان شروع معتبر نیست.":"Enter a valid start time.").font(.caption).foregroundStyle(.red)}
+        }.onAppear{sync()}.onChange(of:focus){old,new in
+            if let i=old{parts[i]=String(format:"%02d",Int(parts[i]) ?? 0);store()}
+            if new != nil{DispatchQueue.main.async{if let editor=NSApp.keyWindow?.firstResponder as? NSTextView{editor.selectAll(nil)}}}
+        }.onChange(of:value){_,_ in if focus==nil{sync()}}
+    }
+}
+
 struct StudioView:View {
     @ObservedObject var s:Studio
     @State private var hovering=false
-    let accent=Color(red:0.08,green:0.54,blue:0.56)
+    @Environment(\.colorScheme) var scheme
+    var accent:Color{scheme == .dark ? Color(red:0.35,green:0.83,blue:0.85):Color(red:0.04,green:0.43,blue:0.47)}
+    var numberFont:Font{uiFont(15,.medium).monospacedDigit()}
     func t(_ f:String,_ e:String)->String{s.tr(f,e)}
     func uiFont(_ size:CGFloat,_ weight:Font.Weight = .regular)->Font{
         guard s.fa else{return .system(size:size,weight:weight)}
@@ -348,33 +499,25 @@ struct StudioView:View {
     var body:some View {
         NavigationSplitView(columnVisibility:$columnVisibility){
             List{
-                Section(t("فضای کار","Workspace")){
+                Section{
                     sidebarRow(.transcript,t("رونویسی","Transcription"),"waveform.and.mic")
                     sidebarRow(.models,t("مدل‌ها","Models"),"cpu")
-                }
-                Section(t("برنامه","Application")){
                     sidebarRow(.settings,t("تنظیمات","Settings"),"gearshape")
-                    Button{ s.showAbout=true }label:{Label(t("درباره","About"),systemImage:"info.circle")}.buttonStyle(.plain)
+                    sidebarRow(.about,t("درباره","About"),"info.circle")
+                }header:{
+                    HStack(spacing:9){
+                        Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:33,height:33)
+                        Text("Whisper Local").font(.system(size:12,weight:.semibold)).foregroundStyle(scheme == .dark ? Color.white:Color.black)
+                    }.padding(.vertical,8).accessibilityAddTraits(.isHeader)
                 }
             }.listStyle(.sidebar)
                 .navigationSplitViewColumnWidth(min:170,ideal:194,max:260)
-                .safeAreaInset(edge:.bottom){
-                    VStack(alignment:.leading,spacing:9){
-                        HStack(spacing:8){
-                            Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:30,height:30)
-                            VStack(alignment:.leading,spacing:2){
-                                Text("Whisper Local").font(.system(size:12,weight:.semibold))
-                                Text("1.5.0").font(.caption2).foregroundStyle(.secondary)
-                            }
-                        }
-                        Label(t("پردازش روی دستگاه","On-device processing"),systemImage:"lock.shield").font(uiFont(11)).foregroundStyle(.secondary)
-                    }.padding(14).frame(maxWidth:.infinity,alignment:.leading)
-                }
         }detail:{
             switch s.page ?? .transcript{
             case .transcript: workspace
             case .models: management
             case .settings: preferences
+            case .about: aboutPage
             }
         }
         .navigationSplitViewStyle(.balanced)
@@ -384,26 +527,26 @@ struct StudioView:View {
         .environment(\.layoutDirection,s.fa ? .rightToLeft:.leftToRight)
         .environment(\.locale,Locale(identifier:s.fa ? "fa_IR":"en_US"))
         .frame(minWidth:780,minHeight:580)
-        .sheet(isPresented:$s.showAbout){aboutPanel}
+
     }
 
     func sidebarRow(_ page:WorkspacePage,_ title:String,_ icon:String)->some View{
         Button{
             s.page=page
         }label:{
-            Label(title,systemImage:icon)
-                .font(uiFont(13,s.page==page ? .semibold:.regular))
-                .foregroundStyle(s.page==page ? accent:Color.primary)
+            HStack(spacing:9){Image(systemName:icon).font(.system(size:14)).frame(width:19);Text(title).font(uiFont(13,s.page==page ? .semibold:.regular))}
+                .foregroundStyle(s.page==page ? accent:(scheme == .dark ? Color.white:Color.black))
                 .frame(maxWidth:.infinity,alignment:.leading)
                 .padding(.vertical,5)
                 .contentShape(Rectangle())
         }.buttonStyle(.plain)
-        .listRowBackground(s.page==page ? accent.opacity(0.13):Color.clear)
+        .listRowBackground(s.page==page ? accent.opacity(0.15):Color.clear)
         .accessibilityAddTraits(s.page==page ? .isSelected:[])
     }
     var workspace:some View{
         VStack(spacing:0){
             HStack(alignment:.center,spacing:12){
+                Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:43,height:43)
                 VStack(alignment:.leading,spacing:4){
                     Text(t("رونویسی زنده","Live transcription")).font(uiFont(24,.semibold))
                     Text(s.audio?.lastPathComponent ?? t("فایل صوتی یا ویدیویی را وارد کنید","Import an audio or video file")).font(uiFont(12)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
@@ -412,10 +555,12 @@ struct StudioView:View {
                 if s.busy {
                     Button(role:.destructive){s.stop()}label:{Label(t("توقف","Stop"),systemImage:"stop.fill")}
                         .buttonStyle(.bordered).controlSize(.large).disabled(s.state == .stopping)
+                }else if s.autoStarting{
+                    Button{s.pauseDownload()}label:{Label(t("توقف دانلود","Pause download"),systemImage:"pause.fill")}.buttonStyle(.bordered)
                 }else{
-                    Button{s.run()}label:{Label(t("شروع تبدیل","Transcribe"),systemImage:"play.fill")}
+                    Button{s.requestStart()}label:{Label(s.selectedReady ? t("شروع تبدیل","Transcribe"):t("دانلود و تبدیل","Download & transcribe"),systemImage:s.selectedReady ? "play.fill":"arrow.down.circle")}
                         .buttonStyle(.borderedProminent).controlSize(.large)
-                        .disabled(s.audio==nil || !s.selectedReady || !s.volumeReady || !s.dependenciesReady)
+                        .disabled(!s.canRequestStart)
                         .keyboardShortcut(.return,modifiers:[.command])
                 }
                 Button{inspectorVisible.toggle()}label:{Image(systemName:"sidebar.trailing")}
@@ -432,45 +577,7 @@ struct StudioView:View {
                     Divider()
                     playerBar
                 }.frame(minWidth:340,maxWidth:.infinity,maxHeight:.infinity)
-                if inspectorVisible{
-                    ScrollView{
-                        VStack(alignment:.leading,spacing:18){
-                            Text(t("تنظیمات پردازش","Transcription settings")).font(uiFont(16,.semibold))
-                            importSection
-                            Divider()
-                            VStack(alignment:.leading,spacing:9){
-                                Text(t("زبان گفتار","Speech language")).font(uiFont(12,.medium))
-                                Picker(t("زبان گفتار","Speech language"),selection:$s.speechLanguage){
-                                    ForEach(s.languageCodes,id:\.self){code in Text(s.languageName(code)).tag(code)}
-                                }.labelsHidden().disabled(s.busy)
-                                Text(t("فارسی پیش‌فرض است. برای تشخیص زبان، حالت خودکار را انتخاب کنید.","Persian is the default. Choose Auto-detect to identify speech language.")).font(uiFont(11)).foregroundStyle(.secondary)
-                            }
-                            Divider()
-                            VStack(alignment:.leading,spacing:9){
-                                Text(t("مدل پردازش","Recognition model")).font(uiFont(12,.medium))
-                                Picker(t("مدل پردازش","Recognition model"),selection:$s.model){
-                                    ForEach(0..<s.names.count,id:\.self){i in Text(s.names[i]).tag(i)}
-                                }.labelsHidden().disabled(s.busy)
-                                Label(s.selectedReady ? t("مدل آماده است","Model ready"):t("مدل نصب نشده است","Model not installed"),systemImage:s.selectedReady ? "checkmark.circle.fill":"arrow.down.circle")
-                                    .font(uiFont(11)).foregroundStyle(s.selectedReady ? Color.green:Color.orange)
-                                Button{ s.page = .models }label:{Label(t("مدیریت مدل‌ها","Manage models"),systemImage:"cpu")}.buttonStyle(.bordered)
-                            }
-                            Divider()
-                            VStack(alignment:.leading,spacing:9){
-                                Text(t("خروجی","Output")).font(uiFont(12,.medium))
-                                Text("TXT · SRT · LOG").font(.caption).foregroundStyle(.secondary)
-                                Text(s.displayOutputPath).font(.system(size:11,design:.monospaced)).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle).environment(\.layoutDirection,.leftToRight)
-                                Button(t("تغییر پوشه","Change folder")){s.pickDestination()}.disabled(s.busy)
-                                Button(t("نمایش در Finder","Show in Finder")){s.openFolder()}
-                            }.buttonStyle(.bordered)
-                            if !s.dependenciesReady || !s.volumeReady{
-                                Label(t("وابستگی‌ها یا پوشه مدل در دسترس نیستند.","Dependencies or model folder unavailable."),systemImage:"exclamationmark.triangle").font(uiFont(12)).foregroundStyle(.orange)
-                                Link(t("راهنمای نصب","Installation guide"),destination:Studio.repository)
-                            }
-                        }.padding(18)
-                    }.frame(minWidth:250,idealWidth:285,maxWidth:360,maxHeight:.infinity)
-                        .background(Color(nsColor:.controlBackgroundColor))
-                }
+                if inspectorVisible{inspector}
             }
         }.background(Color(nsColor:.windowBackgroundColor))
     }
@@ -482,22 +589,20 @@ struct StudioView:View {
                     Image(systemName:s.audio == nil ? "plus.circle":"waveform").font(.system(size:22))
                     VStack(alignment:.leading,spacing:4){
                         Text(s.audio?.lastPathComponent ?? t("انتخاب فایل","Choose media")).font(uiFont(12,.medium)).lineLimit(2)
-                        Text(s.duration>0 ? Studio.clock(s.duration):"MP3 · M4A · WAV · MP4").font(.caption).foregroundStyle(.secondary)
+                        Text(s.duration>0 ? localizedDigits(Studio.clock(s.duration)):"MP3 · M4A · WAV · MP4").font(uiFont(11)).foregroundStyle(.secondary)
                     }
                     Spacer(minLength:0)
                 }.frame(maxWidth:.infinity,alignment:.leading).padding(5)
-            }.buttonStyle(.bordered).disabled(s.busy)
+            }.buttonStyle(.bordered).disabled(s.busy || s.autoStarting)
             .onDrop(of:[UTType.fileURL.identifier],isTargeted:$hovering){providers in
-                guard !s.busy,let provider=providers.first else{return false}
+                guard !s.busy,!s.autoStarting,let provider=providers.first else{return false}
                 _=provider.loadObject(ofClass:URL.self){url,_ in if let url=url{DispatchQueue.main.async{s.setAudio(url)}}}
                 return true
             }
-            HStack{
-                Text(t("شروع از","Start at")).font(uiFont(12))
-                Spacer()
-                TextField("00:00",text:$s.start).textFieldStyle(.roundedBorder)
-                    .font(.system(.body,design:.monospaced)).multilineTextAlignment(.center)
-                    .frame(width:92).environment(\.layoutDirection,.leftToRight).disabled(s.busy)
+            VStack(alignment:.leading,spacing:7){
+                Text(t("شروع از","Start at")).font(uiFont(12,.medium))
+                TimecodeField(value:$s.start,fa:s.fa,maximum:s.duration).disabled(s.busy || s.autoStarting)
+                Text(t("ساعت، دقیقه و ثانیه؛ برای کل فایل صفر بگذارید.","Hours, minutes and seconds; leave at zero for the entire file.")).font(uiFont(11)).foregroundStyle(.secondary)
             }
         }
     }
@@ -507,12 +612,12 @@ struct StudioView:View {
             HStack(spacing:8){
                 Image(systemName:s.state == .failed ? "exclamationmark.circle.fill":s.state == .done ? "checkmark.circle.fill":s.busy ? "waveform":"circle")
                     .foregroundStyle(s.state == .failed ? Color.red:s.state == .done ? Color.green:accent)
-                Text(s.stateTitle).font(uiFont(13,.medium))
+                Text(s.autoStarting ? t("در حال دریافت مدل","Downloading required model"):s.stateTitle).font(uiFont(13,.medium))
                 Spacer()
                 Text(s.effectiveLanguage).font(uiFont(12)).foregroundStyle(.secondary)
-                Text("\(Int(s.progress))%").font(.system(size:16,weight:.semibold,design:.monospaced))
+                Text(localizedDigits("\(s.autoStarting ? Int(100*Double(s.partialBytes[s.model])/Double(s.sizes[s.model])):Int(s.progress))%")).font(uiFont(17,.semibold).monospacedDigit())
             }
-            if s.state == .loading || s.state == .stopping{ProgressView()}else{ProgressView(value:s.progress,total:100).accessibilityLabel(t("پیشرفت پردازش","Transcription progress"))}
+            if s.autoStarting{ProgressView(value:Double(s.partialBytes[s.model]),total:Double(s.sizes[s.model]))}else if s.state == .loading || s.state == .stopping{ProgressView()}else{ProgressView(value:s.progress,total:100).accessibilityLabel(t("پیشرفت پردازش","Transcription progress"))}
             HStack(alignment:.top,spacing:14){
                 metric(t("پردازش‌شده","Audio processed"),Studio.clock(s.coveredAudio))
                 metric(t("باقی‌مانده صوت","Audio remaining"),s.duration>0 ? Studio.clock(s.remainingAudio):"—")
@@ -520,7 +625,7 @@ struct StudioView:View {
                 metric(t("برآورد پایان","ETA"),s.eta.map(Studio.clock) ?? "—")
             }
             if s.duration>0{
-                Text(t("موقعیت در فایل: ","Source position: ")+Studio.clock(s.sourcePosition)+" / "+Studio.clock(s.duration))
+                Text(t("موقعیت در فایل: ","Source position: ")+localizedDigits(Studio.clock(s.sourcePosition)+" / "+Studio.clock(s.duration)))
                     .font(uiFont(11)).foregroundStyle(.secondary).monospacedDigit()
             }
             if s.state == .failed{Text(s.error).font(uiFont(12)).foregroundStyle(.red).textSelection(.enabled).lineLimit(4)}
@@ -529,7 +634,7 @@ struct StudioView:View {
     func metric(_ caption:String,_ value:String)->some View{
         VStack(alignment:.leading,spacing:5){
             Text(caption).font(uiFont(11)).foregroundStyle(.secondary).lineLimit(2)
-            Text(value).font(.system(size:15,weight:.medium,design:.monospaced)).monospacedDigit()
+            Text(localizedDigits(value)).font(numberFont)
                 .contentTransition(.numericText()).environment(\.layoutDirection,.leftToRight)
         }.frame(maxWidth:.infinity,alignment:.leading)
     }
@@ -542,7 +647,7 @@ struct StudioView:View {
         VStack(spacing:0){
             HStack(spacing:8){
                 Text(t("متن","Transcript")).font(uiFont(15,.semibold))
-                Text("\(s.completed.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Text(localizedDigits(String(s.completed.count))).font(uiFont(12).monospacedDigit()).foregroundStyle(.secondary)
                 Spacer(minLength:2)
                 if s.busy{
                     Toggle(t("دنبال کردن متن","Follow live"),isOn:$followLive).toggleStyle(.switch).controlSize(.small).font(uiFont(11))
@@ -571,7 +676,7 @@ struct StudioView:View {
                         .font(uiFont(19,.semibold))
                     Text(s.busy ? t("بخش‌های شناسایی‌شده هنگام پردازش نمایش داده می‌شوند.","Recognized segments appear as processing continues."):t("فایل را وارد کنید، مدل و زبان را انتخاب کنید و تبدیل را شروع کنید.","Import a file, choose a model and language, then start transcription."))
                         .font(uiFont(13)).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth:320)
-                    if s.audio==nil && !s.busy{Button{ s.pickAudio() }label:{Label(t("انتخاب فایل","Choose file"),systemImage:"plus")}.buttonStyle(.borderedProminent).controlSize(.large)}
+                    if s.audio==nil && !s.busy && !s.autoStarting{Button{ s.pickAudio() }label:{Label(t("انتخاب فایل","Choose file"),systemImage:"plus")}.buttonStyle(.borderedProminent).controlSize(.large)}
                     Spacer()
                 }.frame(maxWidth:.infinity,maxHeight:.infinity).padding(20)
             }else{
@@ -590,7 +695,7 @@ struct StudioView:View {
             }
         }.frame(maxWidth:.infinity,maxHeight:.infinity).background(Color(nsColor:.textBackgroundColor))
         .onDrop(of:[UTType.fileURL.identifier],isTargeted:nil){providers in
-            guard !s.busy,let provider=providers.first else{return false}
+            guard !s.busy,!s.autoStarting,let provider=providers.first else{return false}
             _=provider.loadObject(ofClass:URL.self){url,_ in if let url=url{DispatchQueue.main.async{s.setAudio(url)}}};return true
         }
     }
@@ -599,7 +704,7 @@ struct StudioView:View {
         let rtl=["fa","ar","he","ur","ps","sd","yi"].contains(seg.language)
         return VStack(alignment:.leading,spacing:8){
             HStack{
-                Button{ s.seek(seg.start) }label:{Label(Studio.clock(seg.start),systemImage:"play.circle").font(.system(size:11,weight:.medium,design:.monospaced))}
+                Button{ s.seek(seg.start) }label:{Label(localizedDigits(Studio.clock(seg.start)),systemImage:"play.circle").font(uiFont(12,.medium).monospacedDigit())}
                     .buttonStyle(.plain).foregroundStyle(accent).help(t("رفتن به زمان در فایل","Seek to timestamp"))
                 Spacer()
                 if pending{Text(t("در حال تثبیت","Live draft")).font(uiFont(10)).foregroundStyle(.secondary)}
@@ -621,119 +726,258 @@ struct StudioView:View {
                 .buttonStyle(.bordered).accessibilityLabel(s.playing ? t("توقف پخش","Pause playback"):t("پخش","Play"))
             Button{ s.seek(s.playbackTime+10) }label:{Image(systemName:"goforward.10")}.buttonStyle(.plain)
                 .help(t("۱۰ ثانیه جلو","Forward 10 seconds"))
-            Text(Studio.clock(s.playbackTime)).font(.caption.monospacedDigit())
+            Text(localizedDigits(Studio.clock(s.playbackTime))).font(uiFont(11).monospacedDigit())
             Slider(value:Binding(get:{min(s.playbackTime,max(1,s.duration))},set:{s.seek($0)}),in:0...max(1,s.duration))
                 .accessibilityLabel(t("موقعیت پخش","Playback position"))
-            Text(Studio.clock(s.duration)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            Text(localizedDigits(Studio.clock(s.duration))).font(uiFont(11).monospacedDigit()).foregroundStyle(.secondary)
         }.padding(14).disabled(s.audio==nil || s.duration<=0)
             .environment(\.layoutDirection,.leftToRight)
     }
 
+    func groupTitle(_ title:String,_ icon:String)->some View {
+        Label(title,systemImage:icon).font(uiFont(14,.semibold)).foregroundStyle(.primary)
+    }
+    var languageItems:[ChoiceItem]{
+        let first=["fa","auto","en"]
+        let rest=s.languageCodes.filter{!first.contains($0)}.sorted{s.languageName($0).localizedCompare(s.languageName($1)) == .orderedAscending}
+        return (first+rest).map{code in ChoiceItem(id:code,title:s.languageName(code),subtitle:code=="auto" ? t("تشخیص زبان هر بخش صوت","Detect language from the audio") : Locale(identifier:"en").localizedString(forLanguageCode:code)?.capitalized ?? code,icon:code=="auto" ? "sparkle.magnifyingglass":"")}
+    }
+    func speechChoice()->some View{
+        ChoiceRow(title:t("زبان گفتار","Speech language"),icon:"character.bubble",value:s.languageName(s.speechLanguage),items:languageItems,selection:s.speechLanguage,fa:s.fa,enabled:!s.busy && !s.autoStarting,searchable:true){s.speechLanguage=$0}
+    }
+    func modelChoice()->some View{
+        ChoiceRow(title:t("مدل تشخیص گفتار","Recognition model"),icon:"cpu",value:s.names[s.model],items:(0..<3).map{i in ChoiceItem(id:String(i),title:s.names[i],subtitle:prettyBytes(s.sizes[i])+" · "+(s.modelReady[i] ? t("آماده","Ready"):t("نیاز به دانلود","Download required")),icon:["bolt","gauge.with.dots.needle.67percent","waveform.path.ecg"][i])},selection:String(s.model),fa:s.fa,enabled:!s.busy && !s.autoStarting,searchable:false){if let i=Int($0){s.model=i}}
+    }
+    func interfaceChoice()->some View{
+        ChoiceRow(title:t("زبان رابط کاربری","Interface language"),icon:"globe",value:s.fa ? "فارسی":"English",items:[ChoiceItem(id:"fa",title:"فارسی",subtitle:"Persian · RTL"),ChoiceItem(id:"en",title:"English",subtitle:"English · LTR")],selection:s.fa ? "fa":"en",fa:s.fa,enabled:true,searchable:false){s.fa=$0=="fa"}
+    }
+    func prettyBytes(_ n:Int64)->String{
+        let val=ByteCountFormatter.string(fromByteCount:n,countStyle:.file)
+        return localizedDigits(val)
+    }
+    func localizedDigits(_ x:String)->String{
+        guard s.fa else{return x}
+        let digits=Array("۰۱۲۳۴۵۶۷۸۹")
+        return x.map{c in c.wholeNumberValue.flatMap{$0<10 ? String(digits[$0]):nil} ?? String(c)}.joined()
+    }
+    func pageHeader(_ title:String,_ subtitle:String,_ icon:String)->some View{
+        HStack(spacing:14){
+            Image(systemName:icon).font(.system(size:26,weight:.medium)).foregroundStyle(accent).frame(width:52,height:52).background(accent.opacity(0.10),in:RoundedRectangle(cornerRadius:13))
+            VStack(alignment:.leading,spacing:4){
+                Text(title).font(uiFont(25,.semibold))
+                Text(subtitle).font(uiFont(13)).foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+    }
+    var inspector:some View{
+        ScrollView{
+            VStack(alignment:.leading,spacing:20){
+                HStack{
+                    Text(t("تنظیمات پردازش","Transcription settings")).font(uiFont(17,.semibold))
+                    Spacer()
+                    Image(systemName:"slider.horizontal.3").foregroundStyle(.secondary)
+                }
+                VStack(alignment:.leading,spacing:10){
+                    groupTitle(t("فایل ورودی","Source"),"waveform")
+                    importSection
+                }
+                Divider()
+                VStack(alignment:.leading,spacing:10){
+                    groupTitle(t("تشخیص گفتار","Recognition"),"sparkle.magnifyingglass")
+                    speechChoice()
+                    modelChoice()
+                    Label(s.selectedReady ? t("مدل آماده پردازش است","Model ready for transcription"):s.externalPartial[s.model] ? t("دانلود مدل در جریان است","External download in progress"):t("مدل هنگام شروع قابل دانلود است","Download this model when starting"),systemImage:s.selectedReady ? "checkmark.circle.fill":"arrow.down.circle")
+                        .font(uiFont(12)).foregroundStyle(s.selectedReady ? Color.green:Color.orange)
+                    Button{ s.page = .models }label:{Label(t("مدیریت مدل‌ها","Manage models"),systemImage:"arrow.up.right")}.buttonStyle(.bordered).controlSize(.regular)
+                }
+                Divider()
+                VStack(alignment:.leading,spacing:10){
+                    groupTitle(t("ذخیره خروجی","Output"),"folder")
+                    HStack{ForEach(["TXT","SRT","LOG"],id:\.self){ext in Text(ext).font(.system(size:11,weight:.medium)).padding(.horizontal,7).padding(.vertical,4).background(.quaternary,in:RoundedRectangle(cornerRadius:5))};Spacer()}
+                    Text(s.displayOutputPath).font(.system(size:11)).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle).textSelection(.enabled).environment(\.layoutDirection,.leftToRight)
+                    HStack{
+                        Button(t("تغییر پوشه","Change")){s.pickDestination()}.disabled(s.busy || s.autoStarting)
+                        Button{ s.openFolder() }label:{Label("Finder",systemImage:"arrow.up.right.square")}
+                    }.buttonStyle(.bordered)
+                }
+                if !s.dependenciesReady || !s.volumeReady{
+                    Label(t("وابستگی‌ها یا پوشه مدل در دسترس نیستند.","Dependencies or model folder unavailable."),systemImage:"exclamationmark.triangle").font(uiFont(12)).foregroundStyle(.orange)
+                    Link(t("راهنمای نصب","Installation guide"),destination:Studio.repository)
+                }
+                if s.autoStarting{
+                    Label(t("پس از تایید مدل، تبدیل آغاز می‌شود.","Transcription starts once the model is verified."),systemImage:"arrow.down.circle").font(uiFont(12)).foregroundStyle(.secondary)
+                    Button(t("نمایش دانلود","Show download")){s.page = .models}
+                }
+            }.padding(20)
+        }.frame(minWidth:268,idealWidth:308,maxWidth:370,maxHeight:.infinity)
+        .background(Color(nsColor:.controlBackgroundColor))
+    }
     var management:some View{
         ScrollView{
-            VStack(alignment:.leading,spacing:16){
-                Text(t("مدل‌های گفتار","Speech models")).font(uiFont(27,.semibold))
-                Text(t("مدل‌ها را دانلود کنید یا پوشه‌ای را که از قبل دارید انتخاب کنید.","Download models or choose an existing model directory.")).font(uiFont(13)).foregroundStyle(.secondary)
-                modelPanel
-            }.padding(24).frame(maxWidth:720,alignment:.leading).frame(maxWidth:.infinity,alignment:.topLeading)
+            VStack(alignment:.leading,spacing:22){
+                pageHeader(t("کتابخانه مدل‌ها","Model library"),t("مدل مناسب را انتخاب کنید؛ دانلود و بررسی صحت در همین برنامه انجام می‌شود.","Choose a model. Download and verification happen in the app."),"cpu")
+                HStack(spacing:12){
+                    Label(t("مدل‌های آماده: ","Installed: ")+localizedDigits(String(s.modelReady.filter{$0}.count))+" / "+localizedDigits("3"),systemImage:"checkmark.circle")
+                    Spacer()
+                    Text(t("پردازش محلی با Metal","Local Metal inference")).foregroundStyle(.secondary)
+                }.font(uiFont(12)).foregroundStyle(scheme == .dark ? Color.white:Color.primary).padding(12).background(scheme == .dark ? Color(white:0.16):Color(white:0.94),in:RoundedRectangle(cornerRadius:10))
+                ForEach(0..<3,id:\.self){i in modelRow(i)}
+                if !s.downloadState.isEmpty{Text(s.downloadTitle).font(uiFont(13,.medium)).foregroundStyle(s.downloadState=="ERROR" ? Color.red:Color.secondary)}
+                if !s.downloadError.isEmpty{Text(s.downloadError).font(uiFont(12)).foregroundStyle(.red).textSelection(.enabled)}
+                Panel{
+                    VStack(alignment:.leading,spacing:12){
+                        groupTitle(t("مدل‌های موجود و محل ذخیره","Existing models & storage"),"externaldrive")
+                        Text(t("اگر قبلا مدل را دریافت کرده‌اید، پوشه حاوی فایل‌های GGML را انتخاب کنید. هیچ دانلود تکراری لازم نیست.","Already have compatible GGML files? Choose their folder instead of downloading again.")).font(uiFont(13)).foregroundStyle(.secondary)
+                        Text(s.displayModelPath).font(.system(size:11)).foregroundStyle(.secondary).textSelection(.enabled).environment(\.layoutDirection,.leftToRight)
+                        HStack{
+                            Button(t("انتخاب پوشه مدل‌ها","Choose model folder")){s.pickModels()}.disabled(s.busy || s.downloadBusy)
+                            Button(t("باز کردن پوشه","Open folder")){s.openModels()}
+                            Spacer()
+                            Link(t("دریافت دستی","Manual download"),destination:URL(string:"https://huggingface.co/ggerganov/whisper.cpp/tree/main")!)
+                        }.buttonStyle(.bordered)
+                    }
+                }
+            }.padding(26).frame(maxWidth:850,alignment:.leading).frame(maxWidth:.infinity,alignment:.top)
+        }.background(Color(nsColor:.windowBackgroundColor))
+    }
+    func modelRow(_ i:Int)->some View{
+        let headlines=[t("سبک و سریع","Lightweight"),t("تعادل سرعت و دقت","Balanced"),t("بیشترین دقت","Highest accuracy")]
+        let descriptions=[t("برای فایل‌های کوتاه و دستگاه‌های با حافظه محدود.","For short files and memory-constrained Macs."),t("پیشنهاد برای استفاده روزمره و جلسات طولانی.","Recommended for everyday use and longer recordings."),t("مدل کامل بدون فشرده‌سازی Q5؛ نیازمند حافظه بیشتر.","Full model without Q5 quantization; requires more memory.")]
+        return Panel{
+            VStack(alignment:.leading,spacing:14){
+                HStack(alignment:.top,spacing:12){
+                    Image(systemName:["bolt.fill","gauge.with.dots.needle.67percent","waveform.path.ecg"][i]).font(.system(size:22,weight:.medium)).foregroundStyle(accent).frame(width:46,height:46).background(accent.opacity(0.10),in:RoundedRectangle(cornerRadius:11))
+                    VStack(alignment:.leading,spacing:5){
+                        HStack(spacing:7){
+                            Text(s.names[i]).font(.system(size:17,weight:.semibold))
+                            if i==1{Text(t("پیشنهادی","Recommended")).font(uiFont(11,.medium)).foregroundStyle(accent)}
+                        }
+                        Text(headlines[i]+" · "+prettyBytes(s.sizes[i])).font(uiFont(12,.medium)).foregroundStyle(.secondary)
+                        Text(descriptions[i]).font(uiFont(12)).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength:0)
+                    if s.modelReady[i]{Label(t("آماده","Installed"),systemImage:"checkmark.circle.fill").font(uiFont(12)).foregroundStyle(.green)}
+                }
+                if !s.modelReady[i] && (s.partialBytes[i]>0 || s.downloading==i){
+                    ProgressView(value:Double(s.partialBytes[i]),total:Double(s.sizes[i]))
+                    HStack{
+                        Text(prettyBytes(s.partialBytes[i])+" / "+prettyBytes(s.sizes[i]))
+                        Spacer()
+                        Text(localizedDigits(String(format:"%.1f%%",100*Double(s.partialBytes[i])/Double(s.sizes[i]))))
+                    }.font(uiFont(12)).foregroundStyle(.secondary)
+                }
+                HStack(spacing:10){
+                    if s.modelReady[i]{
+                        Button{s.model=i}label:{Label(s.model==i ? t("مدل انتخاب‌شده","Selected model"):t("استفاده از مدل","Use model"),systemImage:s.model==i ? "checkmark":"arrow.right.circle")}
+                            .buttonStyle(.bordered).disabled(s.busy || s.autoStarting || s.model==i)
+                    }else if s.externalPartial[i]{
+                        Label(t("دانلود توسط ابزار دیگر؛ فایل ناقص محفوظ است","External download; partial file preserved"),systemImage:"arrow.down.circle").font(uiFont(12)).foregroundStyle(.secondary)
+                    }else if s.downloading==i{
+                        Button(t("توقف موقت","Pause")){s.pauseDownload()}.disabled(s.downloadState=="PAUSING").buttonStyle(.bordered)
+                        Text(s.downloadTitle).font(uiFont(12)).foregroundStyle(.secondary)
+                    }else{
+                        Button{s.model=i;s.beginDownload(i)}label:{Label(s.partialBytes[i]>0 ? t("ادامه دانلود","Resume download"):t("دانلود مدل","Download model"),systemImage:"arrow.down.circle")}
+                            .buttonStyle(.borderedProminent).disabled(s.busy || s.downloadBusy || Studio.python==nil || !s.volumeReady)
+                    }
+                    Spacer()
+                    if s.model==i && !s.modelReady[i]{Text(t("مدل انتخاب‌شده","Selected model")).font(uiFont(11)).foregroundStyle(.secondary)}
+                }
+            }
         }
     }
     var preferences:some View{
-        Form{
-            Section(t("رابط کاربری","Interface")){
-                Picker(t("زبان برنامه","App language"),selection:$s.fa){Text("فارسی").tag(true);Text("English").tag(false)}
-            }
-            Section(t("پردازش و فایل‌ها","Transcription and files")){
-                Picker(t("زبان گفتار","Speech language"),selection:$s.speechLanguage){
-                    ForEach(s.languageCodes,id:\.self){code in Text(s.languageName(code)).tag(code)}
-                }.disabled(s.busy)
-                LabeledContent(t("پوشه خروجی","Output folder")){Button(t("انتخاب","Choose")){s.pickDestination()}.disabled(s.busy)}
-                Text(s.displayOutputPath).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                LabeledContent(t("پوشه مدل‌ها","Model folder")){Button(t("انتخاب","Choose")){s.pickModels()}.disabled(s.busy || s.downloadBusy)}
-                Text(s.displayModelPath).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            }
-            Section(t("درباره","About")){
-                Link("whisper.imoein.com",destination:Studio.website)
-                Link("GitHub",destination:Studio.repository)
-                Button(t("درباره Whisper Local","About Whisper Local")){s.showAbout=true}
-            }
-        }.formStyle(.grouped).frame(maxWidth:740).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
+        ScrollView{
+            VStack(alignment:.leading,spacing:20){
+                pageHeader(t("تنظیمات","Settings"),t("تجربه کار با ویسپر لوکال را شخصی‌سازی کنید.","Personalize your Whisper Local experience."),"gearshape")
+                Panel{
+                    VStack(alignment:.leading,spacing:12){
+                        groupTitle(t("رابط کاربری","Appearance"),"paintbrush")
+                        interfaceChoice()
+                        Text(t("ظاهر روشن یا تیره از تنظیمات سیستم macOS پیروی می‌کند.","Light and dark appearance follow macOS.")).font(uiFont(12)).foregroundStyle(.secondary)
+                    }
+                }
+                Panel{
+                    VStack(alignment:.leading,spacing:12){
+                        groupTitle(t("پردازش و فایل‌ها","Transcription & files"),"waveform")
+                        speechChoice()
+                        modelChoice()
+                        Divider()
+                        folderRow(t("پوشه خروجی","Output folder"),s.displayOutputPath,!s.busy && !s.autoStarting){s.pickDestination()}
+                        Divider()
+                        folderRow(t("پوشه مدل‌ها","Model folder"),s.displayModelPath,!s.busy && !s.downloadBusy){s.pickModels()}
+                    }
+                }
+                Panel{
+                    VStack(alignment:.leading,spacing:12){
+                        groupTitle(t("اطلاعات محصول","Product information"),"info.circle")
+                        LabeledContent(t("نسخه برنامه","Version")){Text(localizedDigits("1.6.0")+" · Apple Silicon").font(uiFont(13))}
+                        Divider()
+                        LabeledContent(t("توسعه‌دهنده","Developer")){Link("imoein.com",destination:URL(string:"https://imoein.com")!)}
+                        LabeledContent(t("وب‌سایت محصول","Product website")){Link("whisper.imoein.com",destination:Studio.website)}
+                        Divider()
+                        Label(t("پردازش روی دستگاه؛ بدون ارسال صوت به سرویس ابری","On-device processing; no audio sent to a cloud service"),systemImage:"lock.shield").font(uiFont(12)).foregroundStyle(.secondary)
+                        Button{ s.page = .about }label:{Label(t("درباره محصول","About the product"),systemImage:"arrow.up.right")}.buttonStyle(.bordered)
+                    }
+                }
+            }.padding(26).frame(maxWidth:760,alignment:.leading).frame(maxWidth:.infinity,alignment:.top)
+        }.background(Color(nsColor:.windowBackgroundColor))
     }
-    var modelPanel:some View{
-        Panel{
-            VStack(alignment:.leading,spacing:11){
-                label("cpu",t("مدیریت مدل‌ها","Model library"))
-                ForEach(0..<3,id:\.self){i in modelRow(i)}
-                HStack{
-                    Button(t("پوشه مدل‌ها","Model folder")){s.pickModels()}.disabled(s.busy || s.downloadBusy)
-                    Button(t("باز کردن","Open")){s.openModels()}
+    func folderRow(_ title:String,_ path:String,_ enabled:Bool,_ action:@escaping()->Void)->some View{
+        Button(action:action){
+            HStack(spacing:10){
+                Image(systemName:"folder").foregroundStyle(.secondary)
+                VStack(alignment:.leading,spacing:4){
+                    Text(title).font(uiFont(13,.medium))
+                    Text(path).font(.system(size:11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).environment(\.layoutDirection,.leftToRight)
+                }
+                Spacer()
+                Image(systemName:"chevron.forward").font(.caption).foregroundStyle(.secondary)
+            }.padding(10).frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+        }.buttonStyle(.plain).background(.quaternary.opacity(0.5),in:RoundedRectangle(cornerRadius:9)).disabled(!enabled)
+    }
+    var aboutPage:some View{
+        ScrollView{
+            VStack(alignment:.leading,spacing:22){
+                HStack(alignment:.center,spacing:20){
+                    Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:92,height:92)
+                    VStack(alignment:.leading,spacing:6){
+                        Text("Whisper Local").font(.system(size:32,weight:.semibold))
+                        Text(t("صدای شما، متن شما، دستگاه شما.","Your voice. Your text. Your device.")).font(uiFont(18,.medium))
+                        Text(t("نسخه ","Version ")+localizedDigits("1.6.0")+" · Apple Silicon · Public Preview").font(uiFont(12)).foregroundStyle(.secondary)
+                    }
                     Spacer()
-                    Link(t("دریافت مدل","Get models"),destination:URL(string:"https://huggingface.co/ggerganov/whisper.cpp/tree/main")!)
-                }.buttonStyle(.bordered).font(uiFont(11))
-                Text(s.displayModelPath).font(.system(size:10,design:.monospaced)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).environment(\.layoutDirection,.leftToRight)
-                if !s.downloadState.isEmpty{
-                    Text(s.downloadTitle).font(uiFont(11,.medium)).foregroundStyle(s.downloadState=="ERROR" ? .red:.secondary)
-                }
-                if !s.downloadError.isEmpty{
-                    Text(s.downloadError).font(uiFont(11)).foregroundStyle(.red).lineLimit(4).textSelection(.enabled)
-                }
-                Label(t("مدل کامل ممکن است روی رم ۸ گیگ کند باشد.","Full model may be demanding on 8 GB RAM."),systemImage:"info.circle").font(uiFont(11)).foregroundStyle(.secondary)
-            }
-        }
-    }
-    func modelRow(_ i:Int)->some View{
-        let details=[t("سبک و سریع • 190 MB","Light & fast · 190 MB"),t("تعادل سرعت و دقت • 574 MB","Balanced · 574 MB"),t("بیشترین دقت • 3.10 GB","Highest accuracy · 3.10 GB")]
-        return VStack(alignment:.leading,spacing:7){
-            Button{s.model=i}label:{
-                HStack(spacing:10){
-                    Image(systemName:s.model==i ? "largecircle.fill.circle":"circle").foregroundStyle(s.model==i ? accent:.secondary)
-                    VStack(alignment:.leading,spacing:4){
-                        Text(s.names[i]).font(.system(size:13,weight:.semibold))
-                        Text(details[i]).font(uiFont(11)).foregroundStyle(.secondary)
+                }.padding(.vertical,10)
+                Text(t("ویسپر لوکال یک استودیوی متن‌باز برای تبدیل گفتار به متن است؛ طراحی‌شده برای دانشجویان، پژوهشگران و افرادی که می‌خواهند فایل‌های صوتی و ویدیویی خود را با حفظ حریم خصوصی به متن قابل استفاده تبدیل کنند.","Whisper Local is an open-source transcription studio for students, researchers and anyone who wants to turn audio and video into usable text while retaining control over their files.")).font(uiFont(15)).lineSpacing(6)
+                Panel{
+                    VStack(alignment:.leading,spacing:14){
+                        groupTitle(t("خصوصی، بومی و متن‌باز","Private, native and open source"),"lock.shield")
+                        Text(t("صوت و متن روی دستگاه باقی می‌مانند. مدل‌ها یک‌بار دریافت می‌شوند و پس از آن موتور Whisper با شتاب‌دهی Metal بدون نیاز به API ابری کار می‌کند.","Audio and transcripts remain on your Mac. Download models once, then use the Metal-accelerated Whisper engine without a cloud transcription API.")).font(uiFont(13)).foregroundStyle(.secondary)
+                        Divider()
+                        Label(t("رابط دوزبانه فارسی و انگلیسی با پشتیبانی از راست‌چین","Bilingual Persian and English interface with RTL support"),systemImage:"character.bubble").font(uiFont(13))
+                        Label(t("رونویسی زنده، متن زمان‌دار و خروجی‌های محلی","Live transcription, timestamps and local exports"),systemImage:"text.bubble").font(uiFont(13))
                     }
-                    Spacer(minLength:4)
-                    pill(s.modelReady[i] ? t("آماده","Ready"):t("نصب نشده","Not installed"),s.modelReady[i] ? accent:.orange)
                 }
-            }.buttonStyle(.plain).disabled(s.busy)
-            if !s.modelReady[i]{
-                if s.partialBytes[i]>0 || s.downloading==i{
-                    HStack{
-                        Text(ByteCountFormatter.string(fromByteCount:s.partialBytes[i],countStyle:.file)).font(uiFont(11))
-                        Spacer()
-                        Text(String(format:"%.1f%%",100*Double(s.partialBytes[i])/Double(s.sizes[i]))).font(.caption.monospacedDigit())
-                    }.foregroundStyle(.secondary)
-                    ProgressView(value:Double(s.partialBytes[i]),total:Double(s.sizes[i]))
-                }
-                HStack{
-                    if s.externalPartial[i]{
-                        Label(t("دانلود توسط ابزار دیگر","External download"),systemImage:"arrow.down.circle").font(uiFont(11)).foregroundStyle(.secondary)
-                    }else if s.downloading==i{
-                        Button(t("توقف موقت","Pause")){s.pauseDownload()}.disabled(s.downloadState=="PAUSING")
-                        Spacer()
-                        Text(s.downloadTitle).font(uiFont(11)).foregroundStyle(.secondary)
-                    }else{
-                        Button{ s.beginDownload(i) }label:{Label(s.partialBytes[i]>0 ? t("ادامه دانلود","Resume download"):t("دانلود مدل","Download model"),systemImage:"arrow.down.circle")}
-                            .disabled(s.busy || s.downloadBusy || Studio.python==nil)
+                Panel{
+                    VStack(alignment:.leading,spacing:12){
+                        groupTitle(t("تولید و توسعه","Created & developed"),"hammer")
+                        Text(t("محصولی مستقل از imoein.com","An independent product by imoein.com")).font(uiFont(14,.medium))
+                        Link("imoein.com",destination:URL(string:"https://imoein.com")!)
+                        Link("whisper.imoein.com",destination:Studio.website)
+                        Link(t("سورس عمومی، انتشارها و گزارش مشکلات","Public source, releases and issue tracker"),destination:Studio.repository)
                     }
-                }.buttonStyle(.bordered).controlSize(.small)
-            }
-        }.padding(10).background(s.model==i ? accent.opacity(0.08):Color.clear,in:RoundedRectangle(cornerRadius:9))
-            .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(s.model==i ? accent:Color.primary.opacity(0.08),lineWidth:1))
+                }
+                Panel{
+                    VStack(alignment:.leading,spacing:10){
+                        groupTitle(t("مجوز و وضعیت انتشار","License & release status"),"doc.text")
+                        Text("Apache License 2.0").font(.system(size:15,weight:.semibold))
+                        Text(t("موتور Whisper.cpp با مجوز MIT و فونت وزیرمتن با مجوز OFL منتشر شده‌اند. نسخه فعلی پیش‌نمایش عمومی است و هنوز تایید Notarization اپل ندارد.","Whisper.cpp is MIT-licensed and Vazirmatn is OFL-licensed. This public preview is not yet notarized by Apple.")).font(uiFont(12)).foregroundStyle(.secondary)
+                    }
+                }
+            }.padding(30).frame(maxWidth:820,alignment:.leading).frame(maxWidth:.infinity,alignment:.top)
+        }.background(Color(nsColor:.windowBackgroundColor))
     }
-    var aboutPanel:some View{
-        VStack(spacing:16){
-            Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:84,height:84)
-            Text("Whisper Local").font(.system(size:28,weight:.semibold))
-            Text("Version 1.5.0 · Apple Silicon").font(.system(size:12)).foregroundStyle(.secondary)
-            Text(t("استودیوی متن‌باز تبدیل گفتار به متن؛ تولید و توسعه در imoein.com","An open-source local transcription studio, created and developed at imoein.com.")).font(uiFont(14)).multilineTextAlignment(.center)
-            Divider()
-            Link("whisper.imoein.com",destination:Studio.website).environment(\.layoutDirection,.leftToRight)
-            Link(t("کد منبع و انتشارها در GitHub","Source code and releases on GitHub"),destination:Studio.repository)
-            Text(t("مجوز پروژه: Apache License 2.0","Project license: Apache License 2.0")).font(uiFont(13,.medium))
-            Text(t("موتور Whisper.cpp با مجوز MIT و فونت وزیرمتن با مجوز OFL منتشر شده‌اند.","Whisper.cpp is MIT-licensed; Vazirmatn is OFL-licensed.")).font(uiFont(11)).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            Button(t("بستن","Close")){s.showAbout=false}.keyboardShortcut(.cancelAction)
-        }.padding(30).frame(width:480).font(uiFont(14)).environment(\.layoutDirection,s.fa ? .rightToLeft:.leftToRight)
-    }
+
 }
 final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolbarDelegate,NSToolbarItemValidation{
     let studio=Studio()
@@ -746,7 +990,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
     @objc func openMedia(){studio.pickAudio()}
     @objc func copyText(){studio.copyTranscript()}
     @objc func manageModels(){studio.page = .models}
-    @objc func showInfo(){studio.showAbout=true}
+    @objc func showInfo(){studio.page = .about}
     func toolbarAllowedItemIdentifiers(_ toolbar:NSToolbar)->[NSToolbarItem.Identifier]{[openID,copyID,modelsID,aboutID,.flexibleSpace,.space]}
     func toolbarDefaultItemIdentifiers(_ toolbar:NSToolbar)->[NSToolbarItem.Identifier]{[openID,.flexibleSpace,modelsID,copyID,aboutID]}
     func toolbar(_ toolbar:NSToolbar,itemForItemIdentifier id:NSToolbarItem.Identifier,willBeInsertedIntoToolbar flag:Bool)->NSToolbarItem?{
@@ -764,7 +1008,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
         return item
     }
     func validateToolbarItem(_ item:NSToolbarItem)->Bool{
-        if item.itemIdentifier==openID{return !studio.busy}
+        if item.itemIdentifier==openID{return !studio.busy && !studio.autoStarting}
         if item.itemIdentifier==copyID{return !studio.completed.isEmpty}
         return true
     }
@@ -804,7 +1048,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
             let folder=URL(fileURLWithPath:CommandLine.arguments[i+1],isDirectory:true)
             try? FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
             window.setContentSize(NSSize(width:1180,height:790))
-            window.appearance=NSAppearance(named:.aqua)
+            window.appearance=NSAppearance(named:CommandLine.arguments.contains("--capture-dark") ? .darkAqua:.aqua)
             studio.fa=true;studio.speechLanguage="fa";studio.model=1
             if let m=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>m+1{
                 studio.model=0;studio.speechLanguage="auto"
@@ -829,7 +1073,19 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
             DispatchQueue.main.asyncAfter(deadline:.now()+2){
                 self.window.makeFirstResponder(nil)
                 self.capture(folder.appendingPathComponent("whisper-local-en.png"))
-                NSApp.terminate(nil)
+                self.studio.fa=true;self.studio.page = .models
+                DispatchQueue.main.asyncAfter(deadline:.now()+1.5){
+                    self.capture(folder.appendingPathComponent("whisper-models-fa.png"))
+                    self.studio.page = .settings
+                    DispatchQueue.main.asyncAfter(deadline:.now()+1.5){
+                        self.capture(folder.appendingPathComponent("whisper-settings-fa.png"))
+                        self.studio.page = .about
+                        DispatchQueue.main.asyncAfter(deadline:.now()+1.5){
+                            self.capture(folder.appendingPathComponent("whisper-about-fa.png"))
+                            NSApp.terminate(nil)
+                        }
+                    }
+                }
             }
         }
     }

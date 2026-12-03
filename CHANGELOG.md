@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.0 — Product interface polish
+- Segmented, validated timecode input; Persian numeric typography and adaptive dark-mode contrast.
+- Searchable language popovers, full-row model and language selectors, simplified navigation and branded workspace header.
+- Redesigned model library with download-and-transcribe workflow; standalone About and product settings pages.
+- Updated dark-mode screenshots and bilingual documentation.
+
 ## 1.5.0 — Native live transcription workspace
 - Native macOS sidebar, customizable toolbar, split inspector and grouped settings.
 - Streaming provisional segments and committed results, automatic language status, audio timeline, elapsed time and ETA.
