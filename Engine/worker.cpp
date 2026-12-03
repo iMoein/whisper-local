@@ -35,6 +35,15 @@ static void quote(std::ostream& out,const char* value){
  }out<<'"';
 }
 static void progress(whisper_context*,whisper_state*,int n,void*){std::cout<<"PROGRESS "<<n<<std::endl;}
+static void segment_event(whisper_context*,whisper_state* state,int n_new,void*){
+ const int count=whisper_full_n_segments_from_state(state);
+ const char* lang=whisper_lang_str(whisper_full_lang_id_from_state(state));
+ for(int i=std::max(0,count-n_new);i<count;++i){
+  std::cout<<"SEGMENT {\"index\":"<<i<<",\"start\":"<<whisper_full_get_segment_t0_from_state(state,i)/100.0<<",\"end\":"<<whisper_full_get_segment_t1_from_state(state,i)/100.0<<",\"language\":";
+  quote(std::cout,lang?lang:"");std::cout<<",\"text\":";
+  quote(std::cout,whisper_full_get_segment_text_from_state(state,i));std::cout<<"}"<<std::endl;
+ }
+}
 int main(int argc,char** argv){
  if(argc!=4 && argc!=5)return 2;
  const std::string lang=argc==5?argv[4]:"fa";
@@ -52,12 +61,13 @@ int main(int argc,char** argv){
    auto p=whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH);
    p.language=lang.c_str();p.n_threads=threads;p.translate=false;p.no_context=true;
    p.print_progress=false;p.print_realtime=false;p.print_timestamps=false;p.print_special=false;
-   p.progress_callback=progress;
+   p.progress_callback=progress;p.new_segment_callback=segment_event;
    std::cout<<"PROGRESS 0"<<std::endl;
    if(whisper_full(ctx.get(),p,samples.data(),(int)samples.size())!=0)throw std::runtime_error("Inference failed");
    std::ofstream out(line.substr(split+1),std::ios::binary);
    if(!out)throw std::runtime_error("Cannot write result");
-   out<<"{\"segments\":[";
+   const char* detected=whisper_lang_str(whisper_full_lang_id(ctx.get()));
+   out<<"{\"language\":";quote(out,detected?detected:"");out<<",\"segments\":[";
    for(int i=0;i<whisper_full_n_segments(ctx.get());i++){
     if(i)out<<',';
     out<<"{\"start\":"<<whisper_full_get_segment_t0(ctx.get(),i)/100.0<<",\"end\":"<<whisper_full_get_segment_t1(ctx.get(),i)/100.0<<",\"text\":";

@@ -16,13 +16,15 @@ Actual app views captured with local paths redacted for publication.
 
 ## Features
 
-- Native SwiftUI, system light/dark appearance, Vazirmatn for Persian and San Francisco for English.
+- Native SwiftUI workspace with NavigationSplitView, customizable AppKit toolbar, resizable settings inspector and grouped preferences. Built with the installed Xcode 27.2 SDK; standard system controls adopt the current macOS appearance.
+- System light/dark appearance, Vazirmatn for Persian and San Francisco for English.
 - Persian (default) or selectable speech language, including automatic detection. Interface language and speech language are independent; transcription does not translate audio.
 - Import or drag/drop audio/video; optional starting timestamp (MM:SS or HH:MM:SS).
 - Model management, in-app downloads with pause/resume, retries, disk-space checks and SHA-256 verification.
 - Configurable shared model and output directories. Existing compatible models can be reused.
 - Apple Metal acceleration; one transcription job at a time.
-- Live transcription progress, elapsed time, local TXT/SRT/LOG outputs. Completed chunks remain after stopping.
+- Live segment previews from whisper.cpp callbacks, committed text, language detection, audio covered/remaining, wall-clock time and estimated processing time.
+- Search and copy the transcript, follow live updates, seek the native media player to timestamps, and export TXT/SRT/LOG. Completed chunks remain after stopping. Provisional text may be revised before a chunk is committed.
 
 ## Models
 
@@ -48,7 +50,7 @@ Model downloads come directly from the [upstream GGML model repository](https://
 
 Apple Silicon only; the deployment target is macOS 14.0, but older target OS versions have not been independently tested. The preview is ad-hoc signed, **not Developer ID signed or notarized**. macOS Gatekeeper may require explicit approval in Privacy & Security. Only approve builds you trust; do not disable Gatekeeper globally.
 
-Large V3 may be impractical on 8 GB Macs. Download size is not runtime memory usage. Transcription accuracy varies by language, model, sound quality and domain vocabulary. Automatic detection is performed on independent chunks. Check results against the original audio. Stop preserves completed chunks, but a new transcription does not automatically resume a stopped job.
+Large V3 may be impractical on 8 GB Macs. Download size is not runtime memory usage. Transcription accuracy varies by language, model, sound quality and domain vocabulary. Automatic detection is performed on independent chunks. ETA is an estimate based on completed audio throughput and becomes available after sufficient audio has been processed. The player supports media formats available to AVFoundation; FFmpeg may transcribe additional formats. Check results against the original audio. Stop preserves completed chunks, but a new transcription does not automatically resume a stopped job.
 
 ## Build from source
 

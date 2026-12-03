@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.0 — Native live transcription workspace
+- Native macOS sidebar, customizable toolbar, split inspector and grouped settings.
+- Streaming provisional segments and committed results, automatic language status, audio timeline, elapsed time and ETA.
+- Transcript search, copy, auto-follow and native media playback with timestamp seeking.
+- Correct Persian RTL and English LTR navigation, refreshed actual app screenshots.
+
 ## 1.4.0 — Model management and multilingual speech
 - Project website moved to whisper.imoein.com.
 - In-app resumable downloads, disk-space checks, SHA-256 validation and pause/retry controls.
