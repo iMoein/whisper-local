@@ -22,7 +22,7 @@ Actual app views captured with local paths redacted for publication.
 
 ## Features
 
-- Native SwiftUI workspace with NavigationSplitView, customizable AppKit toolbar, resizable settings inspector and grouped preferences. Built with the installed Xcode 27.2 SDK; standard system controls adopt the current macOS appearance.
+- Native SwiftUI workspace with a unified resizable pane layout, customizable AppKit toolbar, resizable settings inspector and grouped preferences. Built with the installed Xcode 27.2 SDK; standard system controls adopt the current macOS appearance.
 - System light/dark appearance, Vazirmatn for Persian and San Francisco for English.
 - Persian (default) or selectable speech language, including automatic detection. Interface language and speech language are independent; transcription does not translate audio.
 - Import or drag/drop audio/video; single masked HH:MM:SS start-time input with validation; supports Persian and Latin digits.

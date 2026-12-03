@@ -38,6 +38,8 @@ final class Studio: ObservableObject {
     let languageCodes=["fa","en","auto","ar","tr","de","fr","es","nl","ru","zh","ja","ko","pt","it","hi","ur","az","uk","pl","ca","sv","id","fi","vi","he","el","ms","cs","ro","da","hu","ta","no","th","hr","bg","lt","la","mi","ml","cy","sk","te","lv","bn","sr","sl","kn","et","mk","br","eu","is","hy","ne","mn","bs","kk","sq","sw","gl","mr","pa","si","km","sn","yo","so","af","oc","ka","be","tg","sd","gu","am","yi","lo","uz","fo","ht","ps","tk","nn","mt","sa","lb","my","bo","tl","mg","as","tt","haw","ln","ha","ba","jw","su","yue"]
     @Published var speechLanguage=UserDefaults.standard.string(forKey:"speechLanguage") ?? "fa" {didSet{if !captureMode{UserDefaults.standard.set(speechLanguage,forKey:"speechLanguage")}}}
     @Published var page:WorkspacePage? = .transcript
+    @Published var sidebarVisible=true
+    @Published var inspectorVisible=true
     @Published var autoStarting=false
     private var autoStartSignature:[String]?
     private var jobSignature:[String]{[audio?.path ?? "",String(model),speechLanguage,start,destination.path,modelDirectory.path]}
@@ -514,6 +516,24 @@ struct TimecodeField:View {
     }
 }
 
+// One width allocator for all three panes; no nested AppKit split view caches.
+struct WorkspaceWidths {
+    static let divider:CGFloat=8
+    let sidebar:CGFloat
+    let inspector:CGFloat
+    let detail:CGFloat
+    let transcript:CGFloat
+    init(total:CGFloat,showSidebar:Bool,showInspector:Bool,sidebarWanted:CGFloat,inspectorWanted:CGFloat){
+        let handles=(showSidebar ? Self.divider:0)+(showInspector ? Self.divider:0)
+        let available=max(0,total-handles)
+        let centerFloor=min(340,available)
+        let inspectorFloor=showInspector ? min(250,max(0,available-centerFloor)):0
+        sidebar=showSidebar ? max(0,min(max(160,min(260,sidebarWanted)),available-centerFloor-inspectorFloor)):0
+        inspector=showInspector ? max(0,min(max(250,min(370,inspectorWanted)),available-sidebar-centerFloor)):0
+        detail=max(0,total-sidebar-(showSidebar ? Self.divider:0))
+        transcript=max(0,detail-inspector-(showInspector ? Self.divider:0))
+    }
+}
 struct StudioView:View {
     @ObservedObject var s:Studio
     @State private var hovering=false
@@ -535,36 +555,75 @@ struct StudioView:View {
     }
     @State private var followLive=true
     @State private var search=""
-    @State private var inspectorVisible=true
-    @State private var columnVisibility:NavigationSplitViewVisibility = .all
+    @State private var sidebarWanted:CGFloat=194
+    @State private var inspectorWanted:CGFloat=308
+    @State private var sidebarDrag:CGFloat?
+    @State private var inspectorDrag:CGFloat?
 
     var body:some View {
-        NavigationSplitView(columnVisibility:$columnVisibility){
-            List{
-                Section{
-                    sidebarRow(.transcript,t("رونویسی","Transcription"),"waveform.and.mic")
-                    sidebarRow(.models,t("مدل‌ها","Models"),"cpu")
-                    sidebarRow(.settings,t("تنظیمات","Settings"),"gearshape")
-                    sidebarRow(.about,t("درباره","About"),"info.circle")
+        GeometryReader{geo in
+            let showInspector=s.inspectorVisible && (s.page ?? .transcript) == .transcript
+            let w=WorkspaceWidths(total:geo.size.width,showSidebar:s.sidebarVisible,showInspector:showInspector,sidebarWanted:sidebarWanted,inspectorWanted:inspectorWanted)
+            HStack(spacing:0){
+                if s.sidebarVisible{
+                    List{
+                        Section{
+                            sidebarRow(.transcript,t("رونویسی","Transcription"),"waveform.and.mic")
+                            sidebarRow(.models,t("مدل‌ها","Models"),"cpu")
+                            sidebarRow(.settings,t("تنظیمات","Settings"),"gearshape")
+                            sidebarRow(.about,t("درباره","About"),"info.circle")
+                        }
+                    }.listStyle(.sidebar)
+                        .scrollContentBackground(.hidden)
+                        .frame(width:w.sidebar,height:geo.size.height)
+                        .background(.regularMaterial)
+                        .clipped()
+                    resizeDivider(isSidebar:true,actual:w.sidebar)
                 }
-            }.listStyle(.sidebar)
-                .navigationSplitViewColumnWidth(min:170,ideal:194,max:260)
-        }detail:{
-            switch s.page ?? .transcript{
-            case .transcript: workspace
-            case .models: management
-            case .settings: preferences
-            case .about: aboutPage
-            }
+                Group{
+                    switch s.page ?? .transcript{
+                    case .transcript: workspace(w)
+                    case .models: management
+                    case .settings: preferences
+                    case .about: aboutPage
+                    }
+                }
+                .frame(width:w.detail,height:geo.size.height)
+                .clipped()
+            }.frame(width:geo.size.width,height:geo.size.height,alignment:.leading)
+                .clipped()
         }
-        .navigationSplitViewStyle(.balanced)
-        .id(s.fa)
         .tint(accent)
         .font(uiFont(14))
         .environment(\.layoutDirection,s.fa ? .rightToLeft:.leftToRight)
         .environment(\.locale,Locale(identifier:s.fa ? "fa_IR":"en_US"))
         .frame(minWidth:780,minHeight:580)
+    }
 
+    func resizeDivider(isSidebar:Bool,actual:CGFloat)->some View{
+        Rectangle().fill(Color.clear)
+            .overlay(Rectangle().fill(Color(nsColor:.separatorColor)).frame(width:1))
+            .frame(width:WorkspaceWidths.divider)
+            .contentShape(Rectangle())
+            .onHover{hover in if hover{NSCursor.resizeLeftRight.set()}else{NSCursor.arrow.set()}}
+            .gesture(DragGesture(minimumDistance:1,coordinateSpace:.global)
+                .onChanged{value in
+                    let direction:CGFloat=s.fa ? -1:1
+                    if isSidebar{
+                        if sidebarDrag==nil{sidebarDrag=actual}
+                        sidebarWanted=max(160,min(260,(sidebarDrag ?? actual)+direction*value.translation.width))
+                    }else{
+                        if inspectorDrag==nil{inspectorDrag=actual}
+                        inspectorWanted=max(250,min(370,(inspectorDrag ?? actual)-direction*value.translation.width))
+                    }
+                }
+                .onEnded{_ in if isSidebar{sidebarDrag=nil}else{inspectorDrag=nil}})
+            .accessibilityLabel(isSidebar ? t("تغییر عرض سایدبار","Resize sidebar"):t("تغییر عرض تنظیمات","Resize inspector"))
+            .accessibilityAdjustableAction{direction in
+                let delta:CGFloat=direction == .increment ? 12:-12
+                if isSidebar{sidebarWanted=max(160,min(260,actual+delta))}
+                else{inspectorWanted=max(250,min(370,actual+delta))}
+            }
     }
 
     func sidebarRow(_ page:WorkspacePage,_ title:String,_ icon:String)->some View{
@@ -580,7 +639,7 @@ struct StudioView:View {
         .listRowBackground(s.page==page ? accent.opacity(0.15):Color.clear)
         .accessibilityAddTraits(s.page==page ? .isSelected:[])
     }
-    var workspace:some View{
+    func workspace(_ w:WorkspaceWidths)->some View{
         VStack(spacing:0){
             HStack(alignment:.center,spacing:12){
                 VStack(alignment:.leading,spacing:4){
@@ -599,22 +658,25 @@ struct StudioView:View {
                         .disabled(!s.canRequestStart)
                         .keyboardShortcut(.return,modifiers:[.command])
                 }
-                Button{inspectorVisible.toggle()}label:{Image(systemName:"sidebar.trailing")}
+                Button{s.inspectorVisible.toggle()}label:{Image(systemName:s.fa ? "sidebar.left":"sidebar.right")}
                     .buttonStyle(.bordered).controlSize(.large)
                     .help(t("نمایش تنظیمات پردازش","Toggle inspector"))
                     .accessibilityLabel(t("نمایش تنظیمات پردازش","Toggle inspector"))
             }.padding(.horizontal,22).padding(.vertical,17)
             Divider()
-            HSplitView{
+            HStack(spacing:0){
                 VStack(spacing:0){
-                    timeline
+                    timeline(w.transcript)
                     Divider()
                     transcriptArea
                     Divider()
                     playerBar
-                }.frame(minWidth:340,maxWidth:.infinity,maxHeight:.infinity)
-                if inspectorVisible{inspector}
-            }
+                }.frame(width:w.transcript).frame(maxHeight:.infinity).clipped()
+                if s.inspectorVisible{
+                    resizeDivider(isSidebar:false,actual:w.inspector)
+                    inspector.frame(width:w.inspector).frame(maxHeight:.infinity).clipped()
+                }
+            }.frame(maxWidth:.infinity,maxHeight:.infinity).clipped()
         }.background(Color(nsColor:.windowBackgroundColor))
     }
 
@@ -643,7 +705,7 @@ struct StudioView:View {
         }
     }
 
-    var timeline:some View{
+    func timeline(_ width:CGFloat)->some View{
         VStack(alignment:.leading,spacing:12){
             HStack(spacing:8){
                 Image(systemName:s.state == .failed ? "exclamationmark.circle.fill":s.state == .done ? "checkmark.circle.fill":s.busy ? "waveform":"circle")
@@ -654,7 +716,7 @@ struct StudioView:View {
                 Text(localizedDigits("\(s.autoStarting ? Int(100*Double(s.partialBytes[s.model])/Double(s.sizes[s.model])):Int(s.progress))%")).font(uiFont(17,.semibold).monospacedDigit())
             }
             if s.autoStarting{ProgressView(value:Double(s.partialBytes[s.model]),total:Double(s.sizes[s.model]))}else if s.state == .loading || s.state == .stopping{ProgressView()}else{ProgressView(value:s.progress,total:100).accessibilityLabel(t("پیشرفت پردازش","Transcription progress"))}
-            HStack(alignment:.top,spacing:14){
+            LazyVGrid(columns:Array(repeating:GridItem(.flexible(minimum:0),spacing:14,alignment:.topLeading),count:width<490 ? 2:4),alignment:.leading,spacing:10){
                 metric(t("پردازش‌شده","Audio processed"),Studio.clock(s.coveredAudio))
                 metric(t("باقی‌مانده صوت","Audio remaining"),s.duration>0 ? Studio.clock(s.remainingAudio):"—")
                 metric(t("زمان پردازش","Elapsed"),Studio.clock(s.elapsed))
@@ -670,7 +732,7 @@ struct StudioView:View {
     func metric(_ caption:String,_ value:String)->some View{
         VStack(alignment:.leading,spacing:5){
             Text(caption).font(uiFont(11)).foregroundStyle(.secondary).lineLimit(2)
-            Text(localizedDigits(value)).font(numberFont)
+            Text(localizedDigits(value)).font(numberFont).lineLimit(1).minimumScaleFactor(0.7)
                 .contentTransition(.numericText()).environment(\.layoutDirection,.leftToRight)
         }.frame(maxWidth:.infinity,alignment:.leading)
     }
@@ -846,7 +908,7 @@ struct StudioView:View {
                     Button(t("نمایش دانلود","Show download")){s.page = .models}
                 }
             }.padding(20)
-        }.frame(minWidth:268,idealWidth:308,maxWidth:370,maxHeight:.infinity)
+        }.frame(maxWidth:.infinity,maxHeight:.infinity)
         .background(Color(nsColor:.controlBackgroundColor))
     }
     var management:some View{
@@ -947,7 +1009,7 @@ struct StudioView:View {
                 Panel{
                     VStack(alignment:.leading,spacing:12){
                         groupTitle(t("اطلاعات محصول","Product information"),"info.circle")
-                        LabeledContent(t("نسخه برنامه","Version")){Text(localizedDigits("1.6.1")+" · Apple Silicon").font(uiFont(13))}
+                        LabeledContent(t("نسخه برنامه","Version")){Text(localizedDigits("1.6.2")+" · Apple Silicon").font(uiFont(13))}
                         Divider()
                         LabeledContent(t("توسعه‌دهنده","Developer")){Link("imoein.com",destination:URL(string:"https://imoein.com")!)}
                         LabeledContent(t("وب‌سایت محصول","Product website")){Link("whisper.imoein.com",destination:Studio.website)}
@@ -980,7 +1042,7 @@ struct StudioView:View {
                     VStack(alignment:.leading,spacing:6){
                         Text("Whisper Local").font(.system(size:32,weight:.semibold))
                         Text(t("صدای شما، متن شما، دستگاه شما.","Your voice. Your text. Your device.")).font(uiFont(18,.medium))
-                        Text(t("نسخه ","Version ")+localizedDigits("1.6.1")+" · Apple Silicon · Public Preview").font(uiFont(12)).foregroundStyle(.secondary)
+                        Text(t("نسخه ","Version ")+localizedDigits("1.6.2")+" · Apple Silicon · Public Preview").font(uiFont(12)).foregroundStyle(.secondary)
                     }
                     Spacer()
                 }.padding(.vertical,10)
@@ -1020,20 +1082,24 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
     var window:NSWindow!
     var toolbarObserver:AnyCancellable?
     var brandAccessory:NSTitlebarAccessoryViewController?
+    let sidebarID=NSToolbarItem.Identifier("toggleSidebar")
     let openID=NSToolbarItem.Identifier("openMedia")
     let copyID=NSToolbarItem.Identifier("copyTranscript")
     let modelsID=NSToolbarItem.Identifier("manageModels")
     let aboutID=NSToolbarItem.Identifier("about")
+    @objc func toggleSidebar(){studio.sidebarVisible.toggle()}
+    @objc func toggleInspector(){studio.inspectorVisible.toggle()}
     @objc func openMedia(){studio.pickAudio()}
     @objc func copyText(){studio.copyTranscript()}
     @objc func manageModels(){studio.page = .models}
     @objc func showInfo(){studio.page = .about}
-    func toolbarAllowedItemIdentifiers(_ toolbar:NSToolbar)->[NSToolbarItem.Identifier]{[openID,copyID,modelsID,aboutID,.flexibleSpace,.space]}
-    func toolbarDefaultItemIdentifiers(_ toolbar:NSToolbar)->[NSToolbarItem.Identifier]{[openID,.flexibleSpace,modelsID,copyID,aboutID]}
+    func toolbarAllowedItemIdentifiers(_ toolbar:NSToolbar)->[NSToolbarItem.Identifier]{[sidebarID,openID,copyID,modelsID,aboutID,.flexibleSpace,.space]}
+    func toolbarDefaultItemIdentifiers(_ toolbar:NSToolbar)->[NSToolbarItem.Identifier]{[openID,.flexibleSpace,modelsID,copyID,aboutID,sidebarID]}
     func toolbar(_ toolbar:NSToolbar,itemForItemIdentifier id:NSToolbarItem.Identifier,willBeInsertedIntoToolbar flag:Bool)->NSToolbarItem?{
         let item=NSToolbarItem(itemIdentifier:id)
         var icon:String;var label:String;var action:Selector
         switch id{
+        case sidebarID:icon=studio.fa ? "sidebar.right":"sidebar.left";label=studio.tr("نمایش یا پنهان کردن سایدبار","Toggle sidebar");action=#selector(toggleSidebar)
         case openID:icon="folder";label=studio.tr("باز کردن فایل","Open media");action=#selector(openMedia)
         case copyID:icon="doc.on.doc";label=studio.tr("کپی متن","Copy transcript");action=#selector(copyText)
         case modelsID:icon="cpu";label=studio.tr("مدل‌ها","Models");action=#selector(manageModels)
@@ -1072,7 +1138,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
         window.addTitlebarAccessoryViewController(vc);brandAccessory=vc
     }
     func installToolbar(){
-        let bar=NSToolbar(identifier:"WhisperLocalToolbar")
+        let bar=NSToolbar(identifier:"WhisperLocalToolbar.v2")
         bar.delegate=self;bar.allowsUserCustomization=true;bar.autosavesConfiguration=true;bar.displayMode = .iconOnly
         window.toolbar=bar;window.toolbarStyle = .unified
     }
@@ -1086,7 +1152,13 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
         fileMenu.addItem(withTitle:studio.tr("بستن پنجره","Close Window"),action:#selector(NSWindow.performClose(_:)),keyEquivalent:"w");fileItem.submenu=fileMenu
         let editItem=NSMenuItem();main.addItem(editItem);let editMenu=NSMenu(title:studio.tr("ویرایش","Edit"))
         for (title,action,key) in [(studio.tr("برش","Cut"),#selector(NSText.cut(_:)),"x"),(studio.tr("کپی","Copy"),#selector(NSText.copy(_:)),"c"),(studio.tr("چسباندن","Paste"),#selector(NSText.paste(_:)),"v"),(studio.tr("انتخاب همه","Select All"),#selector(NSText.selectAll(_:)),"a")]{editMenu.addItem(withTitle:title,action:action,keyEquivalent:key)}
-        editItem.submenu=editMenu;NSApp.mainMenu=main
+        editItem.submenu=editMenu
+        let viewItem=NSMenuItem();main.addItem(viewItem);let viewMenu=NSMenu(title:studio.tr("نمایش","View"))
+        let sidebarItem=viewMenu.addItem(withTitle:studio.tr("نمایش یا پنهان کردن سایدبار","Toggle Sidebar"),action:#selector(toggleSidebar),keyEquivalent:"s")
+        sidebarItem.target=self;sidebarItem.keyEquivalentModifierMask=[.command,.option]
+        let inspectorItem=viewMenu.addItem(withTitle:studio.tr("نمایش یا پنهان کردن تنظیمات","Toggle Inspector"),action:#selector(toggleInspector),keyEquivalent:"i")
+        inspectorItem.target=self;inspectorItem.keyEquivalentModifierMask=[.command,.option]
+        viewItem.submenu=viewMenu;NSApp.mainMenu=main
     }
     func applicationDidFinishLaunching(_ notification:Notification){
         for name in ["Regular","Medium","SemiBold"] {
@@ -1109,6 +1181,12 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
             window.setContentSize(NSSize(width:1180,height:790))
             window.appearance=NSAppearance(named:CommandLine.arguments.contains("--capture-dark") ? .darkAqua:.aqua)
             studio.fa=true;studio.speechLanguage="fa";studio.model=1
+            if CommandLine.arguments.contains("--capture-layout"){
+                let cases=[(true,true),(false,true),(false,false),(true,false),(true,true)]
+                let sequence=[true,false].flatMap{fa in [1180.0,800.0].flatMap{width in cases.map{(fa,width,$0.0,$0.1)}}}
+                captureLayouts(folder,sequence,0)
+                return
+            }
             if let m=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>m+1{
                 studio.model=0;studio.speechLanguage="auto"
                 studio.destination=folder.appendingPathComponent("test-output")
@@ -1118,6 +1196,17 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
             }else{
                 waitToCapture(folder,remaining:0)
             }
+        }
+    }
+    func captureLayouts(_ folder:URL,_ sequence:[(Bool,Double,Bool,Bool)],_ index:Int){
+        guard index<sequence.count else{NSApp.terminate(nil);return}
+        let (fa,width,side,inspector)=sequence[index]
+        studio.fa=fa;studio.sidebarVisible=side;studio.inspectorVisible=inspector
+        window.setContentSize(NSSize(width:width,height:720))
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.65){
+            let name="layout-\(fa ? "fa":"en")-\(Int(width))-\(index)-\(side ? "side":"no-side")-\(inspector ? "inspector":"no-inspector").png"
+            self.capture(folder.appendingPathComponent(name))
+            self.captureLayouts(folder,sequence,index+1)
         }
     }
     func waitToCapture(_ folder:URL,remaining:Int){
@@ -1162,6 +1251,22 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSToolba
         if studio.busy || studio.downloadBusy{return .terminateCancel};return .terminateNow
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool{true}
+}
+if CommandLine.arguments.contains("--test-layout"){
+    var count=0
+    for total:CGFloat in [780,800,1024,1180,1600]{
+        for side in [true,false]{for inspector in [true,false]{
+            for sw:CGFloat in [160,194,260]{for iw:CGFloat in [250,308,370]{
+                let w=WorkspaceWidths(total:total,showSidebar:side,showInspector:inspector,sidebarWanted:sw,inspectorWanted:iw)
+                let handles=(side ? WorkspaceWidths.divider:0)+(inspector ? WorkspaceWidths.divider:0)
+                precondition(abs(w.sidebar+w.transcript+w.inspector+handles-total)<0.001)
+                precondition(w.transcript>=340 && w.sidebar>=0 && w.inspector>=0)
+                precondition(side || w.sidebar==0);precondition(inspector || w.inspector==0)
+                count+=1
+            }}
+        }}
+    }
+    print("\(count) layout allocation tests passed");exit(0)
 }
 if CommandLine.arguments.contains("--test-timecode"){
     let cases:[(String,String,Double?)]=[

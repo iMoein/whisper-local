@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.2 — Stable resizable workspace
+- Unified pane width allocation; independent sidebar and inspector visibility, resizing, and minimum content width.
+- Responsive two-column time metrics in narrow windows.
+- Verified 180 width allocation cases and captured 20 RTL/LTR visibility and size combinations.
+
 ## 1.6.1 — Title bar and timecode refinements
 - Native title-bar accessory with app icon and name above the navigation sidebar in each interface direction.
 - Single masked timecode field, automatic colon insertion and Persian/Latin digit input.

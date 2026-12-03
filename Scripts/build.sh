@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
-VERSION=1.6.1
+VERSION=1.6.2
 BUILD="$ROOT/build"
 APP="$BUILD/Whisper Local.app"
 mkdir -p "$BUILD" "$APP/Contents/MacOS" "$APP/Contents/Resources/Engine"
