@@ -2936,8 +2936,8 @@ struct StudioView:View {
                                 let rect=CGRect(x:CGFloat(i)*step,y:(size.height-h)/2,width:max(1,step*0.55),height:h)
                                 ctx.fill(Path(roundedRect:rect,cornerRadius:1),with:.color(Double(i)/Double(s.waveform.count)<=progress ? accent:Color.secondary.opacity(0.55)))
                             }
-                            let x=size.width*progress
-                            ctx.fill(Path(ellipseIn:CGRect(x:x-4,y:size.height/2-4,width:8,height:8)),with:.color(.white))
+                            let x:CGFloat=size.width*CGFloat(progress)
+                            ctx.fill(Path(ellipseIn:CGRect(x:x-CGFloat(4),y:size.height/CGFloat(2)-CGFloat(4),width:8,height:8)),with:.color(.white))
                         }
                         .contentShape(Rectangle()).gesture(DragGesture(minimumDistance:0).onChanged{value in
                             s.seek(max(0,min(1,value.location.x/max(1,geo.size.width)))*s.duration)
