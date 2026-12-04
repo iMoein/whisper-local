@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.9.1 — Compact correction dictionary
+
+- Replace full-width phrase rows with a responsive one-to-four-column card grid. Keep original and replacement readable, with compact enable/edit/delete controls and source/evidence status.
+- Collapse learning settings and the add form by default to prioritize browsing.
+- Edit existing phrases in a dedicated sheet without scrolling to the add form or losing search/filter position. Preserve RTL/LTR, dictionary data and learning behavior.
+
 ## 2.9.0 — Correction learning and unified workspace
 
 - Learn independent short phrase substitutions after successful project autosave, without requiring approval. Recover earlier saved edits when a project opens or on request. Replace earlier observations when an edit changes; deduplicate examples and preserve original text.

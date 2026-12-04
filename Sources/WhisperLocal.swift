@@ -472,7 +472,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.9.0"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.9.1"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -2743,7 +2743,7 @@ struct StudioView:View {
                     switch s.page ?? .transcript{
                     case .transcript: workspace(w,height:geo.size.height)
                     case .models: management
-                    case .dictionary: dictionaryPage
+                    case .dictionary: dictionaryPage(w.detail)
                     case .settings: preferences
                     case .about: aboutPage
                     case .monitor: monitoring
@@ -3847,6 +3847,9 @@ struct StudioView:View {
     @State private var correctionFilter="all"
     @State private var correctionSort="recent"
     @State private var correctionEditing:UUID?
+    @State private var correctionEditOpen=false
+    @State private var correctionEditSource=""
+    @State private var correctionEditReplacement=""
     @State private var correctionDelete:CorrectionRule?
     func dictionaryField(_ title:String,_ hint:String,_ value:Binding<String>,icon:String?=nil)->some View{
         VStack(alignment:.leading,spacing:6){
@@ -3867,7 +3870,7 @@ struct StudioView:View {
             Image(systemName:icon).font(.system(size:18)).foregroundStyle(color).frame(width:36,height:36).background(color.opacity(0.10),in:RoundedRectangle(cornerRadius:9))
             VStack(alignment:.leading,spacing:3){
                 Text(title).font(uiFont(11)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.75)
-                Text(localizedDigits(String(count))).font(uiFont(23,.semibold)).monospacedDigit()
+                Text(localizedDigits(String(count))).font(uiFont(20,.semibold)).monospacedDigit()
             }
             Spacer(minLength:0)
         }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
@@ -3883,45 +3886,76 @@ struct StudioView:View {
         if correctionSort=="alphabet"{return rows.sorted{$0.source.localizedStandardCompare($1.source) == .orderedAscending}}
         return Array(rows.reversed())
     }
-    func clearCorrectionForm(){correctionEditing=nil;correctionSource="";correctionReplacement=""}
+    func clearCorrectionForm(){correctionSource="";correctionReplacement=""}
     func saveCorrectionForm(){
         let a=correctionSource.trimmingCharacters(in:.whitespacesAndNewlines),b=correctionReplacement.trimmingCharacters(in:.whitespacesAndNewlines)
         guard CorrectionMemory.valid(a,b) else{return}
-        var m=s.correctionMemory
-        if let id=correctionEditing,let i=m.rules.firstIndex(where:{$0.id==id}){
-            // A manually revised mapping must not inherit evidence for another phrase.
-            if m.rules[i].source != a || m.rules[i].replacement != b{
-                let enabled=m.rules[i].enabled
-                m.rules.remove(at:i)
-                m.learn(a,b,evidence:"",manual:true)
-                if let j=m.rules.firstIndex(where:{$0.source==a && $0.replacement==b}){m.rules[j].enabled=enabled}
-            }
-        }else{m.learn(a,b,evidence:"",manual:true)}
+        var m=s.correctionMemory;m.learn(a,b,evidence:"",manual:true)
         s.updateCorrections(m);if s.correctionError.isEmpty{clearCorrectionForm()}
     }
+    func saveDictionaryEdit(){
+        let a=correctionEditSource.trimmingCharacters(in:.whitespacesAndNewlines),b=correctionEditReplacement.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard CorrectionMemory.valid(a,b),let id=correctionEditing else{return}
+        var m=s.correctionMemory
+        guard let i=m.rules.firstIndex(where:{$0.id==id}) else{correctionEditOpen=false;return}
+        if m.rules[i].source != a || m.rules[i].replacement != b{
+            let enabled=m.rules[i].enabled
+            m.rules.remove(at:i)
+            m.learn(a,b,evidence:"",manual:true)
+            if let j=m.rules.firstIndex(where:{$0.source==a && $0.replacement==b}){m.rules[j].enabled=enabled}
+        }
+        s.updateCorrections(m)
+        if s.correctionError.isEmpty{correctionEditOpen=false}
+    }
+    // Use the available content width, not the physical screen width.
+    // 18pt page inset and 18pt panel inset on each side.
+    static func dictionaryColumns(_ detail:CGFloat)->Int{
+        let available=max(0,detail-72)
+        return max(1,min(4,Int((available+10)/330)))
+    }
+    func dictionaryRuleButton(_ icon:String,_ title:String,color:Color = .secondary,action:@escaping()->Void)->some View{
+        Button(action:action){
+            Image(systemName:icon).font(.system(size:12,weight:.medium))
+                .foregroundStyle(color).frame(width:30,height:28)
+                .background(base,in:RoundedRectangle(cornerRadius:7))
+                .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(outline))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).help(title).accessibilityLabel(title)
+    }
     func dictionaryRule(_ rule:CorrectionRule)->some View{
-        HStack(alignment:.center,spacing:12){
-            VStack(alignment:.leading,spacing:7){
-                HStack(spacing:9){
-                    Text(rule.source).font(uiFont(14,.medium)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-                    Image(systemName:s.fa ? "arrow.left":"arrow.right").foregroundStyle(accent)
-                    Text(rule.replacement).font(uiFont(15,.semibold)).fixedSize(horizontal:false,vertical:true)
-                }.frame(maxWidth:.infinity,alignment:.leading)
-                HStack(spacing:6){
-                    if rule.manual{pill(t("دستی","Manual"),accent)}
-                    if !rule.evidence.isEmpty{pill(t("آموخته‌شده","Learned"),.green)}
-                    Text(t("نمونه‌ها: ","Examples: ")+localizedDigits(String(rule.evidence.count))).font(uiFont(11)).foregroundStyle(.secondary)
-                    Text(rule.enabled ? t("فعال","Enabled"):t("غیرفعال","Disabled")).font(uiFont(11)).foregroundStyle(rule.enabled ? Color.green:Color.secondary)
-                }
+        VStack(alignment:.leading,spacing:9){
+            HStack(alignment:.firstTextBaseline,spacing:8){
+                Text(rule.source).font(uiFont(13,.medium)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal:false,vertical:true)
+                    .frame(maxWidth:.infinity,alignment:.leading)
+                Image(systemName:s.fa ? "arrow.left":"arrow.right").font(.system(size:11,weight:.medium)).foregroundStyle(accent)
+                Text(rule.replacement).font(uiFont(14,.semibold)).foregroundStyle(.primary)
+                    .fixedSize(horizontal:false,vertical:true)
+                    .frame(maxWidth:.infinity,alignment:.leading)
             }
-            Spacer(minLength:0)
-            Toggle(t("فعال","Enabled"),isOn:Binding(get:{rule.enabled},set:{enabled in
-                var m=s.correctionMemory;if let i=m.rules.firstIndex(where:{$0.id==rule.id}){m.rules[i].enabled=enabled;s.updateCorrections(m)}
-            })).toggleStyle(.switch).labelsHidden().help(t("فعال یا غیرفعال","Enable or disable"))
-            Button{correctionEditing=rule.id;correctionSource=rule.source;correctionReplacement=rule.replacement}label:{Image(systemName:"pencil").frame(width:25,height:25)}.buttonStyle(.bordered).help(t("ویرایش عبارت در فرم بالا","Edit phrase in the form above"))
-            Button{correctionDelete=rule}label:{Image(systemName:"trash").foregroundStyle(.red).frame(width:25,height:25)}.buttonStyle(.bordered).help(t("حذف عبارت","Delete phrase"))
-        }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
-            .background(raised,in:RoundedRectangle(cornerRadius:10)).opacity(rule.enabled ? 1:0.68)
+            Divider()
+            HStack(spacing:6){
+                VStack(alignment:.leading,spacing:3){
+                    Text(rule.manual && !rule.evidence.isEmpty ? t("دستی و آموخته‌شده","Manual & learned") : rule.manual ? t("دستی","Manual"):t("آموخته‌شده","Learned"))
+                        .font(uiFont(10,.medium)).foregroundStyle(rule.manual ? accent:Color.green)
+                        .lineLimit(1).minimumScaleFactor(0.75)
+                    Text(t("نمونه‌ها: ","Examples: ")+localizedDigits(String(rule.evidence.count)))
+                        .font(uiFont(10)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength:2)
+                dictionaryRuleButton(rule.enabled ? "checkmark.circle.fill":"circle",rule.enabled ? t("فعال؛ کلیک برای غیرفعال کردن","Enabled; click to disable"):t("غیرفعال؛ کلیک برای فعال کردن","Disabled; click to enable"),color:rule.enabled ? .green:.secondary){
+                    var m=s.correctionMemory
+                    if let i=m.rules.firstIndex(where:{$0.id==rule.id}){m.rules[i].enabled.toggle();s.updateCorrections(m)}
+                }.accessibilityValue(rule.enabled ? t("فعال","Enabled"):t("غیرفعال","Disabled"))
+                dictionaryRuleButton("pencil",t("ویرایش عبارت","Edit phrase")){correctionEditing=rule.id;correctionEditSource=rule.source;correctionEditReplacement=rule.replacement;correctionEditOpen=true}
+                dictionaryRuleButton("trash",t("حذف عبارت","Delete phrase"),color:.red){correctionDelete=rule}
+            }
+        }.padding(11).frame(maxWidth:.infinity,minHeight:86,alignment:.leading)
+            .background(raised,in:RoundedRectangle(cornerRadius:10))
+            .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(outline))
+            .opacity(rule.enabled ? 1:0.72)
+            .help(rule.source+" / "+rule.replacement)
+            .accessibilityIdentifier("dictionary-rule-"+rule.id.uuidString)
     }
     var dictionaryTotalMetric:some View{dictionaryMetric(t("کل عبارت‌ها","All phrases"),s.correctionMemory.rules.count,"book.closed",accent).frame(minWidth:140)}
     var dictionaryActiveMetric:some View{dictionaryMetric(t("فعال","Enabled"),s.correctionMemory.rules.filter{$0.enabled}.count,"checkmark.circle",.green).frame(minWidth:140)}
@@ -3938,7 +3972,26 @@ struct StudioView:View {
             Toggle(title,isOn:value).labelsHidden().toggleStyle(.switch).accessibilityLabel(title)
         }.padding(10).background(raised,in:RoundedRectangle(cornerRadius:9))
     }
-    var dictionaryPage:some View{
+    @State private var dictionaryLearningExpanded=false
+    @State private var dictionaryAddExpanded=CommandLine.arguments.contains("--test-dictionary-ui")
+    func dictionaryDisclosure(_ title:String,_ icon:String,expanded:Binding<Bool>)->some View{
+        Button{
+            withAnimation(.easeInOut(duration:0.16)){expanded.wrappedValue.toggle()}
+        }label:{
+            HStack(spacing:8){
+                Image(systemName:icon).foregroundStyle(accent)
+                Text(title).font(uiFont(12,.medium)).lineLimit(1)
+                Spacer(minLength:0)
+                Image(systemName:expanded.wrappedValue ? "chevron.up":"chevron.down").font(.system(size:10,weight:.medium)).foregroundStyle(.secondary)
+            }.padding(.horizontal,12).frame(height:40)
+                .frame(maxWidth:.infinity,alignment:.leading)
+                .background(surface,in:RoundedRectangle(cornerRadius:9))
+                .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(outline))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+        .accessibilityValue(expanded.wrappedValue ? t("باز","Expanded"):t("جمع‌شده","Collapsed"))
+    }
+    func dictionaryPage(_ detail:CGFloat)->some View{
         ScrollView{
             VStack(alignment:.leading,spacing:14){
                 pageHeader(t("فرهنگ اصلاحات","Correction dictionary"),t("حافظه محلی اصلاحات؛ یادگیری پس از ذخیره و پیشنهاد بدون تغییر خودکار متن.","Local correction memory; learns after saving and suggests without changing text automatically."),"book.closed")
@@ -3949,6 +4002,11 @@ struct StudioView:View {
                         HStack(spacing:10){dictionaryLearnedMetric;dictionaryManualMetric}
                     }
                 }
+                HStack(spacing:10){
+                    dictionaryDisclosure(t("یادگیری و پیشنهاد","Learning & suggestions"),"sparkles",expanded:$dictionaryLearningExpanded)
+                    dictionaryDisclosure(t("افزودن عبارت","Add phrase"),"plus.circle",expanded:$dictionaryAddExpanded)
+                }
+                if dictionaryLearningExpanded{
                 Panel{
                     VStack(alignment:.leading,spacing:12){
                         groupTitle(t("یادگیری و پیشنهاد","Learning & suggestions"),"sparkles")
@@ -3962,10 +4020,12 @@ struct StudioView:View {
                         Text(t("عبارت‌ها تنها روی همین مک ذخیره می‌شوند. پیشنهادها با انتخاب شما اعمال می‌شوند.","Phrases stay on this Mac. Suggestions are applied only on request.")).font(uiFont(11)).foregroundStyle(.secondary)
                     }
                 }
+                }
                 if !s.correctionError.isEmpty{Label(s.correctionError,systemImage:"exclamationmark.triangle").foregroundStyle(.red).font(uiFont(12))}
+                if dictionaryAddExpanded{
                 Panel{
                     VStack(alignment:.leading,spacing:12){
-                        groupTitle(correctionEditing == nil ? t("افزودن عبارت","Add phrase"):t("ویرایش عبارت","Edit phrase"),"plus.circle")
+                        groupTitle(t("افزودن عبارت","Add phrase"),"plus.circle")
                         ViewThatFits(in:.horizontal){
                             HStack(spacing:12){dictionaryField(t("عبارت اصلی","Original phrase"),t("عبارت اشتباه","Original phrase"),$correctionSource).frame(minWidth:180);dictionaryField(t("عبارت اصلاح‌شده","Replacement"),t("اصلاح پیشنهادی","Replacement"),$correctionReplacement).frame(minWidth:180)}
                             VStack(spacing:10){dictionaryField(t("عبارت اصلی","Original phrase"),t("عبارت اشتباه","Original phrase"),$correctionSource);dictionaryField(t("عبارت اصلاح‌شده","Replacement"),t("اصلاح پیشنهادی","Replacement"),$correctionReplacement)}
@@ -3974,10 +4034,11 @@ struct StudioView:View {
                             Text(t("حداکثر چهار کلمه برای هر عبارت","Up to four words per phrase")).font(uiFont(11)).foregroundStyle(.secondary)
                             Spacer()
                             Button(t("پاک کردن","Clear")){clearCorrectionForm()}.buttonStyle(.bordered)
-                            Button(correctionEditing == nil ? t("افزودن به فرهنگ","Add to dictionary"):t("ذخیره تغییر","Save changes")){saveCorrectionForm()}.buttonStyle(.borderedProminent)
+                            Button(t("افزودن به فرهنگ","Add to dictionary")){saveCorrectionForm()}.buttonStyle(.borderedProminent)
                                 .disabled(!CorrectionMemory.valid(correctionSource.trimmingCharacters(in:.whitespacesAndNewlines),correctionReplacement.trimmingCharacters(in:.whitespacesAndNewlines)) || !s.correctionError.isEmpty)
                         }
                     }
+                }
                 }
                 Panel{
                     VStack(alignment:.leading,spacing:12){
@@ -3994,13 +4055,30 @@ struct StudioView:View {
                                 Text(s.correctionMemory.rules.isEmpty ? t("متن را ویرایش و ذخیره کنید یا یک عبارت در فرم بالا اضافه کنید.","Edit and save a transcript or add a phrase above."):t("جستجو یا فیلتر را تغییر دهید.","Change the search or filter.")).font(uiFont(12)).foregroundStyle(.secondary).multilineTextAlignment(.center)
                             }.frame(maxWidth:.infinity).padding(.vertical,24)
                         }else{
-                            LazyVStack(spacing:7){ForEach(filteredCorrections){dictionaryRule($0)}}
+                            LazyVGrid(columns:Array(repeating:GridItem(.flexible(minimum:0),spacing:10,alignment:.top),count:Self.dictionaryColumns(detail)),alignment:.leading,spacing:10){
+                                ForEach(filteredCorrections){dictionaryRule($0)}
+                            }
                         }
                     }
                 }
             }.frame(maxWidth:.infinity,alignment:.leading).padding(pageInset)
         }.background(base)
         .environment(\.layoutDirection,s.fa ? .rightToLeft:.leftToRight)
+        .sheet(isPresented:$correctionEditOpen,onDismiss:{correctionEditing=nil;correctionEditSource="";correctionEditReplacement=""}){
+            VStack(alignment:.leading,spacing:16){
+                pageHeader(t("ویرایش عبارت","Edit phrase"),t("اصلاح پیشنهادی را به‌روزرسانی کنید.","Update the suggested replacement."),"pencil")
+                dictionaryField(t("عبارت اصلی","Original phrase"),t("عبارت اشتباه","Original phrase"),$correctionEditSource)
+                dictionaryField(t("عبارت اصلاح‌شده","Replacement"),t("اصلاح پیشنهادی","Replacement"),$correctionEditReplacement)
+                if !s.correctionError.isEmpty{Text(s.correctionError).foregroundStyle(.red).font(uiFont(12))}
+                HStack{
+                    Spacer()
+                    Button(t("انصراف","Cancel")){correctionEditOpen=false}.buttonStyle(.bordered).keyboardShortcut(.cancelAction)
+                    Button(t("ذخیره تغییر","Save changes")){saveDictionaryEdit()}.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                        .disabled(!CorrectionMemory.valid(correctionEditSource.trimmingCharacters(in:.whitespacesAndNewlines),correctionEditReplacement.trimmingCharacters(in:.whitespacesAndNewlines)) || !s.correctionError.isEmpty)
+                }
+            }.padding(22).frame(width:460).background(surface)
+                .environment(\.layoutDirection,s.fa ? .rightToLeft:.leftToRight)
+        }
         .alert(t("حذف عبارت؟","Delete phrase?"),isPresented:Binding(get:{correctionDelete != nil},set:{if !$0{correctionDelete=nil}}),presenting:correctionDelete){rule in
             Button(t("حذف","Delete"),role:.destructive){var m=s.correctionMemory;m.rules.removeAll{$0.id==rule.id};s.updateCorrections(m);correctionDelete=nil}
             Button(t("انصراف","Cancel"),role:.cancel){correctionDelete=nil}
@@ -4674,7 +4752,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         window.toolbar=nil;installMenu();installBrand()
         toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
         window.center()
-        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui")){
+        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui")){
             window.orderBack(nil);window.contentView?.layoutSubtreeIfNeeded()
         }else{window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true);window.makeFirstResponder(host)}
         if !studio.captureMode{
@@ -4745,6 +4823,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             if CommandLine.arguments.contains("--test-workflow-integration"){
                 testWorkflow(folder);return
             }
+            if CommandLine.arguments.contains("--test-dictionary-grid-ui"){testDictionaryGridUI(folder);return}
             if CommandLine.arguments.contains("--test-dictionary-ui"){testDictionaryUI(folder);return}
             if CommandLine.arguments.contains("--test-smart-review-ui"){testSmartReview(folder);return}
             if CommandLine.arguments.contains("--test-editor-click-pause"){testEditorClickPause(folder);return}
@@ -5080,6 +5159,30 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             }
         }
         DispatchQueue.main.asyncAfter(deadline:.now()+0.5){waitForMedia(30)}
+    }
+    func testDictionaryGridUI(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("dictionary-grid-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
+        studio.fa=true;studio.page = .dictionary
+        var memory=CorrectionMemory()
+        let examples=[("ایمپلیمنتشن","implementation"),("منتقی","منطقی"),("سیسم","سیستم"),("وری لاگ","Verilog"),("گیت اند","گیت AND"),("عبارت اشتباه طولانی نمونه","عبارت صحیح طولانی آزمایشی"),("کاقذ","کاغذ"),("بستاریم","بحث داریم"),("۶۷۰","۶۰–۷۰"),("دوه.","دوعه."),("پروتکل","Protocol"),("دیجیتا","دیجیتال")]
+        for (i,pair) in examples.enumerated(){memory.learn(pair.0,pair.1,evidence:"sample-\\(i)",manual:i==3)}
+        memory.rules[2].enabled=false
+        studio.correctionMemory=memory
+        let expected=studio.correctionMemory.rules
+        let sizes:[(CGFloat,CGFloat,Bool,String)]=[(1800,1000,true,"fa-wide"),(1250,950,true,"fa-medium"),(800,900,true,"fa-narrow"),(1800,1000,false,"en-wide"),(800,900,false,"en-narrow")]
+        func step(_ i:Int){
+            if i==sizes.count{
+                guard self.studio.correctionMemory.rules==expected else{report("FAIL dictionary changed");return}
+                report("PASS: responsive dictionary grid in five FA/EN layouts, long phrases, enabled/disabled and manual/learned fixtures; dictionary unchanged");return
+            }
+            let size=sizes[i]
+            self.studio.fa=size.2;self.window.setContentSize(NSSize(width:size.0,height:size.1))
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.55){
+                self.capture(folder.appendingPathComponent("dictionary-grid-"+size.3+".png"));step(i+1)
+            }
+        }
+        guard StudioView.dictionaryColumns(1604)==4,StudioView.dictionaryColumns(1054)==3,StudioView.dictionaryColumns(604)==1 else{report("FAIL column breakpoints");return}
+        step(0)
     }
     func testDictionaryUI(_ folder:URL){
         func report(_ value:String){try? value.write(to:folder.appendingPathComponent("dictionary-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
@@ -5972,6 +6075,13 @@ if CommandLine.arguments.contains("--test-model-folders"){
     try? fm.removeItem(at:base)
     exit(0)
 }
+if CommandLine.arguments.contains("--test-dictionary-grid"){
+    precondition(StudioView.dictionaryColumns(604)==1)
+    precondition(StudioView.dictionaryColumns(800)==2)
+    precondition(StudioView.dictionaryColumns(1054)==3)
+    precondition(StudioView.dictionaryColumns(1604)==4)
+    print("PASS dictionary grid: 1–4 columns at responsive breakpoints");exit(0)
+}
 if CommandLine.arguments.contains("--test-correction-learning"){
     let old="گیت منتقی و سیسم دودویی",edited="گیت منطقی و سیستم دودویی"
     let changes=CorrectionMemory.changes(old,edited)
@@ -6144,5 +6254,5 @@ if CommandLine.arguments.contains("--test-timecode"){
 let app=NSApplication.shared
 let delegate=AppDelegate()
 app.delegate=delegate
-app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui")) ? .accessory:.regular)
+app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui")) ? .accessory:.regular)
 app.run()
