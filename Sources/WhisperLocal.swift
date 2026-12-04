@@ -1307,9 +1307,11 @@ struct ChoiceRow:View {
     let fa:Bool
     let enabled:Bool
     let searchable:Bool
+    var matchTriggerWidth:Bool=false
     let choose:(String)->Void
     @State private var open=false
     @State private var query=""
+    @State private var triggerWidth:CGFloat=315
     @FocusState private var searchFocus:Bool
     @Environment(\.colorScheme) var scheme
     var font:Font{fa ? .custom("Vazirmatn-Regular",size:13):.system(size:13)}
@@ -1333,6 +1335,10 @@ struct ChoiceRow:View {
         .background(scheme == .dark ? Color(white:0.19):Color(white:0.91),in:RoundedRectangle(cornerRadius:11))
         .disabled(!enabled)
         .accessibilityLabel(title).accessibilityValue(value)
+        .background(GeometryReader{geo in
+            Color.clear.onAppear{if matchTriggerWidth{triggerWidth=geo.size.width}}
+                .onChange(of:geo.size.width){_,width in if matchTriggerWidth{triggerWidth=width}}
+        })
         .popover(isPresented:$open,arrowEdge:.bottom){
             VStack(alignment:.leading,spacing:9){
                 Text(title).font(fa ? .custom("Vazirmatn-SemiBold",size:15):.system(size:15,weight:.semibold)).padding(.horizontal,4)
@@ -1363,12 +1369,39 @@ struct ChoiceRow:View {
                         if filtered.isEmpty{Text(fa ? "نتیجه‌ای یافت نشد":"No results").font(font).foregroundStyle(.secondary).padding(20)}
                     }
                 }.frame(height:searchable ? 300:CGFloat(min(5,items.count))*52)
-            }.padding(14).frame(width:315)
+            }.padding(14).frame(width:matchTriggerWidth ? max(180,triggerWidth):315)
                 .environment(\.layoutDirection,fa ? .rightToLeft:.leftToRight)
                 .onAppear{if searchable{searchFocus=true}}
         }
     }
 }
+struct FullWidthSegments<Value:Hashable>:View{
+    let values:[Value]
+    @Binding var selection:Value
+    let label:(Value)->String
+    let font:Font
+    let accessibilityTitle:String
+    @Environment(\.isEnabled) private var enabled
+    var body:some View{
+        HStack(spacing:3){
+            ForEach(values,id:\.self){value in
+                Button{selection=value}label:{
+                    Text(label(value)).font(font).lineLimit(1).minimumScaleFactor(0.8)
+                        .foregroundStyle(selection==value ? Color.white:Color.primary)
+                        .frame(maxWidth:.infinity).frame(height:31)
+                        .background(selection==value ? Color.accentColor:Color.clear,in:RoundedRectangle(cornerRadius:7))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .accessibilityAddTraits(selection==value ? .isSelected:[])
+            }
+        }.padding(3).frame(maxWidth:.infinity)
+            .background(Color.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:10))
+            .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(Color.primary.opacity(0.10)))
+            .opacity(enabled ? 1:0.45)
+            .accessibilityElement(children:.contain).accessibilityLabel(accessibilityTitle)
+    }
+}
+
 enum TimecodeMask {
     static func digits(_ text:String)->String{
         text.compactMap{c in c.wholeNumberValue.flatMap{$0 < 10 ? String($0):nil}}.joined()
@@ -1943,60 +1976,112 @@ struct EnhancementPreviewSheet:View{
         default:return ""
         }
     }
+    @Environment(\.colorScheme) private var scheme
+    var accent:Color{scheme == .dark ? Color(red:0.32,green:0.66,blue:0.95):Color(red:0.09,green:0.42,blue:0.75)}
+    var surface:Color{scheme == .dark ? Color(white:0.145):Color.white}
+    var border:Color{Color.primary.opacity(0.10)}
+    func previewSection<Content:View>(_ title:String,_ icon:String,@ViewBuilder content:()->Content)->some View{
+        VStack(alignment:.leading,spacing:10){
+            Label(title,systemImage:icon).font(font(12,true)).foregroundStyle(.primary)
+            content()
+        }.padding(12).frame(maxWidth:.infinity,minHeight:100,alignment:.topLeading)
+            .background(surface,in:RoundedRectangle(cornerRadius:12))
+            .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(border))
+    }
+    func infoItem(_ title:String,_ value:String,_ icon:String)->some View{
+        HStack(spacing:8){
+            Image(systemName:icon).foregroundStyle(accent).frame(width:20)
+            VStack(alignment:.leading,spacing:3){
+                Text(title).font(font(10)).foregroundStyle(.secondary)
+                Text(value).font(font(12,true)).lineLimit(2)
+            }
+            Spacer(minLength:0)
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+    var validStart:Bool{guard let offset=TimecodeMask.seconds(start) else{return false};return offset<s.duration}
     var body:some View{
-        VStack(alignment:.leading,spacing:15){
-            HStack{
+        VStack(alignment:.leading,spacing:0){
+            HStack(alignment:.center,spacing:12){
+                Image(systemName:"waveform.path").font(.system(size:22,weight:.medium)).foregroundStyle(accent)
+                    .frame(width:44,height:44).background(accent.opacity(0.10),in:RoundedRectangle(cornerRadius:12))
                 VStack(alignment:.leading,spacing:4){
-                    Label(t("مقایسه نمونه صدا","Audio sample comparison"),systemImage:"waveform.path").font(font(19,true))
+                    Text(t("مقایسه نمونه صدا","Audio sample comparison")).font(font(19,true))
                     Text(t("یک بازه یکسان با همان مدل و زبان؛ قبل از شروع پردازش اصلی.","Same interval, recognition model and language, before the full run.")).font(font(12)).foregroundStyle(.secondary)
                 }
-                Spacer()
-                Button{preview.dispose();dismiss()}label:{Image(systemName:"xmark.circle.fill").font(.title2).foregroundStyle(.secondary)}.buttonStyle(.plain).disabled(preview.busy)
-            }
-            HStack(alignment:.top,spacing:16){
-                VStack(alignment:.leading,spacing:5){
-                    Text(t("زمان شروع نمونه","Sample start")).font(font(12,true))
-                    TimecodeField(value:$start,fa:s.fa,maximum:s.duration).frame(width:180)
-                }
-                VStack(alignment:.leading,spacing:5){
-                    Text(t("مدت نمونه","Sample duration")).font(font(12,true))
-                    Picker("",selection:$length){ForEach([15,30,60],id:\.self){n in Text(s.fa ? TimecodeMask.local(String(n),true)+" ثانیه":String(n)+" sec").tag(n)}}.labelsHidden().pickerStyle(.segmented).frame(width:235)
-                    Text(t("در انتهای فایل، مدت به مقدار موجود محدود می‌شود.","Clipped to the available audio at the end.")).font(font(10)).foregroundStyle(.secondary)
-                }
-                Spacer()
-            }.disabled(preview.busy)
-            Text(s.names[s.model]+" · "+s.languageName(s.speechLanguage)).font(font(12)).foregroundStyle(.secondary)
-            if preview.busy{
-                HStack{ProgressView().controlSize(.small);Text(stageTitle).font(font(13,true));Spacer();Button(t("لغو","Cancel")){preview.cancel()}.disabled(preview.stage=="stopping")}
-            }else if !preview.error.isEmpty{
-                Label(preview.error,systemImage:"exclamationmark.triangle").font(font(12)).foregroundStyle(.red).textSelection(.enabled)
-            }else if preview.stage=="cancelled"{Text(stageTitle).font(font(12)).foregroundStyle(.secondary)}
-            if let result=preview.result{
-                Text(t("بازه نمونه: ","Sample: ")+TimecodeMask.local(Studio.clock(result.start),s.fa)+" – "+TimecodeMask.local(Studio.clock(result.start+result.length),s.fa)).font(font(12)).foregroundStyle(.secondary)
+                Spacer(minLength:12)
+                Button{preview.dispose();dismiss()}label:{Image(systemName:"xmark.circle.fill").font(.title2).foregroundStyle(.secondary)}.buttonStyle(.plain).disabled(preview.busy).accessibilityLabel(t("بستن","Close"))
+            }.padding(22)
+            Divider()
+            VStack(alignment:.leading,spacing:12){
                 HStack(alignment:.top,spacing:12){
-                    sampleCard(t("صدای اصلی","Original"),"original",result.originalText,result.originalLanguage,result.originalSeconds)
-                    sampleCard(t("صدای بهبودیافته","Enhanced"),"enhanced",result.enhancedText,result.enhancedLanguage,result.enhancedSeconds)
-                }
-                Text(t("زمان آماده‌سازی: ","Preparation time: ")+TimecodeMask.local(String(format:"%.2f",result.preparationSeconds),s.fa)+t(" ثانیه"," s")).font(font(11)).foregroundStyle(.secondary)
-            }else if !preview.busy{
-                VStack(spacing:8){Image(systemName:"waveform.badge.magnifyingglass").font(.system(size:36)).foregroundStyle(.secondary)
-                    Text(t("نمونه را بسازید، هر دو صدا را بشنوید و متن‌ها را مقایسه کنید.","Generate the sample, listen to both versions and compare the transcripts.")).font(font(13)).multilineTextAlignment(.center).foregroundStyle(.secondary)
-                }.frame(maxWidth:.infinity,minHeight:170)
-            }
-            Text(t("بهبود صدا همیشه دقت را بیشتر نمی‌کند. این نمونه کوتاه است و نویزگیری در بخش کامل ممکن است اندکی متفاوت باشد. فایل اصلی تغییر نمی‌کند.","Enhancement does not always improve accuracy. Noise estimates can differ slightly on full chunks. The original file is unchanged.")).font(font(11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-            HStack{
-                Button(t("ساخت نمونه","Generate sample")){
-                    if let media=s.audio,let offset=TimecodeMask.seconds(start),let folder=s.modelLocations[s.model]{
-                        preview.start(media:media,start:offset,length:Double(length),model:s.ids[s.model],modelFolder:folder,language:s.speechLanguage,settings:s.enhancement)
+                    previewSection(t("زمان شروع نمونه","Sample start"),"clock"){
+                        TimecodeField(value:$start,fa:s.fa,maximum:s.duration).frame(maxWidth:.infinity)
                     }
-                }.buttonStyle(.borderedProminent).disabled(preview.busy || !s.selectedReady || (TimecodeMask.seconds(start) ?? s.duration)>=s.duration)
-                Spacer()
-                Button(t("بازگشت","Back")){preview.dispose();dismiss()}.disabled(preview.busy)
-                if preview.result != nil{
-                    Button(t("استفاده از این تنظیمات","Use these settings")){preview.dispose();dismiss()}.buttonStyle(.borderedProminent)
+                    previewSection(t("مدت نمونه","Sample duration"),"timer"){
+                        FullWidthSegments(values:s.fa ? [60,30,15]:[15,30,60],selection:$length,label:{n in s.fa ? TimecodeMask.local(String(n),true)+" ثانیه":String(n)+" sec"},font:font(12,true),accessibilityTitle:t("مدت نمونه","Sample duration"))
+                    }
+                }.disabled(preview.busy)
+                Text(t("در انتهای فایل، مدت به مقدار موجود محدود می‌شود.","Clipped to the available audio at the end.")).font(font(11)).foregroundStyle(.secondary)
+                HStack(spacing:12){
+                    infoItem(t("مدل تشخیص گفتار","Recognition model"),s.names[s.model],"cpu")
+                    Divider().frame(height:32)
+                    infoItem(t("زبان گفتار","Language"),s.languageName(s.speechLanguage),"character.bubble")
+                    Divider().frame(height:32)
+                    infoItem(t("موتور بهبود صدا","Enhancement engine"),s.enhancement.engineDisplayName,"waveform.path")
+                }.padding(12).background(surface,in:RoundedRectangle(cornerRadius:12))
+                    .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(border))
+                if preview.busy{
+                    VStack(spacing:12){
+                        ProgressView().controlSize(.large).tint(accent)
+                        Text(stageTitle).font(font(14,true))
+                        Text(t("در حال آماده‌سازی دو نسخه برای مقایسه.","Preparing both versions for comparison.")).font(font(12)).foregroundStyle(.secondary)
+                    }.frame(maxWidth:.infinity,minHeight:220)
+                        .background(surface,in:RoundedRectangle(cornerRadius:12)).overlay(RoundedRectangle(cornerRadius:12).strokeBorder(border))
+                }else if let result=preview.result{
+                    HStack{
+                        Label(t("بازه نمونه: ","Sample: ")+TimecodeMask.local(Studio.clock(result.start),s.fa)+" – "+TimecodeMask.local(Studio.clock(result.start+result.length),s.fa),systemImage:"clock").font(font(11))
+                        Spacer()
+                        Text(t("آماده‌سازی: ","Preparation: ")+TimecodeMask.local(String(format:"%.2f",result.preparationSeconds),s.fa)+t(" ثانیه"," s")).font(font(11))
+                    }.foregroundStyle(.secondary)
+                    HStack(alignment:.top,spacing:12){
+                        sampleCard(t("صدای اصلی","Original"),"original",result.originalText,result.originalLanguage,result.originalSeconds)
+                        sampleCard(t("صدای بهبودیافته","Enhanced"),"enhanced",result.enhancedText,result.enhancedLanguage,result.enhancedSeconds)
+                    }
+                }else{
+                    VStack(spacing:12){
+                        Image(systemName:preview.error.isEmpty ? "waveform.badge.magnifyingglass":"exclamationmark.triangle")
+                            .font(.system(size:30,weight:.medium)).foregroundStyle(preview.error.isEmpty ? accent:Color.orange)
+                            .frame(width:64,height:64).background(accent.opacity(0.09),in:RoundedRectangle(cornerRadius:16))
+                        Text(!preview.error.isEmpty ? t("ساخت نمونه ناموفق بود","Sample generation failed"):preview.stage=="cancelled" ? stageTitle:t("نمونه‌ای برای مقایسه بسازید","Generate a sample to compare")).font(font(15,true))
+                        Text(preview.error.isEmpty ? t("هر دو صدا را بشنوید و متن‌های استخراج‌شده را مقایسه کنید.","Listen to both versions and compare the transcripts."):preview.error)
+                            .font(font(12)).foregroundStyle(.secondary).multilineTextAlignment(.center).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                    }.padding(20).frame(maxWidth:.infinity,minHeight:220)
+                        .background(surface,in:RoundedRectangle(cornerRadius:12)).overlay(RoundedRectangle(cornerRadius:12).strokeBorder(border))
                 }
-            }
-        }.padding(24).frame(width:760).environment(\.layoutDirection,s.fa ? .rightToLeft:.leftToRight)
+                HStack(alignment:.top,spacing:8){
+                    Image(systemName:"info.circle").foregroundStyle(accent)
+                    Text(t("بهبود صدا همیشه دقت را بیشتر نمی‌کند. این نمونه کوتاه است و نویزگیری در بخش کامل ممکن است اندکی متفاوت باشد. فایل اصلی تغییر نمی‌کند.","Enhancement does not always improve accuracy. Noise estimates can differ slightly on full chunks. The original file is unchanged.")).font(font(11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                }.padding(.vertical,4)
+            }.padding(.horizontal,22).padding(.vertical,16)
+            Divider()
+            HStack(spacing:10){
+                if preview.busy{
+                    Button(t("لغو پردازش","Cancel processing")){preview.cancel()}.buttonStyle(.bordered).disabled(preview.stage=="stopping")
+                }else{
+                    Button{
+                        if let media=s.audio,let offset=TimecodeMask.seconds(start),let folder=s.modelLocations[s.model]{
+                            preview.start(media:media,start:offset,length:Double(length),model:s.ids[s.model],modelFolder:folder,language:s.speechLanguage,settings:s.enhancement)
+                        }
+                    }label:{Label(preview.result == nil ? t("ساخت نمونه","Generate sample"):t("ساخت دوباره","Regenerate"),systemImage:"waveform.badge.plus")}
+                        .buttonStyle(.borderedProminent).disabled(!s.selectedReady || !validStart)
+                    if preview.result != nil{
+                        Button(t("استفاده از این تنظیمات","Use these settings")){preview.dispose();dismiss()}.buttonStyle(.bordered)
+                    }
+                }
+                Spacer()
+                Button(t("بازگشت","Back")){preview.dispose();dismiss()}.buttonStyle(.bordered).disabled(preview.busy)
+            }.controlSize(.large).padding(.horizontal,22).padding(.vertical,15)
+        }.frame(width:760).environment(\.layoutDirection,s.fa ? .rightToLeft:.leftToRight)
         .interactiveDismissDisabled(preview.busy).onDisappear{if !preview.busy{preview.dispose()}}
         .font(font(13))
     }
@@ -2067,7 +2152,7 @@ struct StudioView:View {
     @State private var hoveredSegment:String?
     @State private var outputExpanded=false
     @State private var advancedExpanded=false
-    @State private var enhancementExpanded=false
+    @State private var enhancementExpanded=CommandLine.arguments.contains("--test-enhancement-preview")
     @State private var volumeOpen=false
     var numberFont:Font{uiFont(15,.medium).monospacedDigit()}
     func t(_ f:String,_ e:String)->String{s.tr(f,e)}
@@ -2946,13 +3031,27 @@ struct StudioView:View {
             }
         }.background(raised,in:RoundedRectangle(cornerRadius:11))
     }
+    var enhancementItems:[ChoiceItem]{
+        [
+            ChoiceItem(id:"native-dsp-v1",title:"Native DSP",subtitle:t("فیلترهای صوتی سنتی","Classical audio filters"),icon:"waveform.path"),
+            ChoiceItem(id:"deepfilter-v3-v1",title:"DeepFilterNet 3",subtitle:t("حذف نویز هوشمند · ۴۸ کیلوهرتز","Neural denoising · 48 kHz"),icon:"brain.head.profile"),
+            ChoiceItem(id:"hybrid-df3-v1",title:"Hybrid",subtitle:t("ترکیب دو موتور · آزمایشی","Both engines · experimental"),icon:"square.3.layers.3d")
+        ]
+    }
+    func enhancementOption(_ title:String,_ value:Binding<Bool>)->some View{
+        Toggle(isOn:value){Text(title).font(uiFont(12))}
+            .toggleStyle(.checkbox).frame(maxWidth:.infinity,alignment:.leading)
+            .padding(.vertical,4)
+    }
     var enhancementPanel:some View{
-        VStack(alignment:.leading,spacing:9){
-            HStack(spacing:8){
-                Image(systemName:"waveform.path").foregroundStyle(s.enhancement.enabled ? accent:Color.secondary).frame(width:22)
+        VStack(alignment:.leading,spacing:12){
+            HStack(spacing:9){
+                Image(systemName:"waveform.path").font(.system(size:16,weight:.medium))
+                    .foregroundStyle(s.enhancement.enabled ? accent:Color.secondary).frame(width:30,height:30)
+                    .background((s.enhancement.enabled ? accent:Color.secondary).opacity(0.10),in:RoundedRectangle(cornerRadius:8))
                 VStack(alignment:.leading,spacing:3){
-                    Text(t("بهبود صدا","Audio enhancement")).font(uiFont(13,.medium))
-                    Text(s.enhancement.enabled ? t("فعال · ","On · ")+s.enhancement.engineDisplayName+" · "+s.enhancementProfileName(s.enhancement.profile):t("خاموش · صدای اصلی","Off · Original audio")).font(uiFont(11)).foregroundStyle(.secondary)
+                    Text(t("بهبود صدا","Audio enhancement")).font(uiFont(13,.semibold))
+                    Text(s.enhancement.enabled ? t("فعال · ","On · ")+s.enhancement.engineDisplayName+" · "+s.enhancementProfileName(s.enhancement.profile):t("خاموش · صدای اصلی","Off · Original audio")).font(uiFont(11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                 }
                 Spacer(minLength:0)
                 Toggle("",isOn:$s.enhancement.enabled).labelsHidden().toggleStyle(.switch).controlSize(.small)
@@ -2960,38 +3059,56 @@ struct StudioView:View {
             }
             if s.enhancement.enabled{
                 Divider()
-                Text(t("موتور بهبود صدا","Enhancement engine")).font(uiFont(11)).foregroundStyle(.secondary)
-                Picker("",selection:$s.enhancement.engine){
-                    Text("Native DSP").tag("native-dsp-v1")
-                    Text("DeepFilterNet 3").tag("deepfilter-v3-v1")
-                    Text("Hybrid").tag("hybrid-df3-v1")
-                }.labelsHidden().pickerStyle(.menu).accessibilityLabel(t("موتور بهبود صدا","Enhancement engine"))
+                ChoiceRow(title:t("موتور بهبود صدا","Enhancement engine"),icon:enhancementItems.first(where:{$0.id==s.enhancement.engine})?.icon ?? "waveform.path",value:s.enhancement.engineDisplayName,items:enhancementItems,selection:s.enhancement.engine,fa:s.fa,enabled:!s.enhancementLocked,searchable:false,matchTriggerWidth:true){s.enhancement.engine=$0}
+                    .background(surface,in:RoundedRectangle(cornerRadius:11))
+                    .overlay(RoundedRectangle(cornerRadius:11).strokeBorder(outline).allowsHitTesting(false))
                 if s.enhancement.engine != "native-dsp-v1"{
-                    Text(s.enhancement.engine=="hybrid-df3-v1" ? t("ترکیب حذف نویز هوشمند و فیلتر سنتی؛ آزمایشی.","Neural and classical noise reduction; experimental."):t("حذف نویز هوشمند، آفلاین و با نرخ ۴۸ کیلوهرتز.","Neural denoising, offline at 48 kHz.")).font(uiFont(10)).foregroundStyle(.secondary)
-                    if !s.enhancement.denoise{Text(t("برای استفاده از موتور هوشمند، کاهش نویز را فعال کنید.","Enable Reduce noise to use the neural engine.")).font(uiFont(10)).foregroundStyle(.orange)}
-                    if !Studio.deepFilterReady{Text(t("موتور DeepFilterNet در این نسخه موجود نیست.","DeepFilterNet is unavailable in this build.")).font(uiFont(11)).foregroundStyle(.orange)}
+                    if !s.enhancement.denoise{Label(t("برای استفاده از موتور هوشمند، کاهش نویز را فعال کنید.","Enable Reduce noise to use the neural engine."),systemImage:"info.circle").font(uiFont(11)).foregroundStyle(.orange)}
+                    if !Studio.deepFilterReady{Label(t("موتور DeepFilterNet در این نسخه موجود نیست.","DeepFilterNet is unavailable in this build."),systemImage:"exclamationmark.triangle").font(uiFont(11)).foregroundStyle(.orange)}
                 }
-                Text(t("شدت نویزگیری","Noise reduction strength")).font(uiFont(11)).foregroundStyle(.secondary)
-                Picker("",selection:$s.enhancement.profile){ForEach(EnhancementProfile.allCases){profile in Text(s.enhancementProfileName(profile)).tag(profile)}}.labelsHidden().pickerStyle(.segmented).disabled(!s.enhancement.denoise)
-                Button{withAnimation(.easeInOut(duration:0.15)){enhancementExpanded.toggle()}}label:{
-                    HStack{
-                        Label(t("تنظیمات تکمیلی","More settings"),systemImage:"slider.horizontal.3")
-                        Spacer()
-                        Image(systemName:enhancementExpanded ? "chevron.up":"chevron.down").font(.system(size:10,weight:.medium))
-                    }.font(uiFont(11,.medium)).foregroundStyle(accent).contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                if enhancementExpanded{
-                    Toggle(t("کاهش نویز","Reduce noise"),isOn:$s.enhancement.denoise)
-                    Toggle(t("وضوح گفتار","Speech clarity"),isOn:$s.enhancement.clarity)
-                    Toggle(t("تنظیم بلندی صدا","Normalize volume"),isOn:$s.enhancement.normalize)
-                    Toggle(t("حذف کلیک و ضربه کوتاه","Remove clicks"),isOn:$s.enhancement.declick)
-                }
+                VStack(alignment:.leading,spacing:6){
+                    Text(t("شدت نویزگیری","Noise reduction strength")).font(uiFont(11,.medium)).foregroundStyle(.secondary)
+                    FullWidthSegments(values:s.fa ? Array(EnhancementProfile.allCases.reversed()):EnhancementProfile.allCases,selection:$s.enhancement.profile,label:{s.enhancementProfileName($0)},font:uiFont(12,.medium),accessibilityTitle:t("شدت نویزگیری","Noise reduction strength"))
+                        .disabled(!s.enhancement.denoise)
+                }.frame(maxWidth:.infinity,alignment:.leading)
+                VStack(alignment:.leading,spacing:0){
+                    Button{withAnimation(.easeInOut(duration:0.15)){enhancementExpanded.toggle()}}label:{
+                        HStack(spacing:8){
+                            Image(systemName:"slider.horizontal.3")
+                            Text(t("تنظیمات تکمیلی","More settings"))
+                            Spacer(minLength:0)
+                            Image(systemName:enhancementExpanded ? "chevron.up":"chevron.down").font(.system(size:10,weight:.semibold))
+                        }.font(uiFont(12,.medium)).foregroundStyle(accent).padding(10)
+                            .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityValue(enhancementExpanded ? t("باز","Expanded"):t("بسته","Collapsed"))
+                    if enhancementExpanded{
+                        Divider().padding(.horizontal,10)
+                        VStack(alignment:.leading,spacing:1){
+                            enhancementOption(t("کاهش نویز","Reduce noise"),$s.enhancement.denoise)
+                            enhancementOption(t("وضوح گفتار","Speech clarity"),$s.enhancement.clarity)
+                            enhancementOption(t("تنظیم بلندی صدا","Normalize volume"),$s.enhancement.normalize)
+                            enhancementOption(t("حذف کلیک و ضربه کوتاه","Remove clicks"),$s.enhancement.declick)
+                        }.padding(.horizontal,10).padding(.vertical,6)
+                    }
+                }.frame(maxWidth:.infinity,alignment:.leading)
+                    .background(surface,in:RoundedRectangle(cornerRadius:10))
+                    .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(outline))
                 if !s.enhancement.valid{Text(t("حداقل یک گزینه انتخاب کنید.","Select at least one option.")).font(uiFont(11)).foregroundStyle(.orange)}
-                Button{s.openEnhancementPreview()}label:{Label(t("مقایسه نمونه صدا","Compare sample"),systemImage:"waveform.badge.magnifyingglass").frame(maxWidth:.infinity)}.buttonStyle(.bordered).disabled(!s.canPreviewEnhancement)
+                Button{s.openEnhancementPreview()}label:{
+                    Label(t("مقایسه نمونه صدا","Compare sample"),systemImage:"waveform.badge.magnifyingglass")
+                        .font(uiFont(12,.semibold)).foregroundStyle(accent)
+                        .frame(maxWidth:.infinity).padding(.vertical,10)
+                        .background(accent.opacity(0.10),in:RoundedRectangle(cornerRadius:9))
+                        .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(accent.opacity(0.30)))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain).disabled(!s.canPreviewEnhancement).opacity(s.canPreviewEnhancement ? 1:0.45)
                 if !s.selectedReady{Text(t("ابتدا مدل را در کتابخانه آماده کنید.","Prepare the model in the library first.")).font(uiFont(11)).foregroundStyle(.secondary)}
-                Text(t("پردازش محلی · زمان بیشتر · بهبود دقت تضمین‌شده نیست.","On-device · extra time · accuracy may vary.")).font(uiFont(10)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                Label(t("پردازش محلی · بهبود دقت تضمین‌شده نیست.","On-device · accuracy may vary."),systemImage:"lock.shield")
+                    .font(uiFont(10)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             }
-        }.padding(12).background(raised,in:RoundedRectangle(cornerRadius:11)).disabled(s.enhancementLocked)
+        }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
+            .background(raised,in:RoundedRectangle(cornerRadius:11)).overlay(RoundedRectangle(cornerRadius:11).strokeBorder(outline))
+            .disabled(s.enhancementLocked)
     }
     var enhancementStageView:some View{
         VStack(alignment:.leading,spacing:4){
@@ -3935,13 +4052,27 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
         studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[i+1]))
         studio.model=0;studio.speechLanguage="en";studio.enhancement.enabled=true
+        if CommandLine.arguments.contains("--capture-english"){studio.fa=false}
         if CommandLine.arguments.contains("--test-deepfilter-preview"){studio.enhancement.engine="deepfilter-v3-v1"}
         studio.refresh()
         DispatchQueue.main.asyncAfter(deadline:.now()+0.8){
             guard self.studio.canPreviewEnhancement,let media=self.studio.audio,let modelFolder=self.studio.modelLocations[0] else{report("FAIL preview eligibility");return}
             self.capture(folder.appendingPathComponent("enhancement-settings.png"))
             self.studio.openEnhancementPreview()
-            self.studio.preview.start(media:media,start:2,length:5,model:self.studio.ids[0],modelFolder:modelFolder,language:"en",settings:self.studio.enhancement)
+            func captureSheet(_ name:String){
+                if let view=self.window.attachedSheet?.contentView?.superview{
+                    view.layoutSubtreeIfNeeded();view.displayIfNeeded()
+                    if let bitmap=view.bitmapImageRepForCachingDisplay(in:view.bounds){
+                        view.cacheDisplay(in:view.bounds,to:bitmap)
+                        if let data=bitmap.representation(using:.png,properties:[:]){try? data.write(to:folder.appendingPathComponent(name))}
+                    }
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                captureSheet("enhancement-empty.png")
+                self.studio.preview.start(media:media,start:2,length:5,model:self.studio.ids[0],modelFolder:modelFolder,language:"en",settings:self.studio.enhancement)
+                poll(180)
+            }
             func poll(_ remaining:Int){
                 let p=self.studio.preview
                 if p.busy && remaining>0{DispatchQueue.main.asyncAfter(deadline:.now()+0.5){poll(remaining-1)};return}
@@ -3966,7 +4097,6 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
                 }
                 cancelled(60)
             }
-            poll(180)
         }
     }
     func testSearchRTL(_ folder:URL){
