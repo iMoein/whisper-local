@@ -62,6 +62,44 @@ static void quote(std::ostream& out,const char* value){
   else out<<c;
  }out<<'"';
 }
+// Aggregate engine token timestamps into whitespace-delimited words without
+// decoding individual (possibly incomplete UTF-8) tokens. No guessed timing.
+static void word_times(std::ostream& out,whisper_context* ctx,int i){
+ struct Word{std::string text;int64_t a=-1,b=-1;bool valid=true;};
+ std::vector<Word> words;Word word;
+ auto flush=[&](){if(!word.text.empty()){words.push_back(word);word=Word{};}};
+ const int64_t lo=whisper_full_get_segment_t0(ctx,i),hi=whisper_full_get_segment_t1(ctx,i);
+ std::string joined;
+ for(int k=0;k<whisper_full_n_tokens(ctx,i);++k){
+  if(whisper_full_get_token_id(ctx,i,k)>=whisper_token_eot(ctx))continue;
+  const char* raw=whisper_full_get_token_text(ctx,i,k);if(!raw)continue;
+  const std::string part(raw);joined+=part;
+  const auto data=whisper_full_get_token_data(ctx,i,k);
+  auto space=[](unsigned char c){return c==' '||c=='\t'||c=='\n'||c=='\r';};
+  int runs=0;bool in=false;
+  for(unsigned char c:part){if(space(c))in=false;else if(!in){++runs;in=true;}}
+  for(unsigned char c:part){
+   if(space(c)){flush();continue;}
+   word.text+=char(c);
+   if(runs>1||data.t0<0||data.t1<data.t0||data.t0<lo||data.t1>hi)word.valid=false;
+   else{word.a=word.a<0?data.t0:std::min(word.a,data.t0);word.b=std::max(word.b,data.t1);}
+  }
+ }
+ flush();
+ size_t repaired=0;
+ const std::string clean=valid_utf8(joined.c_str(),repaired);
+ out<<",\"words\":[";
+ bool first=true;
+ if(!repaired && clean==whisper_full_get_segment_text(ctx,i)){
+  for(const auto& w:words){
+   if(!w.valid||w.a<0||w.b<=w.a)continue;
+   if(!first)out<<',';first=false;
+   out<<"{\"text\":";quote(out,w.text.c_str());
+   out<<",\"start\":"<<w.a/100.0<<",\"end\":"<<w.b/100.0<<'}';
+  }
+ }
+ out<<']';
+}
 static void progress(whisper_context*,whisper_state*,int n,void*){std::cout<<"PROGRESS "<<n<<std::endl;}
 static void segment_event(whisper_context*,whisper_state* state,int n_new,void*){
  const int count=whisper_full_n_segments_from_state(state);
@@ -97,7 +135,7 @@ int main(int argc,char** argv){
    auto samples=wav(line.substr(0,split));
    // Same language and decoding strategy as the existing CLI; clear context between independent chunks.
    auto p=whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH);
-   p.language=lang.c_str();p.n_threads=threads;p.translate=false;p.no_context=true;
+   p.language=lang.c_str();p.n_threads=threads;p.translate=false;p.no_context=true;p.token_timestamps=true;
    p.print_progress=false;p.print_realtime=false;p.print_timestamps=false;p.print_special=false;
    p.progress_callback=progress;p.new_segment_callback=segment_event;
    std::cout<<"PROGRESS 0"<<std::endl;
@@ -109,7 +147,7 @@ int main(int argc,char** argv){
    for(int i=0;i<whisper_full_n_segments(ctx.get());i++){
     if(i)out<<',';
     out<<"{\"start\":"<<whisper_full_get_segment_t0(ctx.get(),i)/100.0<<",\"end\":"<<whisper_full_get_segment_t1(ctx.get(),i)/100.0<<",\"text\":";
-    quote(out,whisper_full_get_segment_text(ctx.get(),i));out<<'}';
+    quote(out,whisper_full_get_segment_text(ctx.get(),i));word_times(out,ctx.get(),i);out<<'}';
    }
    out<<"]}";out.close();if(!out)throw std::runtime_error("Write failed");std::cout<<"DONE"<<std::endl;
   }catch(const std::exception& e){std::cerr<<"[ERROR] "<<e.what()<<std::endl;std::cout<<"ERROR "<<e.what()<<std::endl;}

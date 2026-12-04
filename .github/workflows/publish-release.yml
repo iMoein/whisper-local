@@ -37,6 +37,7 @@ jobs:
           'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-editor-direction
           'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-review-progress
           'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-workspace-visibility
+          'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-correction-memory
           bash Scripts/verify-runtime.sh 'build/Whisper Local.app'
       - name: Smoke-test neural engine
         shell: bash

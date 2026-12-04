@@ -5,6 +5,7 @@ import Combine
 import CoreText
 import AVFoundation
 import Darwin
+import CryptoKit
 
 struct PreparationInput: Codable {
     let name:String
@@ -94,8 +95,13 @@ enum ModelPaths {
     }
 }
 enum WorkspacePage: String, CaseIterable, Identifiable {
-    case transcript, models, settings, about, monitor
+    case transcript, models, dictionary, settings, about, monitor
     var id:String{rawValue}
+}
+struct TimedWord:Codable,Equatable{
+    let text:String
+    let start:Double
+    let end:Double
 }
 struct LiveSegment: Codable, Identifiable, Equatable {
     let id:String
@@ -103,6 +109,10 @@ struct LiveSegment: Codable, Identifiable, Equatable {
     let end:Double
     let text:String
     let language:String
+    var words:[TimedWord]?=nil
+    var validWords:[TimedWord]{
+        (words ?? []).filter{!$0.text.isEmpty && $0.start.isFinite && $0.end.isFinite && $0.start>=start-0.001 && $0.end<=end+0.001 && $0.end>$0.start}
+    }
 }
 // Versioned, project-portable settings. Simple is the default and legacy behavior.
 enum EnhancementProfile:String,Codable,CaseIterable,Identifiable{
@@ -281,6 +291,55 @@ struct ReviewTimeline{
     }
     func time(at fraction:Double)->Double{max(0,min(1,fraction.isFinite ? fraction:0))*end}
 }
+// A small, local incremental phrase learner. Only confirmed replacements
+// are retained; no full transcripts, media or paths are stored in the dictionary.
+struct CorrectionRule:Codable,Identifiable,Equatable{
+    var id=UUID()
+    let source:String
+    let replacement:String
+    var evidence:[String]=[]
+    var manual=false
+    var enabled=true
+}
+struct CorrectionMemory:Codable{
+    var rules:[CorrectionRule]=[]
+    static func tokens(_ text:String)->[String]{text.split(whereSeparator:{$0.isWhitespace}).map(String.init)}
+    static func change(_ original:String,_ edited:String)->(String,String)?{
+        var a=tokens(original),b=tokens(edited)
+        while !a.isEmpty && !b.isEmpty && a.first==b.first{a.removeFirst();b.removeFirst()}
+        while !a.isEmpty && !b.isEmpty && a.last==b.last{a.removeLast();b.removeLast()}
+        let x=a.joined(separator:" "),y=b.joined(separator:" ")
+        guard !a.isEmpty,!b.isEmpty,a.count<=4,b.count<=4,x != y,x.count<=100,y.count<=100 else{return nil}
+        return (x,y)
+    }
+    static func valid(_ a:String,_ b:String)->Bool{
+        !a.isEmpty && !b.isEmpty && a != b && a.count<=100 && b.count<=100 && tokens(a).count<=4 && tokens(b).count<=4
+    }
+    mutating func learn(_ a:String,_ b:String,evidence:String,manual:Bool=false){
+        guard Self.valid(a,b) else{return}
+        if let i=rules.firstIndex(where:{$0.source==a && $0.replacement==b}){
+            if manual{rules[i].manual=true;rules[i].enabled=true}
+            if !evidence.isEmpty && !rules[i].evidence.contains(evidence) && rules[i].evidence.count<1000{rules[i].evidence.append(evidence)}
+        }else if rules.count<5000{
+            rules.append(CorrectionRule(source:a,replacement:b,evidence:evidence.isEmpty ? []:[evidence],manual:manual))
+        }
+    }
+    static func range(_ phrase:String,in text:String)->Range<String.Index>?{
+        let escaped=NSRegularExpression.escapedPattern(for:phrase)
+        let boundary="[\\p{L}\\p{M}\\p{N}\\u200C]"
+        guard let regex=try? NSRegularExpression(pattern:"(?<!"+boundary+")"+escaped+"(?!"+boundary+")") else{return nil}
+        let hits=regex.matches(in:text,range:NSRange(text.startIndex...,in:text))
+        guard hits.count==1 else{return nil}
+        return Range(hits[0].range,in:text)
+    }
+    func suggestions(_ text:String)->[CorrectionRule]{
+        // Conflicting corrections are never proposed automatically.
+        let enabled=rules.filter{$0.enabled && ($0.manual || !$0.evidence.isEmpty)}
+        let counts=Dictionary(grouping:enabled,by:{$0.source})
+        return Array(enabled.filter{counts[$0.source]?.count==1 && Self.range($0.source,in:text) != nil}
+            .sorted{a,b in a.manual != b.manual ? a.manual:a.evidence.count>b.evidence.count}.prefix(3))
+    }
+}
 enum TranscriptExport {
     static func text(_ seg:LiveSegment,_ edits:[String:String])->String{edits[seg.id] ?? seg.text}
     static func clean(_ segments:[LiveSegment],_ edits:[String:String])->String{
@@ -364,7 +423,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.8.5"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.8.6"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -618,11 +677,18 @@ final class Studio: ObservableObject {
     func toggleApproval(_ seg:LiveSegment){
         guard completed.contains(where:{$0.id==seg.id}),!excludedIDs.contains(seg.id) else{return}
         if approvedIDs.contains(seg.id){approvedIDs.remove(seg.id);if lastApprovedID==seg.id{lastApprovedID=nil}}
-        else{approvedIDs.insert(seg.id);lastApprovedID=seg.id}
+        else{
+            approvedIDs.insert(seg.id);lastApprovedID=seg.id
+            if correctionLearning,edits[seg.id] != nil{
+                if saveProject(){learnApproved(seg)}
+                return
+            }
+        }
         scheduleSave()
     }
     @Published var editingID:String?{
         didSet{
+            if oldValue != editingID{editorPausedID=nil}
             if oldValue != editingID,oldValue != nil,activeSegmentID==oldValue{
                 player.pause();playing=false;clearSegmentPlayback()
             }
@@ -880,11 +946,53 @@ final class Studio: ObservableObject {
     @Published var playbackTime:Double=0{didSet{refreshReadingSegment()}}
     @Published var playing=false
     let player=AVPlayer()
+    @Published var autoResumeEditor=UserDefaults.standard.object(forKey:"autoResumeEditor") as? Bool ?? true {
+        didSet{if !captureMode{UserDefaults.standard.set(autoResumeEditor,forKey:"autoResumeEditor")};if !autoResumeEditor{editorPausedID=nil}}
+    }
+    private var editorPausedID:String?
+    @Published var correctionLearning=UserDefaults.standard.object(forKey:"correctionLearning") as? Bool ?? true{
+        didSet{if !captureMode{UserDefaults.standard.set(correctionLearning,forKey:"correctionLearning")}}
+    }
+    @Published var correctionMemory=CorrectionMemory()
+    @Published var correctionError=""
+    private var correctionFile:URL{URL(fileURLWithPath:Self.root).appendingPathComponent("correction-memory-v1.json")}
+    func loadCorrections(){
+        guard !captureMode,FileManager.default.fileExists(atPath:correctionFile.path) else{return}
+        do{correctionMemory=try JSONDecoder().decode(CorrectionMemory.self,from:Data(contentsOf:correctionFile))}
+        catch{correctionError=tr("خواندن فرهنگ اصلاحات ناموفق بود؛ فایل دست‌نخورده باقی ماند.","Could not read the correction dictionary; file preserved.")}
+    }
+    func updateCorrections(_ memory:CorrectionMemory){
+        guard correctionError.isEmpty else{return}
+        if captureMode{correctionMemory=memory;return}
+        do{
+            let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
+            try encoder.encode(memory).write(to:correctionFile,options:.atomic)
+            try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:correctionFile.path)
+            correctionMemory=memory
+        }catch{correctionError=error.localizedDescription}
+    }
+    func learnApproved(_ seg:LiveSegment){
+        guard correctionLearning,!excludedIDs.contains(seg.id),let edited=edits[seg.id],
+              let (a,b)=CorrectionMemory.change(seg.text,edited),let media=audio else{return}
+        let key=[media.path,String(seg.start),String(seg.end),seg.text,a,b].joined(separator:"\u{001f}")
+        let hash=SHA256.hash(data:Data(key.utf8)).map{String(format:"%02x",$0)}.joined()
+        var memory=correctionMemory;memory.learn(a,b,evidence:hash);updateCorrections(memory)
+    }
+    func applyCorrection(_ rule:CorrectionRule,to seg:LiveSegment){
+        let text=segmentText(seg)
+        guard rule.enabled,let range=CorrectionMemory.range(rule.source,in:text) else{return}
+        var revised=text;revised.replaceSubrange(range,with:rule.replacement);edit(seg,revised)
+    }
+    func resumeAfterEditorClick(_ seg:LiveSegment){
+        guard autoResumeEditor,pauseOnEditorClick,editorPausedID==seg.id,editingID==seg.id,!playing,audio != nil,page == .transcript,!dialogOpen else{return}
+        editorPausedID=nil
+        seekSegment(seg,to:max(seg.start,playbackTime-5),resume:true)
+    }
     @Published var loopWhileEditing=UserDefaults.standard.object(forKey:"loopWhileEditing") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(loopWhileEditing,forKey:"loopWhileEditing")}}
     }
     @Published var pauseOnEditorClick=UserDefaults.standard.object(forKey:"pauseOnEditorClick") as? Bool ?? true {
-        didSet{if !captureMode{UserDefaults.standard.set(pauseOnEditorClick,forKey:"pauseOnEditorClick")}}
+        didSet{if !captureMode{UserDefaults.standard.set(pauseOnEditorClick,forKey:"pauseOnEditorClick")};if !pauseOnEditorClick{editorPausedID=nil}}
     }
     static let playbackRates:[Float]=[0.5,0.75,1,1.25,1.5,2]
     static func rateLabel(_ rate:Float)->String{String(format:"%g",Double(rate))+"×"}
@@ -972,6 +1080,7 @@ final class Studio: ObservableObject {
         if NSPasteboard.general.setString(TranscriptExport.clean(includedSegments,edits),forType:.string){notify(.success,.action,tr("متن کپی شد","Transcript copied"))}else{showActionError(tr("کپی متن انجام نشد.","Could not copy the transcript."))}
     }
     func clearSegmentPlayback(){
+        editorPausedID=nil
         playbackGeneration+=1;playbackLimit=nil;playbackSegment=nil;segmentSeeking=false;activeSegmentID=nil
         if let observer=boundaryObserver{player.removeTimeObserver(observer);boundaryObserver=nil}
     }
@@ -1015,6 +1124,7 @@ final class Studio: ObservableObject {
         }
     }
     func playSegment(_ seg:LiveSegment){
+        editorPausedID=nil
         guard audio != nil else{return}
         if activeSegmentID==seg.id{
             if playing{
@@ -1029,12 +1139,12 @@ final class Studio: ObservableObject {
     // Keep an in-flight segment seek paused and retain its playback boundary.
     func pauseForEditorClick(_ seg:LiveSegment){
         guard pauseOnEditorClick,editingID==seg.id,playing,audio != nil else{return}
-        if activeSegmentID==seg.id{playSegment(seg);return}
+        if activeSegmentID==seg.id{playSegment(seg);editorPausedID=seg.id;return}
         let observed=segmentSeeking ? playbackTime:player.currentTime().seconds
         let now=observed.isFinite ? observed:playbackTime
         let bounds=segmentBounds(seg)
         if now>=bounds.0 && now<bounds.1{
-            seekSegment(seg,to:now,resume:false)
+            seekSegment(seg,to:now,resume:false);editorPausedID=seg.id
         }else{
             player.pause();playing=false;clearSegmentPlayback()
             playbackTime=max(0,min(duration,now))
@@ -1053,6 +1163,7 @@ final class Studio: ObservableObject {
         playbackTime=time
     }
     func togglePlayback(){
+        editorPausedID=nil
         guard audio != nil else{return}
         if let seg=playbackSegment{playSegment(seg);return}
         if playing{player.pause();playing=false;clearSegmentPlayback()}
@@ -1126,6 +1237,7 @@ final class Studio: ObservableObject {
         }
         modelDirectory=URL(fileURLWithPath:ModelPaths.canonical(modelDirectory.path),isDirectory:true)
         modelDirectories=ModelPaths.unique([modelDirectory.path]+modelDirectories)
+        loadCorrections()
         refresh()
         timer=Timer.publish(every:1.5,on:.main,in:.common).autoconnect().sink{[weak self] _ in self?.refresh()}
     }
@@ -1403,7 +1515,7 @@ final class Studio: ObservableObject {
             else if !line.hasPrefix("DONE "){lastLog=line}
         }
     }
-    func uniqueSegment(_ seg:LiveSegment)->LiveSegment{LiveSegment(id:resumePrefix+seg.id,start:seg.start,end:seg.end,text:seg.text,language:seg.language)}
+    func uniqueSegment(_ seg:LiveSegment)->LiveSegment{LiveSegment(id:resumePrefix+seg.id,start:seg.start,end:seg.end,text:seg.text,language:seg.language,words:seg.words)}
     func decode<T:Decodable>(_ type:T.Type,_ line:String,_ offset:Int)->T?{
         try? JSONDecoder().decode(type,from:Data(line.dropFirst(offset).utf8))
     }
@@ -1840,6 +1952,10 @@ enum SegmentWritingDirection {
 }
 class SegmentNativeTextView:NSTextView{
     var onPointerInteraction:(()->Void)?
+    var onOutsideInteraction:(()->Void)?
+    private var pointerMonitor:Any?
+    private var pressedOutside=false
+    deinit{if let monitor=pointerMonitor{NSEvent.removeMonitor(monitor)}}
     override func mouseDown(with event:NSEvent){
         notifyPointerInteraction()
         super.mouseDown(with:event)
@@ -1847,6 +1963,14 @@ class SegmentNativeTextView:NSTextView{
     func notifyPointerInteraction(){if isEditable{onPointerInteraction?()}}
     override func viewDidMoveToWindow(){
         super.viewDidMoveToWindow()
+        if let monitor=pointerMonitor{NSEvent.removeMonitor(monitor);pointerMonitor=nil}
+        pressedOutside=false
+        if window != nil && isEditable{
+            pointerMonitor=NSEvent.addLocalMonitorForEvents(matching:[.leftMouseDown,.leftMouseUp]){[weak self] event in
+                self?.observeEditorPointer(event)
+                return event
+            }
+        }
         guard window != nil,!didRequestFocus else{return}
         didRequestFocus=true
         DispatchQueue.main.async{[weak self] in
@@ -1854,6 +1978,15 @@ class SegmentNativeTextView:NSTextView{
             window.makeFirstResponder(self)
             self.setSelectedRange(NSRange(location:(self.string as NSString).length,length:0))
         }
+    }
+    func observeEditorPointer(_ event:NSEvent){
+        guard let window=window,event.window===window,let scroll=enclosingScrollView else{pressedOutside=false;return}
+        let outside = !scroll.bounds.contains(scroll.convert(event.locationInWindow,from:nil))
+        if event.type == .leftMouseDown{pressedOutside=outside}
+        else if pressedOutside && outside{
+            pressedOutside=false
+            DispatchQueue.main.async{[weak self] in self?.onOutsideInteraction?()}
+        }else{pressedOutside=false}
     }
     private var didRequestFocus=false
 }
@@ -1893,6 +2026,7 @@ struct SegmentNativeEditor:NSViewRepresentable{
     let title:String
     let onDeselect:()->Void
     let onPointerInteraction:()->Void
+    let onOutsideInteraction:()->Void
     var nativeFont:NSFont{rtl ? (NSFont(name:"Vazirmatn-Regular",size:15) ?? .systemFont(ofSize:15)):.systemFont(ofSize:15)}
     var paragraph:NSParagraphStyle{
         let p=NSMutableParagraphStyle()
@@ -1929,7 +2063,7 @@ struct SegmentNativeEditor:NSViewRepresentable{
         text.typingAttributes=attributes
         text.setAccessibilityLabel(title)
         text.delegate=context.coordinator
-        text.onPointerInteraction=onPointerInteraction
+        text.onPointerInteraction=onPointerInteraction;text.onOutsideInteraction=onOutsideInteraction
         scroll.documentView=text
         scroll.needsLayout=true
         return scroll
@@ -1937,7 +2071,7 @@ struct SegmentNativeEditor:NSViewRepresentable{
     func updateNSView(_ scroll:SegmentEditorScrollView,context:Context){
         context.coordinator.parent=self
         guard let text=scroll.documentView as? SegmentNativeTextView else{return}
-        text.onPointerInteraction=onPointerInteraction
+        text.onPointerInteraction=onPointerInteraction;text.onOutsideInteraction=onOutsideInteraction
         // Do not reset the caret, selection, undo stack or marked IME text on
         // periodic playback redraws. Apply external edits only when necessary.
         if text.string != value && !text.hasMarkedText(){
@@ -2471,6 +2605,7 @@ struct StudioView:View {
                     VStack(alignment:.leading,spacing:10){
                         sidebarRow(.transcript,t("استودیوی رونویسی","Studio"),"waveform")
                         sidebarRow(.models,t("مدل‌ها","Models"),"square.3.layers.3d")
+                        sidebarRow(.dictionary,t("فرهنگ اصلاحات","Corrections"),"book.closed")
                         sidebarRow(.settings,t("تنظیمات","Settings"),"gearshape")
                         sidebarRow(.about,t("درباره","About"),"info.circle")
                         Spacer()
@@ -2496,6 +2631,7 @@ struct StudioView:View {
                     switch s.page ?? .transcript{
                     case .transcript: workspace(w,height:geo.size.height)
                     case .models: management
+                    case .dictionary: dictionaryPage
                     case .settings: preferences
                     case .about: aboutPage
                     case .monitor: monitoring
@@ -3389,23 +3525,26 @@ struct StudioView:View {
                 }.font(uiFont(10)).lineLimit(1)
             }
             if editing{
-                SegmentNativeEditor(value:Binding(get:{s.segmentText(seg)},set:{s.edit(seg,$0)}),rtl:rtl,title:t("متن بخش","Segment text"),onDeselect:deselectEditor,onPointerInteraction:{s.pauseForEditorClick(seg)})
+                SegmentNativeEditor(value:Binding(get:{s.segmentText(seg)},set:{s.edit(seg,$0)}),rtl:rtl,title:t("متن بخش","Segment text"),onDeselect:deselectEditor,onPointerInteraction:{s.pauseForEditorClick(seg)},onOutsideInteraction:{s.resumeAfterEditorClick(seg)})
                     .frame(maxWidth:.infinity)
                     .background(Color(nsColor:.textBackgroundColor),in:RoundedRectangle(cornerRadius:7))
                     .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(accent.opacity(0.65),lineWidth:1))
                     .environment(\.layoutDirection,.leftToRight)
+                wordTimingPanel(seg)
+                correctionSuggestions(seg)
                 ViewThatFits(in:.horizontal){
                     HStack(spacing:8){
                         editorPlaybackControls(seg)
                         Spacer(minLength:8)
                         editorPauseToggle
+                        editorResumeToggle
                         editorLoopToggle
                     }
                     VStack(alignment:.leading,spacing:8){
                         editorPlaybackControls(seg)
                         ViewThatFits(in:.horizontal){
-                            HStack(spacing:6){editorPauseToggle;editorLoopToggle}
-                            VStack(alignment:.leading,spacing:6){editorPauseToggle;editorLoopToggle}
+                            HStack(spacing:6){editorPauseToggle;editorResumeToggle;editorLoopToggle}
+                            VStack(alignment:.leading,spacing:6){editorPauseToggle;editorResumeToggle;editorLoopToggle}
                         }
                     }
                 }
@@ -3422,6 +3561,50 @@ struct StudioView:View {
         }
     }
 
+    var editorResumeToggle:some View{
+        Toggle(isOn:$s.autoResumeEditor){Text(t("ادامه با ۵ ثانیه عقب","Resume −5s")).font(uiFont(11,.medium))}
+            .toggleStyle(.checkbox).fixedSize().disabled(!s.pauseOnEditorClick)
+            .help(t("پس از کلیک بیرون متن، از حداکثر پنج ثانیه قبل در همین قطعه پخش کن.","After an outside click, replay up to five seconds within this segment."))
+    }
+    @ViewBuilder func wordTimingPanel(_ seg:LiveSegment)->some View{
+        let words=seg.validWords
+        if !words.isEmpty{
+            VStack(alignment:.leading,spacing:5){
+                Text(t("زمان کلمات متن خام · آزمایشی","Original word timing · experimental")).font(uiFont(10,.medium)).foregroundStyle(.secondary)
+                ScrollView(.horizontal,showsIndicators:true){
+                    HStack(spacing:5){
+                        ForEach(words.indices,id:\.self){i in
+                            let w=words[i],active=s.playbackTime>=w.start && s.playbackTime<w.end
+                            Button{s.seekSegment(seg,to:w.start,resume:true)}label:{
+                                VStack(spacing:3){
+                                    Text(w.text).font(uiFont(12,.medium)).lineLimit(1)
+                                    Text(localizedDigits(TranscriptExport.stamp(w.start).replacingOccurrences(of:",",with:"."))).font(.system(size:9,design:.monospaced))
+                                }.padding(7).background(active ? accent.opacity(0.23):raised,in:RoundedRectangle(cornerRadius:7))
+                                    .foregroundStyle(active ? accent:Color.primary)
+                            }.buttonStyle(.plain).help(localizedDigits(TranscriptExport.stamp(w.start))+" – "+localizedDigits(TranscriptExport.stamp(w.end)))
+                        }
+                    }.padding(.bottom,5)
+                }
+            }
+        }else{
+            Text(t("زمان کلمات برای این قطعه موجود نیست؛ زمان‌بندی قطعه حفظ شده است.","Word timing unavailable for this segment; segment timestamps are preserved.")).font(uiFont(10)).foregroundStyle(.secondary)
+        }
+    }
+    @ViewBuilder func correctionSuggestions(_ seg:LiveSegment)->some View{
+        let suggestions=s.correctionLearning ? s.correctionMemory.suggestions(s.segmentText(seg)):[]
+        if !suggestions.isEmpty{
+            VStack(alignment:.leading,spacing:5){
+                Text(t("پیشنهاد اصلاح از فرهنگ محلی","Local correction suggestions")).font(uiFont(10,.medium)).foregroundStyle(.secondary)
+                ForEach(suggestions){rule in
+                    HStack(spacing:6){
+                        Text(rule.source+"  →  "+rule.replacement).font(uiFont(12)).lineLimit(2)
+                        Spacer(minLength:4)
+                        Button(t("اعمال","Apply")){s.applyCorrection(rule,to:seg)}.buttonStyle(.bordered)
+                    }.padding(6).background(raised,in:RoundedRectangle(cornerRadius:7))
+                }
+            }
+        }
+    }
     func editorPlaybackControls(_ seg:LiveSegment)->some View{
         HStack(spacing:5){
             editorIcon("arrow.counterclockwise",t("۳ ثانیه عقب در همین قطعه","Back 3 seconds within segment"),seconds:true){s.skipSegment(seg,-3)}
@@ -3540,6 +3723,43 @@ struct StudioView:View {
         guard s.fa else{return x}
         let digits=Array("۰۱۲۳۴۵۶۷۸۹")
         return x.map{c in c.wholeNumberValue.flatMap{$0<10 ? String(digits[$0]):nil} ?? String(c)}.joined()
+    }
+    @State private var correctionSearch=""
+    @State private var correctionSource=""
+    @State private var correctionReplacement=""
+    var dictionaryPage:some View{
+        ScrollView{
+            VStack(alignment:.leading,spacing:16){
+                pageHeader(t("فرهنگ اصلاحات","Correction dictionary"),t("یادگیری محلی از اصلاحات تاییدشده؛ بدون ارسال داده یا تغییر خودکار متن.","Local learning from approved edits; no data transfer or automatic text changes."),"book.closed")
+                Toggle(t("یادگیری و پیشنهاد اصلاح","Learn and suggest corrections"),isOn:$s.correctionLearning)
+                if !s.correctionError.isEmpty{Text(s.correctionError).foregroundStyle(.red).font(uiFont(12))}
+                VStack(alignment:.leading,spacing:8){
+                    Text(t("افزودن عبارت","Add phrase")).font(uiFont(14,.semibold))
+                    TextField(t("عبارت اشتباه","Original phrase"),text:$correctionSource).textFieldStyle(.roundedBorder)
+                    TextField(t("اصلاح پیشنهادی","Replacement"),text:$correctionReplacement).textFieldStyle(.roundedBorder)
+                    Button(t("افزودن به فرهنگ","Add to dictionary")){
+                        var m=s.correctionMemory;m.learn(correctionSource.trimmingCharacters(in:.whitespacesAndNewlines),correctionReplacement.trimmingCharacters(in:.whitespacesAndNewlines),evidence:"",manual:true)
+                        s.updateCorrections(m);correctionSource="";correctionReplacement=""
+                    }.buttonStyle(.borderedProminent).disabled(!CorrectionMemory.valid(correctionSource.trimmingCharacters(in:.whitespacesAndNewlines),correctionReplacement.trimmingCharacters(in:.whitespacesAndNewlines)) || !s.correctionError.isEmpty)
+                }.padding(14).background(surface,in:RoundedRectangle(cornerRadius:12))
+                TextField(t("جستجوی عبارت‌ها","Search phrases"),text:$correctionSearch).textFieldStyle(.roundedBorder)
+                Text(t("عبارت‌ها: ","Entries: ")+localizedDigits(String(s.correctionMemory.rules.count))).font(uiFont(12,.medium))
+                if s.correctionMemory.rules.isEmpty{Text(t("هنوز عبارتی ثبت نشده است. متن اصلاح‌شده را تایید کنید یا یک عبارت اضافه کنید.","No entries yet. Approve an edited segment or add a phrase.")).font(uiFont(13)).foregroundStyle(.secondary)}
+                ForEach(s.correctionMemory.rules.filter{correctionSearch.isEmpty || $0.source.localizedCaseInsensitiveContains(correctionSearch) || $0.replacement.localizedCaseInsensitiveContains(correctionSearch)}){rule in
+                    HStack(spacing:10){
+                        VStack(alignment:.leading,spacing:4){
+                            Text(rule.source+"  →  "+rule.replacement).font(uiFont(14,.medium))
+                            Text(rule.manual ? t("دستی","Manual"):t("تاییدهای مستقل: ","Confirmed examples: ")+localizedDigits(String(rule.evidence.count))).font(uiFont(11)).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Toggle(t("فعال","Enabled"),isOn:Binding(get:{rule.enabled},set:{enabled in
+                            var m=s.correctionMemory;if let i=m.rules.firstIndex(where:{$0.id==rule.id}){m.rules[i].enabled=enabled;s.updateCorrections(m)}
+                        })).toggleStyle(.checkbox)
+                        Button{var m=s.correctionMemory;m.rules.removeAll{$0.id==rule.id};s.updateCorrections(m)}label:{Image(systemName:"trash").foregroundStyle(.red)}.buttonStyle(.bordered).help(t("حذف عبارت","Delete phrase"))
+                    }.padding(12).background(surface,in:RoundedRectangle(cornerRadius:10))
+                }
+            }.padding(pageInset).frame(maxWidth:pageContentWidth).frame(maxWidth:.infinity)
+        }
     }
     func pageHeader(_ title:String,_ subtitle:String,_ icon:String)->some View{
         HStack(spacing:14){
@@ -4201,7 +4421,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         window.toolbar=nil;installMenu();installBrand()
         toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
         window.center()
-        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause")){
+        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui")){
             window.orderBack(nil);window.contentView?.layoutSubtreeIfNeeded()
         }else{window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true);window.makeFirstResponder(host)}
         if !studio.captureMode{
@@ -4272,6 +4492,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             if CommandLine.arguments.contains("--test-workflow-integration"){
                 testWorkflow(folder);return
             }
+            if CommandLine.arguments.contains("--test-smart-review-ui"){testSmartReview(folder);return}
             if CommandLine.arguments.contains("--test-editor-click-pause"){testEditorClickPause(folder);return}
             if CommandLine.arguments.contains("--test-focus-workspace-ui"){testFocusWorkspace(folder);return}
             if CommandLine.arguments.contains("--test-review-progress-ui"){testReviewProgressUI(folder);return}
@@ -4605,6 +4826,80 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             }
         }
         DispatchQueue.main.asyncAfter(deadline:.now()+0.5){waitForMedia(30)}
+    }
+    func testSmartReview(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("smart-review-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
+        func find(_ v:NSView)->SegmentNativeTextView?{
+            if let text=v as? SegmentNativeTextView,text.isEditable{return text}
+            for child in v.subviews{if let text=find(child){return text}}
+            return nil
+        }
+        guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
+        studio.changeVolume(0);studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[i+1]))
+        let a=LiveSegment(id:"learn-a",start:0.2,end:1.9,text:"گیت منتقی و مدار",language:"fa")
+        let b=LiveSegment(id:"learn-b",start:2,end:10,text:"گیت منتقی در مدار بررسی می‌شود.",language:"fa",words:[TimedWord(text:"گیت",start:2,end:3),TimedWord(text:"منتقی",start:3,end:4),TimedWord(text:"در",start:4,end:5),TimedWord(text:"مدار",start:5,end:6)])
+        func wait(_ attempts:Int){
+            guard self.studio.duration>10 else{if attempts>0{DispatchQueue.main.asyncAfter(deadline:.now()+0.3){wait(attempts-1)}}else{report("FAIL media duration")};return}
+            self.studio.fa=true;self.studio.jobLanguage="fa";self.studio.completed=[a,b];self.studio.processed=10
+            self.studio.stem=folder.appendingPathComponent("smart-test")
+            self.studio.correctionLearning=true;self.studio.correctionMemory=CorrectionMemory()
+            self.studio.edit(a,"گیت منطقی و مدار");self.studio.toggleApproval(a)
+            guard self.studio.approvedIDs.contains(a.id),self.studio.correctionMemory.rules.count==1,self.studio.correctionMemory.suggestions(b.text).count==1 else{report("FAIL approved learning");return}
+            self.studio.toggleApproval(a);self.studio.toggleApproval(a)
+            guard self.studio.correctionMemory.rules[0].evidence.count==1 else{report("FAIL duplicated evidence");return}
+            self.studio.editingID=b.id;self.studio.autoResumeEditor=true;self.studio.pauseOnEditorClick=true;self.studio.loopWhileEditing=true
+            self.studio.playbackCaptionVisible=false;self.studio.seekSegment(b,to:8,resume:true)
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
+                guard let root=self.window.contentView,let editor=find(root),let sc=editor.enclosingScrollView,self.studio.playing else{report("FAIL editor mounted");return}
+                editor.notifyPointerInteraction();let paused=self.studio.playbackTime
+                guard !self.studio.playing,paused>7.5 else{report("FAIL pause");return}
+                let inside=sc.convert(NSPoint(x:5,y:5),to:nil)
+                let outside=NSPoint(x:2,y:2)
+                func click(_ pt:NSPoint){
+                    for type in [NSEvent.EventType.leftMouseDown,.leftMouseUp]{
+                        if let e=NSEvent.mouseEvent(with:type,location:pt,modifierFlags:[],timestamp:0,windowNumber:self.window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1){editor.observeEditorPointer(e)}
+                    }
+                }
+                click(inside)
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.2){
+                    guard !self.studio.playing else{report("FAIL inside click resumed");return}
+                    click(outside)
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.35){
+                        let now=self.studio.player.currentTime().seconds
+                        guard self.studio.playing,self.studio.activeSegmentID==b.id,abs(now-max(b.start,paused-5))<0.7 else{report("FAIL outside rewind: \(paused) -> \(now)");return}
+                        editor.notifyPointerInteraction()
+                        self.studio.autoResumeEditor=false;click(outside)
+                        DispatchQueue.main.asyncAfter(deadline:.now()+0.2){
+                            guard !self.studio.playing else{report("FAIL disabled resume");return}
+                            self.studio.autoResumeEditor=true
+                            self.studio.seekSegment(b,to:2.5,resume:true)
+                            DispatchQueue.main.asyncAfter(deadline:.now()+0.25){
+                                editor.notifyPointerInteraction();click(outside)
+                                DispatchQueue.main.asyncAfter(deadline:.now()+0.25){
+                                    guard self.studio.playing,abs(self.studio.player.currentTime().seconds-b.start)<0.7 else{report("FAIL clamp");return}
+                                    editor.notifyPointerInteraction()
+                                    self.capture(folder.appendingPathComponent("smart-editor-fa.png"))
+                                    guard let rule=self.studio.correctionMemory.suggestions(b.text).first else{report("FAIL suggestion");return}
+                                    self.studio.applyCorrection(rule,to:b)
+                                    guard self.studio.segmentText(b)=="گیت منطقی در مدار بررسی می‌شود.",self.studio.completed[1].text==b.text,self.studio.completed[1].words==b.words else{report("FAIL applied edit/raw times");return}
+                                    guard self.studio.saveProject() else{report("FAIL save");return}
+                                    self.studio.page = .dictionary
+                                    DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                                        self.capture(folder.appendingPathComponent("dictionary-fa.png"))
+                                        self.studio.fa=false
+                                        DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                                            self.capture(folder.appendingPathComponent("dictionary-en.png"))
+                                            report("PASS: approved learning, dedupe, suggestion/apply, unchanged raw words, project save, inside/outside event geometry, five-second rewind, clamp, opt-out and dictionary FA/EN")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.5){wait(30)}
     }
     func testLoopToggle(_ folder:URL){
         func report(_ value:String){try? value.write(to:folder.appendingPathComponent("loop-toggle-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
@@ -5347,6 +5642,25 @@ if CommandLine.arguments.contains("--test-model-folders"){
     try? fm.removeItem(at:base)
     exit(0)
 }
+if CommandLine.arguments.contains("--test-correction-memory"){
+    var m=CorrectionMemory()
+    let c=CorrectionMemory.change("گیت منتقی و مدار","گیت منطقی و مدار")!
+    precondition(c.0=="منتقی" && c.1=="منطقی")
+    m.learn(c.0,c.1,evidence:"one");m.learn(c.0,c.1,evidence:"one")
+    precondition(m.rules.count==1 && m.rules[0].evidence.count==1)
+    precondition(m.suggestions("گیت منتقی است").count==1 && m.suggestions("نامنتقی").isEmpty)
+    precondition(m.suggestions("منتقی منتقی").isEmpty)
+    m.learn("منتقی","منطق",evidence:"two");precondition(m.suggestions("گیت منتقی").isEmpty)
+    m.rules[1].enabled=false;precondition(m.suggestions("گیت منتقی").count==1)
+    let data=try! JSONEncoder().encode(m);precondition(try! JSONDecoder().decode(CorrectionMemory.self,from:data).rules==m.rules)
+    let legacy=Data(#"{"id":"a","start":0,"end":3,"text":"سلام","language":"fa"}"#.utf8)
+    let old=try! JSONDecoder().decode(LiveSegment.self,from:legacy)
+    precondition(old.words==nil && old.validWords.isEmpty)
+    let newer=LiveSegment(id:"b",start:0,end:3,text:"سلام",language:"fa",words:[TimedWord(text:"سلام",start:1,end:2),TimedWord(text:"bad",start:4,end:5)])
+    precondition(newer.validWords.count==1)
+    precondition(try! JSONDecoder().decode(LiveSegment.self,from:JSONEncoder().encode(newer))==newer)
+    print("PASS local correction learner, deduplication, conflict suppression, word boundaries, persistence, legacy and timed segments");exit(0)
+}
 if CommandLine.arguments.contains("--test-workspace-visibility"){
     var count=0
     for done in [false,true]{for busy in [false,true]{for setup in [false,true]{for inspector in [false,true]{for expanded in [false,true]{
@@ -5478,5 +5792,5 @@ if CommandLine.arguments.contains("--test-timecode"){
 let app=NSApplication.shared
 let delegate=AppDelegate()
 app.delegate=delegate
-app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause")) ? .accessory:.regular)
+app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui")) ? .accessory:.regular)
 app.run()

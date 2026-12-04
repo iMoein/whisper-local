@@ -747,12 +747,14 @@ func stamp(_ time: Double) -> String {
     let ms = Int((max(0, time) * 1000).rounded())
     return String(format: "%02d:%02d:%02d,%03d", ms/3600000, ms/60000%60, ms/1000%60, ms%1000)
 }
+struct WorkerWord: Decodable {let text:String;let start:Double;let end:Double}
 struct WorkerSegment: Decodable {
     let index: Int?
     let start: Double
     let end: Double
     let text: String
     let language: String?
+    let words:[WorkerWord]?
 }
 struct WorkerResult: Decodable { let language: String; let segments: [WorkerSegment] }
 func transcribe(_ args: [String]) throws {
@@ -823,7 +825,12 @@ func transcribe(_ args: [String]) throws {
         func absolute(_ seg: WorkerSegment, _ i: Int, _ lang: String) -> [String: Any] {
             let a = pos + min(length, max(0, seg.start))
             let b = max(a, pos + min(length, max(0, seg.end)))
-            return ["id": "\(chunk)-\(i)", "start": a, "end": b, "text": seg.text.trimmingCharacters(in: .whitespacesAndNewlines), "language": lang]
+            var value:[String:Any]=["id": "\(chunk)-\(i)", "start": a, "end": b, "text": seg.text.trimmingCharacters(in: .whitespacesAndNewlines), "language": lang]
+            if let words=seg.words{
+                let valid=words.filter{!$0.text.isEmpty && $0.start.isFinite && $0.end.isFinite && $0.start>=seg.start && $0.end<=seg.end && $0.end>$0.start && $0.start>=0 && $0.end<=length}
+                if !valid.isEmpty{value["words"]=valid.map{["text":$0.text,"start":pos+$0.start,"end":pos+$0.end] as [String:Any]}}
+            }
+            return value
         }
         try input.fileHandleForWriting.write(contentsOf: Data((wav.path + "\t" + result.path + "\n").utf8))
         var done = false

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.8.6 — Smart review and local correction dictionary
+
+- Optional outside-click resume rewinds up to five seconds inside the current segment; explicit playback actions take precedence.
+- Experimental original-word timing from Whisper token timestamps, clickable playback anchors and active-word highlighting. Older projects remain compatible and missing estimates are not fabricated.
+- Local incremental phrase learner from approved edits, suggestions applied only on request, and bilingual dictionary management with add, search, disable and delete. Conflicting rules are suppressed. No neural retraining or cloud service.
+
 ## 2.8.5 — Pause on editor click
 
 - Pause playback when clicking within an active segment text editor, then resume at the paused position with the segment play button.
