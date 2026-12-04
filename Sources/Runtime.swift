@@ -451,7 +451,8 @@ struct AudioEnhancement:Codable,Equatable{
     var normalize=true
     var declick=false
     static let simple=AudioEnhancement()
-    var valid:Bool{engine=="native-dsp-v1" && (!enabled || denoise || clarity || normalize || declick)}
+    var usesDeepFilter:Bool{engine != "native-dsp-v1" && denoise}
+    var valid:Bool{["native-dsp-v1","deepfilter-v3-v1","hybrid-df3-v1"].contains(engine) && (!enabled || denoise || clarity || normalize || declick)}
     var signature:String{[engine,enabled ? "1":"0",profile.rawValue,denoise ? "1":"0",clarity ? "1":"0",normalize ? "1":"0",declick ? "1":"0"].joined(separator:":")}
     func encoded()->String{(try? JSONEncoder().encode(self)).map{String(decoding:$0,as:UTF8.self)} ?? ""}
 }
@@ -576,6 +577,36 @@ struct SpeechDSP {
     }
 }
 
+// Official DeepFilterNet3 CPU worker, with the original 48 kHz signal and explicit
+// delay compensation. Each bounded transcription chunk has context and a flush tail.
+struct DeepFilterEngine {
+    static func process(_ pcm:Data,frames16:Int,profile:EnhancementProfile)throws->Data{
+        let executable=URL(fileURLWithPath:CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("deep-filter").path
+        guard fm.isExecutableFile(atPath:executable) else{throw Failure("DeepFilterNet engine unavailable")}
+        let temp=fm.temporaryDirectory.appendingPathComponent("whisper-df-"+UUID().uuidString,isDirectory:true)
+        try fm.createDirectory(at:temp,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        defer{try? fm.removeItem(at:temp)}
+        let source=temp.appendingPathComponent("input.wav"),out=temp.appendingPathComponent("out",isDirectory:true)
+        var input=pcm
+        // Flush lookahead and round to whole hops; never lose source tail.
+        let frames=pcm.count/2
+        let flush=4800+(480-frames%480)%480
+        input.append(Data(count:flush*2))
+        try Media.writePCM(input,to:source,rate:48000)
+        let limit=profile == .gentle ? "12":profile == .balanced ? "24":"48"
+        let task=try cancellation.launch(executable,["-D","-a",limit,"-o",out.path,source.path])
+        defer{cancellation.remove(task)}
+        task.waitUntilExit()
+        try cancellation.check()
+        guard task.terminationStatus==0 else{throw Failure("DeepFilterNet processing failed (exit "+String(task.terminationStatus)+")")}
+        let rendered=out.appendingPathComponent("input.wav")
+        let result=try Media(rendered.path)
+        let seconds=Double(frames16)/16000
+        guard result.duration+0.001>=seconds else{throw Failure("DeepFilterNet output truncated")}
+        return try result.samples(start:0,length:seconds)
+    }
+}
+
 struct Media {
     let asset: AVURLAsset
     let track: AVAssetTrack
@@ -588,14 +619,14 @@ struct Media {
         guard duration.isFinite, duration > 0 else { throw Failure("Invalid media duration") }
     }
     // Read bounded PCM buffers; the reader performs decoding, resampling and downmix.
-    func pcm(start: Double, length: Double, receive: (Double, Data) throws -> Void) throws {
+    func pcm(start: Double, length: Double, rate: Int = 16000, receive: (Double, Data) throws -> Void) throws {
         let reader = try AVAssetReader(asset: asset)
-        let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false]
+        let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate, AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false]
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw Failure("Cannot decode this audio format") }
         reader.add(output)
-        reader.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 16000), duration: CMTime(seconds: length, preferredTimescale: 16000))
+        reader.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: CMTimeScale(rate)), duration: CMTime(seconds: length, preferredTimescale: CMTimeScale(rate)))
         guard reader.startReading() else { throw reader.error ?? Failure("Audio reader failed") }
         defer { if reader.status == .reading { reader.cancelReading() } }
         while true {
@@ -604,7 +635,7 @@ struct Media {
                 guard let sample = output.copyNextSampleBuffer() else { return false }
                 guard let desc = CMSampleBufferGetFormatDescription(sample),
                       let format = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee,
-                      format.mSampleRate == 16000, format.mChannelsPerFrame == 1, format.mBitsPerChannel == 16,
+                      format.mSampleRate == Double(rate), format.mChannelsPerFrame == 1, format.mBitsPerChannel == 16,
                       let block = CMSampleBufferGetDataBuffer(sample) else { throw Failure("Unexpected native PCM format") }
                 let count = CMBlockBufferGetDataLength(block)
                 guard count > 0 else { return true }
@@ -623,11 +654,11 @@ struct Media {
         try cancellation.check()
         guard reader.status == .completed else { throw reader.error ?? Failure("Audio decode incomplete") }
     }
-    func samples(start: Double, length: Double) throws -> Data {
-        let frames = max(1, Int((length * 16000).rounded()))
+    func samples(start: Double, length: Double, rate: Int = 16000) throws -> Data {
+        let frames = max(1, Int((length * Double(rate)).rounded()))
         var samples = Data(count: frames * 2)
-        try pcm(start: start, length: length) { timestamp, data in
-            let offset = Int(((timestamp - start) * 16000).rounded())
+        try pcm(start: start, length: length, rate: rate) { timestamp, data in
+            let offset = Int(((timestamp - start) * Double(rate)).rounded())
             let source = max(0, -offset), dest = max(0, offset)
             let n = min(data.count / 2 - source, frames - dest)
             if n > 0 {
@@ -640,9 +671,25 @@ struct Media {
         try Self.writePCM(samples(start:start,length:length),to:url)
     }
     func enhancementPair(start:Double,length:Double,options:AudioEnhancement,progress:(Double)->Void)throws->(Data,Data){
+        guard options.valid else{throw Failure("Invalid enhancement settings")}
         let left=min(0.75,start),right=min(0.75,max(0,duration-start-length))
         let padded=try samples(start:start-left,length:left+length+right)
-        let enhanced=try SpeechDSP.process(padded,options,progress:progress)
+        var enhanced:Data
+        var post=options
+        post.engine="native-dsp-v1"
+        if options.enabled && options.usesDeepFilter{
+            let fullRate=try samples(start:start-left,length:left+length+right,rate:48000)
+            progress(0.08)
+            enhanced=try DeepFilterEngine.process(fullRate,frames16:padded.count/2,profile:options.profile)
+            progress(0.78)
+            post.denoise=options.engine=="hybrid-df3-v1"
+            if post.denoise || post.clarity || post.normalize || post.declick{
+                enhanced=try SpeechDSP.process(enhanced,post){progress(0.78+0.22*$0)}
+            }
+            progress(1)
+        }else{
+            enhanced=try SpeechDSP.process(padded,post,progress:progress)
+        }
         let trim=Int((left*16000).rounded()),frames=max(1,Int((length*16000).rounded()))
         func crop(_ data:Data)->Data{
             let offset=min(data.count,trim*2),end=min(data.count,offset+frames*2)
@@ -657,14 +704,14 @@ struct Media {
         let pair=try enhancementPair(start:start,length:length,options:options,progress:progress)
         try Self.writePCM(pair.1,to:url)
     }
-    static func writePCM(_ samples:Data,to url:URL)throws{
+    static func writePCM(_ samples:Data,to url:URL,rate:Int=16000)throws{
         // Silent gaps are deliberately zero-filled to retain the original timeline.
         var wav = Data()
         func ascii(_ text: String) { wav.append(Data(text.utf8)) }
         func u32(_ value: UInt32) { var v = value.littleEndian; withUnsafeBytes(of: &v) { wav.append(contentsOf: $0) } }
         func u16(_ value: UInt16) { var v = value.littleEndian; withUnsafeBytes(of: &v) { wav.append(contentsOf: $0) } }
         ascii("RIFF"); u32(UInt32(samples.count + 36)); ascii("WAVEfmt "); u32(16)
-        u16(1); u16(1); u32(16000); u32(32000); u16(2); u16(16)
+        u16(1); u16(1); u32(UInt32(rate)); u32(UInt32(rate*2)); u16(2); u16(16)
         ascii("data"); u32(UInt32(samples.count)); wav.append(samples)
         try wav.write(to: url, options: .atomic)
     }

@@ -118,7 +118,9 @@ struct AudioEnhancement:Codable,Equatable{
     var normalize=true
     var declick=false
     static let simple=AudioEnhancement()
-    var valid:Bool{engine=="native-dsp-v1" && (!enabled || denoise || clarity || normalize || declick)}
+    var engineDisplayName:String{engine=="deepfilter-v3-v1" ? "DeepFilterNet 3":engine=="hybrid-df3-v1" ? "Hybrid":"Native DSP"}
+    var usesDeepFilter:Bool{engine != "native-dsp-v1" && denoise}
+    var valid:Bool{["native-dsp-v1","deepfilter-v3-v1","hybrid-df3-v1"].contains(engine) && (!enabled || denoise || clarity || normalize || declick)}
     var signature:String{[engine,enabled ? "1":"0",profile.rawValue,denoise ? "1":"0",clarity ? "1":"0",normalize ? "1":"0",declick ? "1":"0"].joined(separator:":")}
     func encoded()->String{(try? JSONEncoder().encode(self)).map{String(decoding:$0,as:UTF8.self)} ?? ""}
 }
@@ -340,12 +342,14 @@ final class Studio: ObservableObject {
         else{NSWorkspace.shared.open(release.page)}
     }
 
-    static let root=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("Whisper Local",isDirectory:true).path
+    static let storageName=Bundle.main.bundleIdentifier == "local.whisper.transcription.deepfilter-lab" ? "Whisper Local DeepFilter Lab":"Whisper Local"
+    static let root=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent(storageName,isDirectory:true).path
     static let resources=Bundle.main.resourceURL!.path
     static let engine=resources+"/Engine/whisper-worker"
     static let website=URL(string:"https://whisper.imoein.com")!
     static let repository=URL(string:"https://github.com/iMoein/whisper-local")!
     static let runtime=resources+"/Engine/whisper-runtime"
+    static var deepFilterReady:Bool{FileManager.default.isExecutableFile(atPath:resources+"/Engine/deep-filter")}
     static var runtimeReady:Bool{
         FileManager.default.isExecutableFile(atPath:runtime) && FileManager.default.isExecutableFile(atPath:engine)
     }
@@ -384,7 +388,8 @@ final class Studio: ObservableObject {
     var previewActive:Bool{previewOpen || preview.busy}
     func closeEnhancementPreview(){if preview.busy{preview.cancel()}else{preview.dispose()}}
     var enhancementLocked:Bool{busy || autoStarting || downloadBusy || previewActive}
-    var canPreviewEnhancement:Bool{!enhancementLocked && !dialogOpen && audio != nil && duration>0 && enhancement.enabled && enhancement.valid && selectedReady && dependenciesReady}
+    var enhancementEngineReady:Bool{!enhancement.enabled || !enhancement.usesDeepFilter || Self.deepFilterReady}
+    var canPreviewEnhancement:Bool{enhancementEngineReady && !enhancementLocked && !dialogOpen && audio != nil && duration>0 && enhancement.enabled && enhancement.valid && selectedReady && dependenciesReady}
     func openEnhancementPreview(){
         refresh()
         guard canPreviewEnhancement else{return}
@@ -415,7 +420,7 @@ final class Studio: ObservableObject {
     private var jobSignature:[String]{[audio?.path ?? "",String(model),speechLanguage,start,destination.path,modelDirectory.path,enhancement.signature]}
     var startValid:Bool{guard let x=parseStart() else{return false};return duration<=0 || x<duration}
     var canRequestStart:Bool{
-        !previewActive && enhancement.valid && audio != nil && startValid && volumeReady && dependenciesReady && !busy && !downloadBusy && !autoStarting && (selectedReady || (!downloadBusy && !externalPartial[model] && canDownload(model)))
+        !previewActive && enhancement.valid && enhancementEngineReady && audio != nil && startValid && volumeReady && dependenciesReady && !busy && !downloadBusy && !autoStarting && (selectedReady || (!downloadBusy && !externalPartial[model] && canDownload(model)))
     }
     @discardableResult func requestStart(forceNew:Bool=false)->Bool{
         guard !previewActive else{return false}
@@ -937,7 +942,7 @@ final class Studio: ObservableObject {
     @Published var fa=UserDefaults.standard.object(forKey:"interfaceFa") as? Bool ?? true { didSet {if !captureMode{UserDefaults.standard.set(fa,forKey:"interfaceFa")}} }
     @Published var model=UserDefaults.standard.object(forKey:"selectedModel") as? Int ?? 1 {didSet{if !captureMode{UserDefaults.standard.set(model,forKey:"selectedModel")}}}
     @Published var audio:URL?
-    @Published var destination=URL(fileURLWithPath:UserDefaults.standard.string(forKey:"outputDirectory") ?? FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("Whisper Local",isDirectory:true).path,isDirectory:true)
+    @Published var destination=URL(fileURLWithPath:UserDefaults.standard.string(forKey:"outputDirectory") ?? FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent(Studio.storageName,isDirectory:true).path,isDirectory:true)
     @Published var start="00:00:00"
     @Published var state:JobState = .idle
     @Published var progress=0.0
@@ -1186,6 +1191,7 @@ final class Studio: ObservableObject {
         let runDestination=resume ? (lastRun?.deletingLastPathComponent() ?? stem?.deletingLastPathComponent() ?? destination):destination
         let settings=resume ? jobEnhancement:enhancement
         guard settings.valid else{showActionError(tr("حداقل یک گزینه بهبود صدا را انتخاب کنید.","Select at least one enhancement option."));return}
+        guard !settings.enabled || !settings.usesDeepFilter || Self.deepFilterReady else{showActionError(tr("موتور DeepFilterNet در این نسخه موجود نیست.","DeepFilterNet engine is unavailable in this build."));return}
         task.arguments=["transcribe",audio.path,String(seconds),runDestination.path,ids[model],resolved.path,speechLanguage,settings.encoded()]
         task.standardOutput=pipe;task.standardError=pipe
         guard saveProject() else{return}
@@ -2946,7 +2952,7 @@ struct StudioView:View {
                 Image(systemName:"waveform.path").foregroundStyle(s.enhancement.enabled ? accent:Color.secondary).frame(width:22)
                 VStack(alignment:.leading,spacing:3){
                     Text(t("بهبود صدا","Audio enhancement")).font(uiFont(13,.medium))
-                    Text(s.enhancement.enabled ? t("فعال · ","On · ")+s.enhancementProfileName(s.enhancement.profile):t("خاموش · صدای اصلی","Off · Original audio")).font(uiFont(11)).foregroundStyle(.secondary)
+                    Text(s.enhancement.enabled ? t("فعال · ","On · ")+s.enhancement.engineDisplayName+" · "+s.enhancementProfileName(s.enhancement.profile):t("خاموش · صدای اصلی","Off · Original audio")).font(uiFont(11)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength:0)
                 Toggle("",isOn:$s.enhancement.enabled).labelsHidden().toggleStyle(.switch).controlSize(.small)
@@ -2954,6 +2960,17 @@ struct StudioView:View {
             }
             if s.enhancement.enabled{
                 Divider()
+                Text(t("موتور بهبود صدا","Enhancement engine")).font(uiFont(11)).foregroundStyle(.secondary)
+                Picker("",selection:$s.enhancement.engine){
+                    Text("Native DSP").tag("native-dsp-v1")
+                    Text("DeepFilterNet 3").tag("deepfilter-v3-v1")
+                    Text("Hybrid").tag("hybrid-df3-v1")
+                }.labelsHidden().pickerStyle(.menu).accessibilityLabel(t("موتور بهبود صدا","Enhancement engine"))
+                if s.enhancement.engine != "native-dsp-v1"{
+                    Text(s.enhancement.engine=="hybrid-df3-v1" ? t("ترکیب حذف نویز هوشمند و فیلتر سنتی؛ آزمایشی.","Neural and classical noise reduction; experimental."):t("حذف نویز هوشمند، آفلاین و با نرخ ۴۸ کیلوهرتز.","Neural denoising, offline at 48 kHz.")).font(uiFont(10)).foregroundStyle(.secondary)
+                    if !s.enhancement.denoise{Text(t("برای استفاده از موتور هوشمند، کاهش نویز را فعال کنید.","Enable Reduce noise to use the neural engine.")).font(uiFont(10)).foregroundStyle(.orange)}
+                    if !Studio.deepFilterReady{Text(t("موتور DeepFilterNet در این نسخه موجود نیست.","DeepFilterNet is unavailable in this build.")).font(uiFont(11)).foregroundStyle(.orange)}
+                }
                 Text(t("شدت نویزگیری","Noise reduction strength")).font(uiFont(11)).foregroundStyle(.secondary)
                 Picker("",selection:$s.enhancement.profile){ForEach(EnhancementProfile.allCases){profile in Text(s.enhancementProfileName(profile)).tag(profile)}}.labelsHidden().pickerStyle(.segmented).disabled(!s.enhancement.denoise)
                 Button{withAnimation(.easeInOut(duration:0.15)){enhancementExpanded.toggle()}}label:{
@@ -3016,7 +3033,7 @@ struct StudioView:View {
                         VStack(alignment:.leading,spacing:6){
                             Label(t("ادامه پروژه","Resume project"),systemImage:"clock.arrow.circlepath").font(uiFont(12,.medium))
                             Text(t("آخرین نقطه ذخیره‌شده: ","Saved checkpoint: ")+localizedDigits(Studio.clock(s.checkpoint))).font(uiFont(12)).foregroundStyle(.secondary)
-                            Text(s.jobEnhancement.enabled ? t("ادامه با بهبود صدا · ","Resume with enhancement · ")+s.enhancementProfileName(s.jobEnhancement.profile):t("ادامه با صدای اصلی","Resume with original audio")).font(uiFont(11)).foregroundStyle(.secondary)
+                            Text(s.jobEnhancement.enabled ? t("ادامه با بهبود صدا · ","Resume with enhancement · ")+s.jobEnhancement.engineDisplayName+" · "+s.enhancementProfileName(s.jobEnhancement.profile):t("ادامه با صدای اصلی","Resume with original audio")).font(uiFont(11)).foregroundStyle(.secondary)
                             if s.enhancement != s.jobEnhancement{Text(t("تنظیمات جدید فقط برای شروع جدید هستند.","New settings apply only to a new run.")).font(uiFont(11)).foregroundStyle(.orange)}
                         }.padding(12).frame(maxWidth:.infinity,alignment:.leading).background(raised,in:RoundedRectangle(cornerRadius:10))
                     }
@@ -3914,10 +3931,12 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         }
     }
     func testEnhancementPreview(_ folder:URL){
-        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("enhancement-preview-test.txt"),atomically:true,encoding:.utf8);studio.preview.dispose();studio.previewOpen=false;NSApp.terminate(nil)}
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("enhancement-preview-test.txt"),atomically:true,encoding:.utf8);studio.preview.dispose();studio.previewOpen=false;exit(value.hasPrefix("PASS") ? 0:1)}
         guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
         studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[i+1]))
-        studio.model=0;studio.speechLanguage="en";studio.enhancement.enabled=true;studio.refresh()
+        studio.model=0;studio.speechLanguage="en";studio.enhancement.enabled=true
+        if CommandLine.arguments.contains("--test-deepfilter-preview"){studio.enhancement.engine="deepfilter-v3-v1"}
+        studio.refresh()
         DispatchQueue.main.asyncAfter(deadline:.now()+0.8){
             guard self.studio.canPreviewEnhancement,let media=self.studio.audio,let modelFolder=self.studio.modelLocations[0] else{report("FAIL preview eligibility");return}
             self.capture(folder.appendingPathComponent("enhancement-settings.png"))
@@ -4383,12 +4402,17 @@ if CommandLine.arguments.contains("--test-project-validation"){
     enhanced.enhancement=config
     precondition((try? ProjectValidation.canonicalDuration(enhanced)) != nil)
     precondition((try! JSONDecoder().decode(TranscriptProject.self,from:JSONEncoder().encode(enhanced))).enhancement==config)
+    for engine in ["deepfilter-v3-v1","hybrid-df3-v1"]{
+        config.engine=engine;enhanced.enhancement=config
+        precondition((try? ProjectValidation.canonicalDuration(enhanced)) != nil)
+        precondition((try! JSONDecoder().decode(TranscriptProject.self,from:JSONEncoder().encode(enhanced))).enhancement==config)
+    }
     config.engine="unknown";enhanced.enhancement=config
     precondition((try? ProjectValidation.canonicalDuration(enhanced))==nil)
     config.engine="native-dsp-v1";config.denoise=false;config.clarity=false;config.normalize=false;config.declick=false;enhanced.enhancement=config
     precondition((try? ProjectValidation.canonicalDuration(enhanced))==nil)
     precondition((try? ProjectValidation.canonicalDuration(project(1,nil,3)))==nil)
-    print("16 project compatibility and invalid-data tests passed");exit(0)
+    print("20 project compatibility and invalid-data tests passed");exit(0)
 }
 if CommandLine.arguments.contains("--test-review"){
     let a=LiveSegment(id:"a",start:1,end:2,text:"A",language:"en")
