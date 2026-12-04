@@ -6,7 +6,9 @@
 
 Whisper Local converts audio and video speech to timestamped text on your Mac without a cloud transcription service. It has a bilingual, native SwiftUI interface with Persian RTL and English LTR layouts, and uses the Metal-accelerated whisper.cpp engine.
 
-## Version 2.8.0 — DeepFilterNet 3 and redesigned audio enhancement
+## Version 2.8.1 — DeepFilterNet 3 and editor fixes
+
+The patch fixes clipping in long Persian/mixed-direction editing, expands the editor to the full card width, adds a persistent loop-while-editing toggle and uses the same native choice popover for playback speed.
 
 Whisper Local is publicly distributed through GitHub Releases. Feedback and bug reports are welcome through [Issues](https://github.com/iMoein/whisper-local/issues).
 

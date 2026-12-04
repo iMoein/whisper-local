@@ -274,7 +274,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.8.0"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.8.1"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -530,6 +530,9 @@ final class Studio: ObservableObject {
     @Published private(set) var notices:[StudioNotice]=[]
     var visibleNotice:StudioNotice?{notices.first(where:{$0.kind == .error}) ?? notices.last}
     func notify(_ kind:NoticeKind,_ source:NoticeSource,_ title:String,_ message:String=""){
+        // Publication captures must not include transient success/info overlays.
+        // Keep real errors visible and preserve all normal app and notification QA behavior.
+        if publicationCapture && kind != .error{return}
         if kind == .error,notices.contains(where:{$0.source==source && $0.kind==kind && $0.title==title && $0.message==message}){return}
         notices.removeAll{$0.source==source || ($0.kind != .error && kind != .error)}
         let notice=StudioNotice(kind:kind,source:source,title:title,message:message)
@@ -771,13 +774,18 @@ final class Studio: ObservableObject {
     @Published var playbackTime:Double=0{didSet{refreshReadingSegment()}}
     @Published var playing=false
     let player=AVPlayer()
+    @Published var loopWhileEditing=UserDefaults.standard.object(forKey:"loopWhileEditing") as? Bool ?? true {
+        didSet{if !captureMode{UserDefaults.standard.set(loopWhileEditing,forKey:"loopWhileEditing")}}
+    }
+    static let playbackRates:[Float]=[0.5,0.75,1,1.25,1.5,2]
+    static func rateLabel(_ rate:Float)->String{String(format:"%g",Double(rate))+"×"}
     @Published var playbackSpeed:Float=1
     @Published var volume:Float=1
     @Published var waveform:[Float]=[]
     @Published var waveformLoading=false
     private var waveformToken=UUID()
     private var waveformProcess:Process?
-    func changeSpeed(_ rate:Float){playbackSpeed=rate;if playing{player.rate=rate}}
+    func changeSpeed(_ rate:Float){guard Self.playbackRates.contains(rate) else{return};playbackSpeed=rate;if playing && !segmentSeeking{player.rate=rate}}
     func changeVolume(_ value:Float){volume=value;player.volume=value}
     func prepareWaveform(_ url:URL){
         if let old=waveformProcess,old.isRunning{old.terminate()};waveformProcess=nil
@@ -864,9 +872,14 @@ final class Studio: ObservableObject {
     }
     func atSegmentEnd(){
         guard let seg=playbackSegment,!segmentSeeking,playing else{return}
-        if editingID==seg.id{
+        if editingID==seg.id && loopWhileEditing{
             seekSegment(seg,to:segmentBounds(seg).0,resume:true)
-        }else{player.pause();playing=false;clearSegmentPlayback()}
+        }else{
+            player.pause();playing=false;clearSegmentPlayback()
+            let end=segmentBounds(seg).1
+            player.seek(to:CMTime(seconds:end,preferredTimescale:600),toleranceBefore:.zero,toleranceAfter:.zero)
+            playbackTime=end
+        }
     }
     func seekSegment(_ seg:LiveSegment,to seconds:Double,resume:Bool){
         guard audio != nil else{return}
@@ -930,6 +943,7 @@ final class Studio: ObservableObject {
     private var downloadBuffer=Data()
     private var pauseRequested=false
     let captureMode=CommandLine.arguments.contains("--capture-ui")
+    var publicationCapture:Bool{captureMode && CommandLine.arguments.contains("--capture-publication")}
     var downloadBusy:Bool{downloadProc != nil}
     var displayModelPath:String{captureMode ? "~/Library/Application Support/Whisper Local/Models" : modelDirectory.path}
     var displayOutputPath:String{captureMode ? "~/Documents/Whisper Local" : destination.path}
@@ -1308,6 +1322,7 @@ struct ChoiceRow:View {
     let enabled:Bool
     let searchable:Bool
     var matchTriggerWidth:Bool=false
+    var compact:Bool=false
     let choose:(String)->Void
     @State private var open=false
     @State private var query=""
@@ -1321,6 +1336,12 @@ struct ChoiceRow:View {
     }
     var body:some View {
         Button{query="";open=true}label:{
+            if compact{
+                HStack(spacing:6){
+                    Text(value).font(.system(size:12,weight:.semibold,design:.monospaced)).foregroundStyle(.primary)
+                    Image(systemName:"chevron.up.chevron.down").font(.system(size:9,weight:.semibold)).foregroundStyle(.secondary)
+                }.padding(.horizontal,10).frame(height:32).contentShape(Rectangle())
+            }else{
             HStack(spacing:10){
                 Image(systemName:icon).font(.system(size:15)).foregroundStyle(.secondary).frame(width:22)
                 VStack(alignment:.leading,spacing:4){
@@ -1331,6 +1352,7 @@ struct ChoiceRow:View {
                 Image(systemName:"chevron.up.chevron.down").font(.system(size:10,weight:.semibold)).foregroundStyle(.secondary)
             }.padding(.horizontal,12).padding(.vertical,11)
                 .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+            }
         }.buttonStyle(.plain)
         .background(scheme == .dark ? Color(white:0.19):Color(white:0.91),in:RoundedRectangle(cornerRadius:11))
         .disabled(!enabled)
@@ -1368,8 +1390,8 @@ struct ChoiceRow:View {
                         }
                         if filtered.isEmpty{Text(fa ? "نتیجه‌ای یافت نشد":"No results").font(font).foregroundStyle(.secondary).padding(20)}
                     }
-                }.frame(height:searchable ? 300:CGFloat(min(5,items.count))*52)
-            }.padding(14).frame(width:matchTriggerWidth ? max(180,triggerWidth):315)
+                }.frame(height:compact ? CGFloat(items.count)*38 : searchable ? 300:CGFloat(min(5,items.count))*52)
+            }.padding(compact ? 10:14).frame(width:compact ? 210:matchTriggerWidth ? max(180,triggerWidth):315)
                 .environment(\.layoutDirection,fa ? .rightToLeft:.leftToRight)
                 .onAppear{if searchable{searchFocus=true}}
         }
@@ -1703,6 +1725,36 @@ final class SegmentNativeTextView:NSTextView{
     }
     private var didRequestFocus=false
 }
+final class SegmentEditorScrollView:NSScrollView{
+    var backingTextStorage:NSTextStorage?
+    private var syncing=false
+    override func layout(){
+        super.layout()
+        synchronizeDocument()
+    }
+    func synchronizeDocument(){
+        guard !syncing,let text=documentView as? SegmentNativeTextView,let container=text.textContainer,let manager=text.layoutManager else{return}
+        let width=contentView.bounds.width
+        guard width>1,width.isFinite else{return}
+        syncing=true;defer{syncing=false}
+        let height=contentView.bounds.height
+        // TextKit's right-aligned glyphs use container width, not SwiftUI's proposal.
+        // Keep the entire document within the actual clip view, including when a
+        // vertical scroller appears or the inspector is resized.
+        if abs(text.frame.width-width)>0.25{text.setFrameSize(NSSize(width:width,height:max(height,text.frame.height)))}
+        let textWidth=max(1,width-2*text.textContainerInset.width)
+        if abs(container.containerSize.width-textWidth)>0.25{
+            container.containerSize=NSSize(width:textWidth,height:CGFloat.greatestFiniteMagnitude)
+        }
+        manager.ensureLayout(for:container)
+        let used=manager.usedRect(for:container)
+        let documentHeight=max(height,ceil(used.maxY+2*text.textContainerInset.height+4))
+        if abs(text.frame.height-documentHeight)>0.5{text.setFrameSize(NSSize(width:width,height:documentHeight))}
+        if abs(contentView.bounds.origin.x)>0.01{
+            contentView.scroll(to:NSPoint(x:0,y:contentView.bounds.origin.y));reflectScrolledClipView(contentView)
+        }
+    }
+}
 struct SegmentNativeEditor:NSViewRepresentable{
     @Binding var value:String
     let rtl:Bool
@@ -1718,12 +1770,15 @@ struct SegmentNativeEditor:NSViewRepresentable{
     }
     var attributes:[NSAttributedString.Key:Any]{[.font:nativeFont,.foregroundColor:NSColor.labelColor,.paragraphStyle:paragraph]}
     func makeCoordinator()->Coordinator{Coordinator(self)}
-    func makeNSView(context:Context)->NSScrollView{
-        let scroll=NSScrollView()
+    func makeNSView(context:Context)->SegmentEditorScrollView{
+        let scroll=SegmentEditorScrollView()
         scroll.drawsBackground=false;scroll.borderType = .noBorder
         scroll.hasVerticalScroller=true;scroll.autohidesScrollers=true
-        scroll.hasHorizontalScroller=false
-        let text=SegmentNativeTextView(frame:NSRect(x:0,y:0,width:300,height:52))
+        scroll.hasHorizontalScroller=false;scroll.horizontalScrollElasticity = .none
+        let storage=NSTextStorage(),manager=NSLayoutManager()
+        let container=NSTextContainer(containerSize:NSSize(width:300,height:CGFloat.greatestFiniteMagnitude))
+        storage.addLayoutManager(manager);manager.addTextContainer(container);scroll.backingTextStorage=storage
+        let text=SegmentNativeTextView(frame:NSRect(x:0,y:0,width:300,height:52),textContainer:container)
         text.isRichText=false;text.importsGraphics=false;text.allowsUndo=true
         text.isEditable=true;text.isSelectable=true;text.drawsBackground=false
         text.isAutomaticQuoteSubstitutionEnabled=false;text.isAutomaticDashSubstitutionEnabled=false
@@ -1731,9 +1786,9 @@ struct SegmentNativeEditor:NSViewRepresentable{
         text.isVerticallyResizable=true;text.isHorizontallyResizable=false
         text.autoresizingMask=[.width]
         text.minSize=NSSize(width:0,height:52);text.maxSize=NSSize(width:CGFloat.greatestFiniteMagnitude,height:CGFloat.greatestFiniteMagnitude)
-        text.textContainerInset=NSSize(width:6,height:6)
-        text.textContainer?.lineFragmentPadding=2
-        text.textContainer?.widthTracksTextView=true
+        text.textContainerInset=NSSize(width:12,height:10)
+        text.textContainer?.lineFragmentPadding=3
+        text.textContainer?.widthTracksTextView=false
         text.textContainer?.heightTracksTextView=false
         text.textContainer?.containerSize=NSSize(width:300,height:CGFloat.greatestFiniteMagnitude)
         text.defaultParagraphStyle=paragraph
@@ -1742,9 +1797,10 @@ struct SegmentNativeEditor:NSViewRepresentable{
         text.setAccessibilityLabel(title)
         text.delegate=context.coordinator
         scroll.documentView=text
+        scroll.needsLayout=true
         return scroll
     }
-    func updateNSView(_ scroll:NSScrollView,context:Context){
+    func updateNSView(_ scroll:SegmentEditorScrollView,context:Context){
         context.coordinator.parent=self
         guard let text=scroll.documentView as? SegmentNativeTextView else{return}
         // Do not reset the caret, selection, undo stack or marked IME text on
@@ -1763,11 +1819,12 @@ struct SegmentNativeEditor:NSViewRepresentable{
             }
         }
         text.typingAttributes=attributes
+        scroll.needsLayout=true
     }
-    func sizeThatFits(_ proposal:ProposedViewSize,nsView:NSScrollView,context:Context)->CGSize?{
+    func sizeThatFits(_ proposal:ProposedViewSize,nsView:SegmentEditorScrollView,context:Context)->CGSize?{
         guard let width=proposal.width,width.isFinite,width>0 else{return nil}
-        let bounds=(value as NSString).boundingRect(with:NSSize(width:max(1,width-28),height:CGFloat.greatestFiniteMagnitude),options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:attributes)
-        return CGSize(width:width,height:max(54,min(210,ceil(bounds.height)+18)))
+        let bounds=(value as NSString).boundingRect(with:NSSize(width:max(1,width-42),height:CGFloat.greatestFiniteMagnitude),options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:attributes)
+        return CGSize(width:width,height:max(76,min(260,ceil(bounds.height)+28)))
     }
     final class Coordinator:NSObject,NSTextViewDelegate{
         var parent:SegmentNativeEditor
@@ -2720,7 +2777,10 @@ struct StudioView:View {
                             Color.clear.frame(height:1).id("end")
                         }.padding(.vertical,6)
                     }.background(TranscriptScrollObserver{if s.playing{followPlayback=false};if s.busy{followLive=false}})
-                    .onAppear{if let id=jumpID{DispatchQueue.main.async{proxy.scrollTo(id,anchor:.center)}}}
+                    .onAppear{if let id=s.editingID ?? jumpID{DispatchQueue.main.async{proxy.scrollTo(id,anchor:.top)}}}
+                    .onChange(of:s.editingID){_,id in
+                        if let id=id{DispatchQueue.main.async{proxy.scrollTo(id,anchor:.top)}}
+                    }
                     .onChange(of:jumpToken){_,_ in if let id=jumpID{DispatchQueue.main.async{withAnimation(.easeInOut(duration:0.22)){proxy.scrollTo(id,anchor:.center)}}}}
                     .onChange(of:s.audio){_,_ in jumpID=nil}
                     .onChange(of:s.segmentCount){_,_ in if followLive && s.busy && !s.playing && reviewFilter == .all && search.isEmpty && s.editingID==nil{proxy.scrollTo("end",anchor:.bottom)}}
@@ -2804,7 +2864,19 @@ struct StudioView:View {
         let editing=s.editingID==seg.id && !pending
         let excluded=s.excludedIDs.contains(seg.id)
         return Group{
-            if width>=680{
+            if editing{
+                VStack(alignment:.leading,spacing:12){
+                    HStack(spacing:9){
+                        Image(systemName:"pencil.line").font(.system(size:15,weight:.medium)).foregroundStyle(accent)
+                            .frame(width:32,height:32).background(accent.opacity(0.10),in:RoundedRectangle(cornerRadius:8))
+                        segmentTime(seg)
+                        Spacer(minLength:4)
+                        if width>=490{segmentActions(seg,pending:pending,editing:true)}
+                    }
+                    if width<490{segmentActions(seg,pending:pending,editing:true)}
+                    segmentTextView(seg,pending:pending,editing:true)
+                }
+            }else if width>=680{
                 HStack(alignment:.center,spacing:12){
                     segmentActions(seg,pending:pending,editing:editing)
                     segmentTextView(seg,pending:pending,editing:editing).frame(maxWidth:.infinity,alignment:.leading)
@@ -2841,9 +2913,32 @@ struct StudioView:View {
         .environment(\.layoutDirection,.leftToRight).lineLimit(1).minimumScaleFactor(0.8)
         .accessibilityLabel(t("شروع و پایان قطعه","Segment start and end"))
     }
+    func editorIcon(_ symbol:String,_ title:String,color:Color=Color.secondary,selected:Bool=false,seconds:Bool=false,action:@escaping()->Void)->some View{
+        Button(action:action){
+            HStack(spacing:3){
+                Image(systemName:symbol).font(.system(size:13,weight:.semibold))
+                if seconds{Text(localizedDigits("3")).font(uiFont(11,.semibold))}
+            }.foregroundStyle(selected ? Color.white:color).frame(width:seconds ? 46:34,height:34)
+                .background(selected ? actionColor:raised,in:RoundedRectangle(cornerRadius:8))
+                .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(selected ? Color.clear:outline))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).help(title).accessibilityLabel(title)
+    }
     func segmentActions(_ seg:LiveSegment,pending:Bool,editing:Bool)->some View{
         HStack(spacing:6){
             if pending{Text(t("موقت","Live draft")).font(uiFont(10)).foregroundStyle(.secondary)}
+            else if editing{
+                if s.edits[seg.id] != nil{
+                    editorIcon("arrow.uturn.backward",t("بازگرداندن متن خام","Restore original text")){s.edit(seg,seg.text)}
+                }
+                editorIcon("trash",t("حذف از متن نهایی (قابل بازگردانی)","Exclude from transcript (reversible)"),color:.red){s.toggleExclusion(seg)}
+                editorIcon("xmark",t("خروج از انتخاب و حفظ تغییرات (Esc)","Deselect and keep changes (Esc)")){deselectEditor()}
+                Button{deselectEditor()}label:{
+                    Label(t("پایان ویرایش","Done"),systemImage:"checkmark").font(uiFont(11,.semibold))
+                        .foregroundStyle(.white).padding(.horizontal,10).frame(height:34)
+                        .background(actionColor,in:RoundedRectangle(cornerRadius:8)).contentShape(Rectangle())
+                }.buttonStyle(.plain).help(t("ذخیره و پایان ویرایش","Save and finish editing"))
+            }
             else if s.excludedIDs.contains(seg.id){
                 Button{s.toggleExclusion(seg)}label:{Image(systemName:"arrow.uturn.backward").frame(width:27,height:27).background(raised,in:RoundedRectangle(cornerRadius:7))}.buttonStyle(.plain).help(t("بازگرداندن قطعه","Restore excluded segment"))
             }else{
@@ -2892,14 +2987,17 @@ struct StudioView:View {
                     .background(Color(nsColor:.textBackgroundColor),in:RoundedRectangle(cornerRadius:7))
                     .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(accent.opacity(0.65),lineWidth:1))
                     .environment(\.layoutDirection,.leftToRight)
-                HStack(spacing:8){
-                    Button{s.skipSegment(seg,-3)}label:{Label(localizedDigits("3"),systemImage:"arrow.counterclockwise")}.help(t("۳ ثانیه عقب در همین قطعه","Back 3 seconds within segment"))
-                    Button{s.playSegment(seg)}label:{Image(systemName:s.activeSegmentID==seg.id && s.playing ? "pause.fill":"play.fill")}.help(t("پخش / مکث قطعه","Play / pause segment"))
-                    Button{s.skipSegment(seg,3)}label:{Label(localizedDigits("3"),systemImage:"arrow.clockwise")}.help(t("۳ ثانیه جلو در همین قطعه","Forward 3 seconds within segment"))
-                    Image(systemName:"repeat").foregroundStyle(accent)
-                    Text(t("تکرار تا پایان ویرایش","Loop while editing")).font(uiFont(10)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.65)
-                    Spacer(minLength:0)
-                }.buttonStyle(.bordered).controlSize(.small)
+                ViewThatFits(in:.horizontal){
+                    HStack(spacing:8){
+                        editorPlaybackControls(seg)
+                        Spacer(minLength:8)
+                        editorLoopToggle
+                    }
+                    VStack(alignment:.leading,spacing:8){
+                        editorPlaybackControls(seg)
+                        editorLoopToggle
+                    }
+                }
             }else{
                 Button{s.playSegment(seg)}label:{
                     Text(s.segmentText(seg).isEmpty ? t("متن حذف شده","Text removed"):s.segmentText(seg))
@@ -2913,14 +3011,37 @@ struct StudioView:View {
         }
     }
 
+    func editorPlaybackControls(_ seg:LiveSegment)->some View{
+        HStack(spacing:5){
+            editorIcon("arrow.counterclockwise",t("۳ ثانیه عقب در همین قطعه","Back 3 seconds within segment"),seconds:true){s.skipSegment(seg,-3)}
+            editorIcon(s.activeSegmentID==seg.id && s.playing ? "pause.fill":"play.fill",t("پخش / مکث قطعه","Play / pause segment"),selected:true){s.playSegment(seg)}
+            editorIcon("arrow.clockwise",t("۳ ثانیه جلو در همین قطعه","Forward 3 seconds within segment"),seconds:true){s.skipSegment(seg,3)}
+        }.environment(\.layoutDirection,.leftToRight).fixedSize()
+    }
+    var editorLoopToggle:some View{
+        Button{s.loopWhileEditing.toggle()}label:{
+            HStack(spacing:6){
+                Image(systemName:"repeat").font(.system(size:13,weight:.semibold))
+                Text(s.loopWhileEditing ? t("تکرار تا پایان ویرایش","Loop while editing"):t("تکرار خاموش","Loop off")).font(uiFont(11,.medium)).lineLimit(1)
+                Image(systemName:s.loopWhileEditing ? "checkmark.circle.fill":"circle").font(.system(size:12))
+            }.foregroundStyle(s.loopWhileEditing ? accent:Color.secondary)
+                .padding(.horizontal,9).frame(height:34)
+                .background(s.loopWhileEditing ? accent.opacity(0.12):raised,in:RoundedRectangle(cornerRadius:8))
+                .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(s.loopWhileEditing ? accent.opacity(0.35):outline))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).fixedSize().accessibilityLabel(t("تکرار تا پایان ویرایش","Loop while editing"))
+            .accessibilityValue(s.loopWhileEditing ? t("فعال","On"):t("غیرفعال","Off"))
+            .help(t("روشن یا خاموش کردن تکرار همین قطعه","Toggle repetition of this segment"))
+    }
+
     var playerBar:some View{
         VStack(spacing:7){
             HStack(spacing:12){
-                Menu{
-                    ForEach([Float(0.5),0.75,1,1.25,1.5,2],id:\.self){rate in
-                        Button{ s.changeSpeed(rate) }label:{if s.playbackSpeed==rate{Label(String(format:"%.2g×",rate),systemImage:"checkmark")}else{Text(String(format:"%.2g×",rate))}}
-                    }
-                }label:{Text(String(format:"%.2g×",s.playbackSpeed)).font(.system(size:12,weight:.medium))}.fixedSize()
+                ChoiceRow(title:t("سرعت پخش","Playback speed"),icon:"speedometer",value:Studio.rateLabel(s.playbackSpeed),
+                    items:Studio.playbackRates.map{rate in ChoiceItem(id:String(rate),title:Studio.rateLabel(rate),subtitle:rate==1 ? t("سرعت عادی","Normal speed"):"")},
+                    selection:String(s.playbackSpeed),fa:s.fa,enabled:s.audio != nil && s.duration>0,searchable:false,compact:true){id in
+                        if let rate=Float(id){s.changeSpeed(rate)}
+                    }.fixedSize()
                 Button{s.seek(max(0,s.playbackTime-10))}label:{Image(systemName:"gobackward.10").font(.system(size:17))}.buttonStyle(.plain)
                 Button{s.togglePlayback()}label:{
                     Image(systemName:s.playing ? "pause.fill":"play.fill").font(.system(size:18,weight:.semibold)).foregroundStyle(.white).frame(width:44,height:44).background(actionColor,in:Circle())
@@ -3712,6 +3833,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             if CommandLine.arguments.contains("--test-notices-integration"){
                 testNotices(folder);return
             }
+            if CommandLine.arguments.contains("--test-loop-toggle"){testLoopToggle(folder);return}
             if CommandLine.arguments.contains("--test-rtl-editor"){
                 testRTLEditor(folder);return
             }
@@ -3918,7 +4040,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
     func testRTLEditor(_ folder:URL){
         func report(_ message:String){
             try? message.write(to:folder.appendingPathComponent("rtl-editor-test.txt"),atomically:true,encoding:.utf8)
-            NSApp.terminate(nil)
+            print(message);exit(message.hasPrefix("PASS") ? 0:1)
         }
         guard let m=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>m+1 else{report("FAIL no media");return}
         studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[m+1]))
@@ -3929,10 +4051,11 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         }
         DispatchQueue.main.asyncAfter(deadline:.now()+1.0){
             guard self.studio.duration>3 else{report("FAIL media duration");return}
-            let a=LiveSegment(id:"rtl",start:0.2,end:2,text:"فصل یک درباره مبناهای عددی و سیستم دودویی است.",language:"fa")
+            let a=LiveSegment(id:"rtl",start:0.2,end:2,text:String(repeating:"فصل یک درباره مبناهای عددی، سیستم دودویی و Verilog HDL است. این عبارت فارسی باید بدون بریدگی در کادر ویرایش نمایش داده شود. ",count:8),language:"fa")
             let b=LiveSegment(id:"ltr",start:2,end:3,text:"This is a test of English editing.",language:"en")
             self.studio.stem=folder.appendingPathComponent("rtl-test")
-            self.studio.completed=[a,b];self.studio.jobLanguage="fa"
+            self.studio.completed=[a,b];self.studio.jobLanguage="fa";self.studio.playbackCaptionVisible=false
+            self.studio.loopWhileEditing=true
             self.studio.editingID=a.id;self.studio.playSegment(a)
             DispatchQueue.main.asyncAfter(deadline:.now()+0.8){
                 guard let root=self.window.contentView,let editor=find(root),
@@ -3940,7 +4063,33 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
                       let style=editor.textStorage?.attribute(.paragraphStyle,at:0,effectiveRange:nil) as? NSParagraphStyle,
                       style.alignment == .right,style.baseWritingDirection == .rightToLeft,
                       self.window.firstResponder === editor else{report("FAIL Persian direction/focus");return}
+                func fits(_ e:SegmentNativeTextView)->Bool{
+                    guard let sc=e.enclosingScrollView as? SegmentEditorScrollView,let tc=e.textContainer,let lm=e.layoutManager else{return false}
+                    sc.layoutSubtreeIfNeeded();sc.synchronizeDocument()
+                    lm.ensureLayout(for:tc)
+                    let used=lm.usedRect(for:tc)
+                    let range=lm.glyphRange(for:tc)
+                    var lines=0
+                    var inside=true
+                    lm.enumerateLineFragments(forGlyphRange:range){_,rect,_,_,_ in
+                        lines+=1
+                        if rect.minX < -0.5 || rect.maxX > tc.containerSize.width+0.5 {inside=false}
+                    }
+                    let good=abs(e.frame.width-sc.contentView.bounds.width)<1 && abs(tc.containerSize.width-(e.frame.width-2*e.textContainerInset.width))<1 && used.maxX+e.textContainerInset.width<=e.frame.width+0.5 && inside && lines>2
+                    print("EDITOR GEOMETRY view=\(e.frame.width) clip=\(sc.contentView.bounds.width) container=\(tc.containerSize.width) glyphMax=\(used.maxX) lines=\(lines) valid=\(good)")
+                    return good
+                }
+                guard fits(editor) else{report("FAIL long Persian glyph clipping");return}
                 self.capture(folder.appendingPathComponent("editor-rtl-fa.png"))
+                self.window.setContentSize(NSSize(width:800,height:620))
+                self.window.contentView?.layoutSubtreeIfNeeded()
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                    guard let narrow=find(self.window.contentView!),fits(narrow) else{report("FAIL narrow Persian glyph clipping");return}
+                    self.capture(folder.appendingPathComponent("editor-rtl-narrow.png"))
+                    self.window.setContentSize(NSSize(width:1380,height:860))
+                    self.window.contentView?.layoutSubtreeIfNeeded()
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.4){
+                    guard let editor=find(self.window.contentView!),fits(editor) else{report("FAIL resized Persian glyph clipping");return}
                 editor.insertText(" آزمون",replacementRange:NSRange(location:(editor.string as NSString).length,length:0))
                 let edited=editor.string
                 guard self.studio.edits[a.id]==edited else{report("FAIL binding");return}
@@ -3950,14 +4099,50 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
                       let saved=try? JSONDecoder().decode(TranscriptProject.self,from:Data(contentsOf:project)),
                       saved.edits[a.id]==edited else{report("FAIL Escape/deselect/save");return}
                 self.studio.fa=false;self.studio.editingID=b.id;self.studio.playSegment(b)
-                DispatchQueue.main.asyncAfter(deadline:.now()+0.8){
-                    guard let root=self.window.contentView,let english=find(root),
+                DispatchQueue.main.asyncAfter(deadline:.now()+1.3){
+                    if let root=self.window.contentView,let e=find(root){
+                        print("ENGLISH EDITOR text=\(e.string.prefix(60)) alignment=\(String(describing:e.defaultParagraphStyle?.alignment.rawValue)) direction=\(String(describing:e.defaultParagraphStyle?.baseWritingDirection.rawValue))")
+                    }else{print("ENGLISH EDITOR not mounted")}
+                    guard let root=self.window.contentView,let english=find(root),english.string==b.text,
                           english.defaultParagraphStyle?.alignment == .left,english.defaultParagraphStyle?.baseWritingDirection == .leftToRight,
                           let style=english.textStorage?.attribute(.paragraphStyle,at:0,effectiveRange:nil) as? NSParagraphStyle,
                           style.alignment == .left,style.baseWritingDirection == .leftToRight else{report("FAIL English direction");return}
                     self.capture(folder.appendingPathComponent("editor-ltr-en.png"))
                     guard self.studio.finishEditing(),!self.studio.playing else{report("FAIL finish");return}
-                    report("PASS: native RTL/LTR paragraph alignment and direction, focus, typed edit binding, Escape deselect, saved edit, loop stop")
+                    report("PASS: long mixed RTL glyph layout at wide/narrow/wide sizes, native RTL/LTR direction, focus, typed edit binding, Escape deselect, saved edit, loop stop")
+                }
+                    }
+                }
+            }
+        }
+    }
+    func testLoopToggle(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("loop-toggle-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
+        guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
+        studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[i+1]))
+        let seg=LiveSegment(id:"loop-toggle",start:0.2,end:1.6,text:"این یک آزمایش تکرار صوت هنگام ویرایش است.",language:"fa")
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.8){
+            guard self.studio.duration>2 else{report("FAIL duration");return}
+            self.studio.completed=[seg];self.studio.editingID=seg.id;self.studio.loopWhileEditing=true
+            guard Studio.rateLabel(1.25)=="1.25×",Studio.playbackRates.count==6 else{report("FAIL speed labels");return}
+            self.studio.changeSpeed(1.25);self.studio.playSegment(seg)
+            DispatchQueue.main.asyncAfter(deadline:.now()+2.6){
+                guard self.studio.playing,self.studio.activeSegmentID==seg.id,self.studio.playbackSpeed==1.25 else{report("FAIL loop on or speed");return}
+                self.capture(folder.appendingPathComponent("loop-on.png"))
+                self.studio.loopWhileEditing=false
+                DispatchQueue.main.asyncAfter(deadline:.now()+2.0){
+                    guard !self.studio.playing,self.studio.editingID==seg.id,self.studio.activeSegmentID==nil,abs(self.studio.playbackTime-seg.end)<0.2 else{report("FAIL loop off boundary");return}
+                    self.capture(folder.appendingPathComponent("loop-off.png"))
+                    self.studio.playSegment(seg)
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.3){
+                        guard self.studio.playing,self.studio.activeSegmentID==seg.id else{report("FAIL replay");return}
+                        self.studio.loopWhileEditing=true
+                        self.studio.changeSpeed(2)
+                        DispatchQueue.main.asyncAfter(deadline:.now()+1.8){
+                            guard self.studio.playing,self.studio.activeSegmentID==seg.id,self.studio.playbackSpeed==2 else{report("FAIL loop reenabled");return}
+                            report("PASS: repeated segment, disable during playback stops at boundary without closing editor, replay, reenable, exact speed labels and rate changes")
+                        }
+                    }
                 }
             }
         }
@@ -4067,6 +4252,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             self.capture(folder.appendingPathComponent("enhancement-settings.png"))
             self.studio.openEnhancementPreview()
             func captureSheet(_ name:String){
+                if self.studio.publicationCapture && self.studio.visibleNotice != nil{report("FAIL publication capture: unresolved notice");return}
                 if let view=self.window.attachedSheet?.contentView?.superview{
                     view.layoutSubtreeIfNeeded();view.displayIfNeeded()
                     if let bitmap=view.bitmapImageRepForCachingDisplay(in:view.bounds){
@@ -4088,6 +4274,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
                 p.play("original");guard p.audition=="original" else{report("FAIL original playback");return}
                 p.play("enhanced");guard p.audition=="enhanced" else{report("FAIL enhanced playback");return}
                 p.stopAudio()
+                if self.studio.publicationCapture && self.studio.visibleNotice != nil{report("FAIL publication capture: unresolved notice");return}
                 if let view=self.window.attachedSheet?.contentView?.superview{
                     view.layoutSubtreeIfNeeded();view.displayIfNeeded()
                     if let bitmap=view.bitmapImageRepForCachingDisplay(in:view.bounds){
@@ -4439,6 +4626,9 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         }
     }
     func capture(_ url:URL){
+        if studio.publicationCapture{
+            guard studio.visibleNotice==nil else{fputs("Publication capture blocked: unresolved notice\n",stderr);exit(1)}
+        }
         guard let view=window.contentView?.superview else{return}
         view.layoutSubtreeIfNeeded();view.displayIfNeeded()
         guard let bitmap=view.bitmapImageRepForCachingDisplay(in:view.bounds) else{return}

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.8.1 — Transcript editor and playback patch
+
+- Synchronize native TextKit document and viewport widths, fix clipping of long Persian/mixed RTL text, and use the full card width for editing.
+- Redesign edit actions and transport controls with responsive compact layouts.
+- Toggle repeat while editing; disabling it stops at the current segment boundary without closing the editor. Preference is saved locally.
+- Reuse the native project choice popover for six playback speeds, including an exact 1.25× label.
+- Suppress transient success/info notices only in publication screenshot mode; normal notifications and errors remain unchanged.
+
 ## 2.8.0 — Neural audio enhancement and redesigned comparison
 
 - Optional DeepFilterNet 3 neural denoising and experimental Hybrid engine, with the original Native DSP retained.
