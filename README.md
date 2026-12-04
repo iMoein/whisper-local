@@ -30,6 +30,14 @@ Actual app views captured with local paths redacted for publication.
 
 ![Audio sample comparison](docs/screenshots/whisper-enhancement-fa.png)
 
+![Audio enhancement settings](docs/screenshots/whisper-enhancement-settings-fa-dark.png)
+
+[Light editor](docs/screenshots/whisper-editor-en-light.png) · [Light model library](docs/screenshots/whisper-models-en-light.png) · [Light A/B preview (Persian UI)](docs/screenshots/whisper-enhancement-comparison-fa-light.png) · [Collapsed playback transcript](docs/screenshots/whisper-caption-collapsed-fa-dark.png)
+
+[All updated screenshots](docs/screenshots/)
+
+If Whisper Local is useful, [star the project](https://github.com/iMoein/whisper-local), [share feedback or report issues](https://github.com/iMoein/whisper-local/issues/new), or [contribute to code and docs](https://github.com/iMoein/whisper-local/fork).
+
 ![Hardware monitoring](docs/screenshots/whisper-monitor-en.png)
 
 ## Features
@@ -85,6 +93,8 @@ Choose a model and let the app handle download, verification and preparation. So
 ## Optional audio enhancement
 
 Enable Audio enhancement in transcription settings. Choose gentle, balanced or strong noise reduction; optional clarity, volume normalization and click suppression are under More settings. Simple is the default. The native DSP pipeline is not DeepFilterNet and needs no external tools. Compare sample lets you choose 15, 30 or 60 seconds, listen to both versions and compare transcripts with the same model and language. The two samples share a single PCM decode. Full processing uses bounded chunks with padding and trimming to retain the original timeline. Enhanced projects use schema 2 to prevent older apps silently resuming without the saved pipeline; older projects still open normally. All audio stays on-device. Enhancement may degrade recognition; no general accuracy improvement is claimed.
+
+[Manual model download links and original weights](https://whisper.imoein.com/en/#models)
 
 ## Install (2.6.0 and later)
 

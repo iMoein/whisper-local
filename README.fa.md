@@ -32,6 +32,14 @@
 
 ![مقایسه نمونه صدا](docs/screenshots/whisper-enhancement-fa.png)
 
+![تنظیمات بهبود صدا](docs/screenshots/whisper-enhancement-settings-fa-dark.png)
+
+[نمای روشن استودیو](docs/screenshots/whisper-editor-fa-light.png) · [کتابخانه مدل‌ها در حالت روشن](docs/screenshots/whisper-models-fa-light.png) · [مقایسه صوت در حالت روشن](docs/screenshots/whisper-enhancement-comparison-fa-light.png) · [متن همگام بسته‌شده](docs/screenshots/whisper-caption-collapsed-fa-dark.png)
+
+[همه تصاویر جدید برنامه](docs/screenshots/)
+
+اگر برنامه برایتان مفید است در [GitHub](https://github.com/iMoein/whisper-local) ستاره بدهید، [بازخورد و پیشنهاد](https://github.com/iMoein/whisper-local/issues/new) ثبت کنید یا در [توسعه کد و مستندات](https://github.com/iMoein/whisper-local/fork) مشارکت کنید.
+
 ![مانیتورینگ سخت‌افزاری](docs/screenshots/whisper-monitor-fa.png)
 
 ## امکانات
@@ -87,6 +95,8 @@
 ## بهبود اختیاری صدا
 
 در تنظیمات پردازش، بهبود صدا را فعال کنید. شدت نویزگیری ملایم، متعادل یا قوی و گزینه‌های وضوح گفتار، تنظیم بلندی و حذف کلیک در دسترس‌اند. حالت پیش‌فرض صدای اصلی است. موتور استاندارد DSP بومی است و DeepFilterNet نیست. نمونه ۱۵، ۳۰ یا ۶۰ ثانیه‌ای را با مدل و زبان یکسان مقایسه کنید و هر دو صدا و متن را ببینید. فایل اصلی تغییر نمی‌کند. پردازش قطعه‌ای با حاشیه و برش، زمان‌بندی را حفظ می‌کند. پروژه بهبودیافته با Schema 2 ذخیره می‌شود تا نسخه قدیمی آن را بدون فیلتر ادامه ندهد؛ پروژه‌های قبلی قابل باز شدن هستند. بهبود دقت تضمین‌شده نیست.
+
+[لینک مستقیم دریافت دستی مدل‌ها و وزن‌های اصلی](https://whisper.imoein.com/#models)
 
 ## نصب برنامه (نسخه ۲٫۶٫۰ و جدیدتر)
 
