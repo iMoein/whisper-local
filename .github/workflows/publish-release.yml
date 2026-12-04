@@ -1,0 +1,77 @@
+name: Publish macOS release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing draft release tag (vX.Y.Z)
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: macos-release-${{ inputs.tag }}
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate release target
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$RELEASE_TAG" = "v$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Resources/Info.plist)"
+          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
+          test "$(uname -m)" = arm64
+          command -v cmake || brew install cmake
+      - name: Build and verify signed packages
+        run: |
+          bash Scripts/build.sh
+          (cd build && shasum -a 256 -c SHA256SUMS.txt)
+          'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-project-validation
+          bash Scripts/verify-runtime.sh 'build/Whisper Local.app'
+      - name: Smoke-test neural engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import math, random, struct, wave
+          random.seed(42)
+          with wave.open("build/release-smoke.wav","wb") as w:
+              w.setparams((1,2,48000,0,"NONE","not compressed"))
+              w.writeframes(b"".join(struct.pack("<h",int(3000*math.sin(2*math.pi*220*i/48000)+random.uniform(-800,800))) for i in range(48000*3)))
+          PY
+          runtime='build/Whisper Local.app/Contents/Resources/Engine/whisper-runtime'
+          "$runtime" test-enhanced-chunk build/release-smoke.wav 0 3 build/release-smoke-enhanced.wav '{"enabled":true,"engine":"deepfilter-v3-v1","profile":"balanced","denoise":true,"clarity":false,"normalize":false,"declick":false}'
+          python3 - <<'PY'
+          import wave
+          with wave.open("build/release-smoke-enhanced.wav","rb") as w:
+              assert (w.getframerate(),w.getnchannels(),w.getnframes())==(16000,1,48000)
+          print("PASS neural inference and exact frame count")
+          PY
+      - name: Upload and verify draft assets before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
+          version="${RELEASE_TAG#v}"
+          cd build
+          dmg="Whisper-Local-$version-macOS-arm64.dmg"
+          zip="Whisper-Local-$version-macOS-arm64.zip"
+          gh release upload "$RELEASE_TAG" "$dmg" "$zip" SHA256SUMS.txt --clobber
+          gh release view "$RELEASE_TAG" --json assets > uploaded-assets.json
+          python3 - "$dmg" "$zip" <<'PY'
+          import json, os, sys
+          assets={a["name"]:a for a in json.load(open("uploaded-assets.json"))["assets"]}
+          for name in [*sys.argv[1:],"SHA256SUMS.txt"]:
+              assert assets[name]["size"]==os.path.getsize(name),name
+              assert assets[name]["state"]=="uploaded",name
+          print("PASS all release assets uploaded")
+          PY
+          gh release edit "$RELEASE_TAG" --draft=false --latest
+          gh release view "$RELEASE_TAG" --json tagName,isDraft,isPrerelease,publishedAt,url,assets
