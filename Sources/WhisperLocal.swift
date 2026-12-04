@@ -204,6 +204,83 @@ enum TranscriptReview {
         }
     }
 }
+// Review time is the union of committed speech intervals, never the number of
+// records or the whole file duration. Pending overlap takes precedence.
+enum ReviewTimeState:Int,CaseIterable{
+    case excluded,approved,edited,pending
+    var reviewed:Bool{self == .excluded || self == .approved}
+}
+struct ReviewTimeSpan:Equatable{
+    let start:Double
+    var end:Double
+    let state:ReviewTimeState
+}
+struct ReviewTimeline{
+    let segments:[LiveSegment]
+    let spans:[ReviewTimeSpan]
+    let editedSeconds:Double
+    let reviewedSeconds:Double
+    let readySeconds:Double
+    let end:Double
+    let start:Double
+    var remainingSeconds:Double{max(0,readySeconds-reviewedSeconds)}
+    var fraction:Double{readySeconds>0 ? min(1,reviewedSeconds/readySeconds):0}
+    var firstPending:LiveSegment?{segments.first{!resolved.contains($0.id)}}
+    private let resolved:Set<String>
+    let editedIDs:Set<String>
+    let excludedIDs:Set<String>
+    let approvedIDs:Set<String>
+    init(_ input:[LiveSegment],edited:Set<String>,approved:Set<String>,excluded:Set<String>,duration:Double,start:Double){
+        let valid=input.filter{$0.start.isFinite && $0.end.isFinite && $0.end>$0.start && $0.end>0}.sorted{
+            $0.start==$1.start ? $0.end<$1.end:$0.start<$1.start
+        }
+        let last=valid.map(\.end).max() ?? 0
+        self.end=max(last,duration.isFinite ? duration:0,0)
+        self.start=max(0,min(self.end,start.isFinite ? start:0))
+        self.segments=valid
+        self.editedIDs=edited;self.excludedIDs=excluded;self.approvedIDs=approved
+        self.resolved=approved.union(excluded)
+        struct Event{let time:Double;let state:ReviewTimeState;let delta:Int;let edited:Bool}
+        var events:[Event]=[]
+        for seg in valid{
+            let state:ReviewTimeState=excluded.contains(seg.id) ? .excluded:approved.contains(seg.id) ? .approved:edited.contains(seg.id) ? .edited:.pending
+            let changed=edited.contains(seg.id) && !excluded.contains(seg.id)
+            let a=max(0,seg.start),b=seg.end
+            events.append(Event(time:a,state:state,delta:1,edited:changed))
+            events.append(Event(time:b,state:state,delta:-1,edited:changed))
+        }
+        events.sort{$0.time<$1.time}
+        var counts=Array(repeating:0,count:4),editCount=0,previous=events.first?.time ?? 0
+        var spans:[ReviewTimeSpan]=[],ready=0.0,reviewed=0.0,changed=0.0
+        for event in events{
+            let elapsed=event.time-previous
+            if elapsed>0,let state=ReviewTimeState.allCases.reversed().first(where:{counts[$0.rawValue]>0}){
+                ready+=elapsed;if state.reviewed{reviewed+=elapsed};if editCount>0{changed+=elapsed}
+                if let tail=spans.last,tail.state==state,tail.end==previous{spans[spans.count-1].end=event.time}
+                else{spans.append(ReviewTimeSpan(start:previous,end:event.time,state:state))}
+            }
+            counts[event.state.rawValue]+=event.delta
+            if event.edited{editCount+=event.delta}
+            previous=event.time
+        }
+        self.spans=spans;self.readySeconds=ready;self.reviewedSeconds=reviewed;self.editedSeconds=changed
+    }
+    func state(_ seg:LiveSegment)->ReviewTimeState{
+        excludedIDs.contains(seg.id) ? .excluded:approvedIDs.contains(seg.id) ? .approved:editedIDs.contains(seg.id) ? .edited:.pending
+    }
+    func nextPending(after time:Double)->LiveSegment?{
+        segments.first{$0.start>time+0.001 && !resolved.contains($0.id)} ?? firstPending
+    }
+    func target(at time:Double)->LiveSegment?{
+        guard time.isFinite else{return nil}
+        if let hit=segments.last(where:{$0.start<=time && time<$0.end}){return hit}
+        // Silence or yet-unprocessed area: reveal the nearest committed record.
+        return segments.min{a,b in
+            max(a.start-time,time-a.end,0)<max(b.start-time,time-b.end,0)
+        }
+    }
+    func time(at fraction:Double)->Double{max(0,min(1,fraction.isFinite ? fraction:0))*end}
+}
 enum TranscriptExport {
     static func text(_ seg:LiveSegment,_ edits:[String:String])->String{edits[seg.id] ?? seg.text}
     static func clean(_ segments:[LiveSegment],_ edits:[String:String])->String{
@@ -274,7 +351,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.8.2"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.8.3"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -467,6 +544,17 @@ final class Studio: ObservableObject {
                 .approved:included.filter{approvedIDs.contains($0.id)}.count,
                 .edited:included.filter{edits[$0.id] != nil}.count,
                 .excluded:completed.filter{excludedIDs.contains($0.id)}.count]
+    }
+    var reviewTimeline:ReviewTimeline{
+        ReviewTimeline(completed,edited:Set(edits.keys),approved:approvedIDs,excluded:excludedIDs,duration:duration,start:jobStart)
+    }
+    @discardableResult func navigateReview(_ seg:LiveSegment,seekToStart:Bool=true)->Bool{
+        guard completed.contains(where:{$0.id==seg.id}) else{return false}
+        if editingID != nil && !finishEditing(){return false}
+        reviewQuery="";reviewModeContinuous=false
+        reviewFilterSelection=excludedIDs.contains(seg.id) ? .excluded:.all
+        if seekToStart{seek(seg.start)}
+        return true
     }
     @discardableResult func selectReviewStatus(_ value:ReviewFilter)->Bool{
         if editingID != nil && !finishEditing(){return false}
@@ -2758,6 +2846,131 @@ struct StudioView:View {
             reviewChip(.excluded,t("حذف‌شده","Excluded"),"trash",.red,count:counts[.excluded] ?? 0)
         }
     }
+    @State private var reviewProgressOverride:Bool?
+    @State private var reviewHoverTime:Double?
+    func reviewTimeColor(_ state:ReviewTimeState)->Color{
+        switch state{case .approved:return .green;case .excluded:return .red;case .edited:return .orange;case .pending:return Color.secondary.opacity(0.55)}
+    }
+    func reviewTimeName(_ state:ReviewTimeState)->String{
+        switch state{case .approved:return t("تاییدشده","Approved");case .excluded:return t("حذف‌شده","Excluded");case .edited:return t("ویرایش‌شده، نیازمند تایید","Edited, needs approval");case .pending:return t("نیازمند بازبینی","Needs review")}
+    }
+    func reviewClock(_ seconds:Double)->String{localizedDigits(Studio.clock(seconds))}
+    func reviewNavigate(_ seg:LiveSegment?,seekToStart:Bool=true){
+        guard let seg=seg,s.navigateReview(seg,seekToStart:seekToStart) else{return}
+        followLive=false;followPlayback=false;jumpID=seg.id;jumpToken=UUID()
+    }
+    func reviewMetric(_ label:String,_ seconds:Double,_ color:Color)->some View{
+        VStack(alignment:.leading,spacing:2){
+            Text(label).font(uiFont(10)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.75)
+            Text(reviewClock(seconds)).font(uiFont(13,.semibold).monospacedDigit()).foregroundStyle(color)
+                .environment(\.layoutDirection,.leftToRight)
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+    func reviewJumpButton(_ title:String,_ symbol:String,_ target:LiveSegment?,seekToStart:Bool=true)->some View{
+        Button{reviewNavigate(target,seekToStart:seekToStart)}label:{
+            Image(systemName:symbol).font(.system(size:12,weight:.medium))
+                .foregroundStyle(target == nil ? Color.secondary:accent)
+                .frame(width:30,height:27).background(raised,in:RoundedRectangle(cornerRadius:7))
+                .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(outline))
+        }.buttonStyle(.plain).disabled(target==nil).help(title).accessibilityLabel(title)
+    }
+    func reviewTrack(_ timeline:ReviewTimeline,_ current:Double)->some View{
+        GeometryReader{geo in
+            let scale=geo.size.width/max(0.001,timeline.end)
+            ZStack(alignment:.topLeading){
+                RoundedRectangle(cornerRadius:4).fill(Color.secondary.opacity(0.12)).frame(height:10).offset(y:5)
+                Canvas{ctx,size in
+                    for span in timeline.spans{
+                        let x=CGFloat(span.start)*scale,w=max(0,CGFloat(span.end-span.start)*scale)
+                        ctx.fill(Path(CGRect(x:x,y:5,width:w,height:10)),with:.color(reviewTimeColor(span.state)))
+                    }
+                }.clipShape(Rectangle())
+                let marker=max(0,min(geo.size.width,CGFloat(current)*scale))
+                Rectangle().fill(accent).frame(width:2,height:20).offset(x:max(0,min(geo.size.width-2,marker-1)))
+                if let hover=reviewHoverTime{
+                    Rectangle().fill(Color.primary.opacity(0.65)).frame(width:1,height:20).offset(x:max(0,min(geo.size.width-1,CGFloat(hover)*scale)))
+                }
+            }.contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance:0).onEnded{v in reviewNavigate(timeline.target(at:timeline.time(at:Double(v.location.x/max(1,geo.size.width)))))})
+                .onContinuousHover{phase in
+                    switch phase{
+                    case .active(let point):reviewHoverTime=timeline.time(at:Double(point.x/max(1,geo.size.width)))
+                    case .ended:reviewHoverTime=nil
+                    }
+                }
+        }.frame(height:20).environment(\.layoutDirection,.leftToRight)
+            .accessibilityLabel(t("خط زمانی بازبینی","Review timeline"))
+            .accessibilityValue(localizedDigits(String(Int(timeline.fraction*100)))+"%")
+            .accessibilityHint(t("برای پیمایش روی خط زمانی کلیک کنید.","Click the timeline to navigate."))
+    }
+    func reviewProgress(_ width:CGFloat)->some View{
+        let timeline=s.reviewTimeline
+        let current=s.completed.first(where:{$0.id==s.editingID})?.start ?? s.playbackTime
+        let hover=reviewHoverTime.flatMap{timeline.target(at:$0)}
+        let expanded=reviewProgressOverride ?? (width>=650)
+        return VStack(alignment:.leading,spacing:6){
+            HStack(spacing:6){
+                Button{withAnimation(.easeInOut(duration:0.15)){reviewProgressOverride = !expanded}}label:{
+                    HStack(spacing:5){
+                        Image(systemName:"chart.bar.xaxis")
+                        Text(t("پیشرفت بازبینی","Review progress")).font(uiFont(11,.semibold)).lineLimit(1)
+                        Image(systemName:expanded ? "chevron.up":"chevron.down").font(.system(size:9,weight:.semibold))
+                    }.foregroundStyle(accent)
+                }.buttonStyle(.plain)
+                Text(localizedDigits(String(Int(timeline.fraction*100)))+"%").font(uiFont(12,.semibold).monospacedDigit())
+                    .foregroundStyle(timeline.fraction==1 ? Color.green:accent)
+                    .help(t("نسبت زمان بازبینی‌شده به متن آماده","Reviewed time divided by committed speech time"))
+                Spacer(minLength:0)
+                reviewJumpButton(t("اولین بخش بررسی‌نشده","First unreviewed segment"),"backward.end",timeline.firstPending)
+                reviewJumpButton(t("بخش بعدی بررسی‌نشده","Next unreviewed segment"),"forward.end",timeline.nextPending(after:current))
+                reviewJumpButton(t("موقعیت فعلی پخش","Current playback position"),"scope",timeline.target(at:s.playbackTime),seekToStart:false)
+            }
+            if expanded{
+                let metrics=width>=650 ? 4:2
+                LazyVGrid(columns:Array(repeating:GridItem(.flexible(minimum:0),spacing:8),count:metrics),alignment:.leading,spacing:5){
+                    reviewMetric(t("بازبینی‌شده","Reviewed"),timeline.reviewedSeconds,.green)
+                    reviewMetric(t("باقی از متن آماده","Ready to review"),timeline.remainingSeconds,.primary)
+                    reviewMetric(t("ویرایش‌شده","Edited"),timeline.editedSeconds,.orange)
+                    reviewMetric(t("کل متن آماده","Committed speech"),timeline.readySeconds,.secondary)
+                }
+                reviewTrack(timeline,current)
+                HStack(spacing:5){
+                    if let seg=hover{
+                        Text(reviewClock(seg.start)+" – "+reviewClock(seg.end)).font(uiFont(10).monospacedDigit()).environment(\.layoutDirection,.leftToRight)
+                        Text(reviewTimeName(timeline.state(seg))).foregroundStyle(reviewTimeColor(timeline.state(seg)))
+                        Text(s.segmentText(seg)).lineLimit(1).foregroundStyle(.secondary)
+                    }else{
+                        Text(t("موقعیت","Position")+" "+reviewClock(current)).monospacedDigit()
+                        Spacer(minLength:2)
+                        Text(t("مدت فایل","File")+" "+reviewClock(timeline.end)).monospacedDigit()
+                    }
+                }.font(uiFont(10)).foregroundStyle(.secondary).frame(height:15).lineLimit(1)
+                if width>=650{
+                    HStack(spacing:9){
+                        ForEach(ReviewTimeState.allCases,id:\.rawValue){state in
+                            HStack(spacing:4){Circle().fill(reviewTimeColor(state)).frame(width:6,height:6);Text(reviewTimeName(state)).lineLimit(1)}
+                        }
+                        Spacer(minLength:0)
+                    }.font(uiFont(9)).foregroundStyle(.secondary)
+                }
+                Text(t("صوت تبدیل‌نشده: ","Audio not transcribed: ")+reviewClock(s.remainingAudio)+t(" · درصد فقط از گفتار قطعی، بدون سکوت."," · Percentage excludes silence and untranscribed audio."))
+                    .font(uiFont(10)).foregroundStyle(.secondary).lineLimit(2)
+            }else{
+                reviewTrack(timeline,current)
+                HStack(spacing:5){
+                    if let seg=hover{
+                        Text(reviewClock(seg.start)+" – "+reviewClock(seg.end)).monospacedDigit()
+                        Text(reviewTimeName(timeline.state(seg))).foregroundStyle(reviewTimeColor(timeline.state(seg)))
+                    }else{
+                        Text(t("بازبینی","Reviewed")+" "+reviewClock(timeline.reviewedSeconds))
+                        Spacer(minLength:2)
+                        Text(t("باقی","Left")+" "+reviewClock(timeline.remainingSeconds))
+                    }
+                }.font(uiFont(10)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.75)
+            }
+        }.padding(9).background(base,in:RoundedRectangle(cornerRadius:9))
+            .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(outline))
+    }
     var modeSelector:some View{
         HStack(spacing:3){
             modeButton(t("بخش‌بندی‌شده","Segments"),false,"list.bullet")
@@ -2792,6 +3005,7 @@ struct StudioView:View {
             }
             if s.segmentCount>0{
                 reviewChips(width)
+                if !s.completed.isEmpty{reviewProgress(width)}
                 HStack(spacing:7){
                     transcriptSearch
                     if width<500 && (reviewFilter != .all || !search.isEmpty){
@@ -3873,7 +4087,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         window.toolbar=nil;installMenu();installBrand()
         toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
         window.center()
-        if studio.captureMode && CommandLine.arguments.contains("--test-continuous-reader"){
+        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui")){
             window.orderBack(nil);window.contentView?.layoutSubtreeIfNeeded()
         }else{window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true);window.makeFirstResponder(host)}
         if !studio.captureMode{
@@ -3944,6 +4158,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             if CommandLine.arguments.contains("--test-workflow-integration"){
                 testWorkflow(folder);return
             }
+            if CommandLine.arguments.contains("--test-review-progress-ui"){testReviewProgressUI(folder);return}
             if CommandLine.arguments.contains("--test-continuous-reader"){testContinuousReader(folder);return}
             if CommandLine.arguments.contains("--test-review-integration"){
                 testReview(folder);return
@@ -4522,6 +4737,38 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             }
         }
     }
+    func testReviewProgressUI(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("review-progress-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
+        studio.fa=true;studio.page = .transcript;studio.jobLanguage="fa";studio.playbackCaptionVisible=false
+        studio.duration=3600;studio.jobStart=60;studio.processed=1800
+        let a=LiveSegment(id:"review-a",start:60,end:180,text:"این بخش بازبینی و تایید شده است.",language:"fa")
+        let b=LiveSegment(id:"review-b",start:180,end:300,text:"این بخش ویرایش شده و هنوز تایید نشده است.",language:"fa")
+        let c=LiveSegment(id:"review-c",start:360,end:480,text:"این بخش از متن نهایی حذف شده است.",language:"fa")
+        let d=LiveSegment(id:"review-d",start:600,end:900,text:"این بخش نیازمند بازبینی است.",language:"fa")
+        studio.completed=[a,b,c,d];studio.approvedIDs=[a.id];studio.edits=[b.id:"این متن اصلاح شده است."];studio.excludedIDs=[c.id]
+        let t=studio.reviewTimeline
+        guard t.readySeconds==660,t.reviewedSeconds==240,t.editedSeconds==120,t.remainingSeconds==420,t.firstPending?.id==b.id,t.nextPending(after:180)?.id==d.id,t.target(at:400)?.id==c.id else{report("FAIL progress metrics");return}
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.7){
+            self.capture(folder.appendingPathComponent("review-progress-fa.png"))
+            self.studio.reviewQuery="ignored";self.studio.reviewModeContinuous=true
+            guard self.studio.navigateReview(c),self.studio.reviewFilterSelection == .excluded,!self.studio.reviewModeContinuous,self.studio.reviewQuery.isEmpty,self.studio.reviewMatchingSegments.map(\.id)==[c.id] else{report("FAIL excluded navigation");return}
+            guard self.studio.navigateReview(b),self.studio.reviewFilterSelection == .all else{report("FAIL pending navigation");return}
+            self.studio.approvedIDs.insert(b.id)
+            guard self.studio.reviewTimeline.reviewedSeconds==360,self.studio.reviewTimeline.remainingSeconds==300 else{report("FAIL live approval");return}
+            self.studio.approvedIDs.remove(b.id)
+            self.studio.excludedIDs.remove(c.id)
+            guard self.studio.reviewTimeline.reviewedSeconds==120 else{report("FAIL restored review");return}
+            self.studio.fa=false;self.window.setContentSize(NSSize(width:800,height:620))
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
+                self.capture(folder.appendingPathComponent("review-progress-en-narrow.png"))
+                self.window.setContentSize(NSSize(width:1380,height:860))
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                    self.capture(folder.appendingPathComponent("review-progress-en.png"))
+                    report("PASS: review metrics, status changes, excluded/pending navigation, filter reset, FA/EN and compact UI")
+                }
+            }
+        }
+    }
     func testReviewToolbar(_ folder:URL){
         func report(_ value:String){try? value.write(to:folder.appendingPathComponent("review-toolbar-test.txt"),atomically:true,encoding:.utf8);NSApp.terminate(nil)}
         guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
@@ -4888,6 +5135,21 @@ if CommandLine.arguments.contains("--test-model-folders"){
     try? fm.removeItem(at:base)
     exit(0)
 }
+if CommandLine.arguments.contains("--test-review-progress"){
+    func segment(_ id:String,_ a:Double,_ b:Double)->LiveSegment{LiveSegment(id:id,start:a,end:b,text:id,language:"fa")}
+    let a=segment("a",10,30),b=segment("b",20,40),c=segment("c",50,60),d=segment("d",60,70)
+    let t=ReviewTimeline([d,b,a,c,segment("bad",.nan,4)],edited:["a","b","c"],approved:["a"],excluded:["c"],duration:100,start:10)
+    precondition(t.readySeconds==50 && t.reviewedSeconds==20 && t.remainingSeconds==30 && t.editedSeconds==30)
+    precondition(t.firstPending?.id=="b" && t.nextPending(after:20)?.id=="d" && t.nextPending(after:70)?.id=="b")
+    precondition(t.target(at:55)?.id=="c" && t.target(at:99)?.id=="d" && t.target(at:0)?.id=="a")
+    precondition(t.time(at:0.5)==50 && t.time(at:2)==100 && t.time(at:-1)==0)
+    precondition(t.spans.map(\.state)==[.approved,.edited,.excluded,.pending])
+    let all=ReviewTimeline([a,b,c,d],edited:[],approved:["a","b","d"],excluded:["c"],duration:100,start:10)
+    precondition(all.fraction==1 && all.remainingSeconds==0 && all.firstPending==nil)
+    let empty=ReviewTimeline([],edited:[],approved:[],excluded:[],duration:100,start:0)
+    precondition(empty.fraction==0 && empty.target(at:50)==nil)
+    print("PASS review timeline: union, overlapping pending priority, excluded, edited, gaps, full/empty, clamping, first/next navigation");exit(0)
+}
 if CommandLine.arguments.contains("--test-editor-direction"){
     precondition(SegmentWritingDirection.isRTL("fa",""))
     precondition(SegmentWritingDirection.isRTL("auto","۱۲۳ متن فارسی"))
@@ -4993,5 +5255,5 @@ if CommandLine.arguments.contains("--test-timecode"){
 let app=NSApplication.shared
 let delegate=AppDelegate()
 app.delegate=delegate
-app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && CommandLine.arguments.contains("--test-continuous-reader") ? .accessory:.regular)
+app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui")) ? .accessory:.regular)
 app.run()

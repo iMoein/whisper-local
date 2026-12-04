@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.8.3 — Review progress timeline
+
+- Show reviewed, remaining committed speech, edited and total speech durations, and a live review percentage.
+- Add a collapsible, clickable full-audio timeline with status colors, current position, hover details and first/next unreviewed navigation.
+- Count overlapping committed intervals once, distinguish editing from approval, count excluded speech as reviewed, and omit silence/untranscribed time from the percentage.
+- Preserve project format and existing review state.
+
 ## 2.8.2 — Continuous transcript direction fix
 
 - Replace long selectable SwiftUI text with a native, read-only TextKit transcript reader with explicit RTL/LTR paragraphs.

@@ -35,6 +35,7 @@ jobs:
           (cd build && shasum -a 256 -c SHA256SUMS.txt)
           'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-project-validation
           'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-editor-direction
+          'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-review-progress
           bash Scripts/verify-runtime.sh 'build/Whisper Local.app'
       - name: Smoke-test neural engine
         shell: bash
