@@ -1,15 +1,28 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>WhisperLocal</string>
-<key>CFBundleIdentifier</key><string>local.whisper.transcription</string>
-<key>CFBundleName</key><string>Whisper Local</string>
-<key>CFBundleDisplayName</key><string>Whisper Local</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>2.5.2</string>
-<key>CFBundleVersion</key><string>19</string>
-<key>CFBundleIconFile</key><string>Whisper.icns</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
-<key>NSHighResolutionCapable</key><true/>
-<key>NSHumanReadableCopyright</key><string>Copyright 2026 imoein.com</string>
-</dict></plist>
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>Whisper Local</string>
+	<key>CFBundleExecutable</key>
+	<string>WhisperLocal</string>
+	<key>CFBundleIconFile</key>
+	<string>Whisper.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.whisper.transcription</string>
+	<key>CFBundleName</key>
+	<string>Whisper Local</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>2.6.0</string>
+	<key>CFBundleVersion</key>
+	<string>23</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright 2026 imoein.com</string>
+</dict>
+</plist>

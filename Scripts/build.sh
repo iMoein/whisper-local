@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
-VERSION=2.5.2
+VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Resources/Info.plist)
 BUILD="$ROOT/build"
 APP="$BUILD/Whisper Local.app"
 mkdir -p "$BUILD" "$APP/Contents/MacOS" "$APP/Contents/Resources/Engine"
@@ -25,7 +25,10 @@ cmake -S "$UP" -B "$BUILD/engine" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITE
 cmake --build "$BUILD/engine" --config Release --target whisper-worker -j 2
 cp "$BUILD/engine/bin/whisper-worker" "$APP/Contents/Resources/Engine/whisper-worker"
 swiftc -swift-version 5 -target arm64-apple-macos14.0 Sources/WhisperLocal.swift -o "$APP/Contents/MacOS/WhisperLocal"
-cp Sources/transcribe.py Sources/download_model.py "$APP/Contents/Resources/"
+swiftc -swift-version 5 -target arm64-apple-macos14.0 -O Sources/Runtime.swift -o "$APP/Contents/Resources/Engine/whisper-runtime"
+# Remove obsolete runtime scripts from an incremental build.
+rm -f "$APP/Contents/Resources/transcribe.py" "$APP/Contents/Resources/download_model.py"
+"$APP/Contents/Resources/Engine/whisper-runtime" self-test
 mkdir -p "$APP/Contents/Resources/Fonts" "$BUILD/fonts"
 for weight in Regular Medium SemiBold; do
   f=Vazirmatn-$weight.ttf
@@ -39,9 +42,11 @@ iconutil -c icns "$BUILD/Whisper.iconset" -o "$APP/Contents/Resources/Whisper.ic
 cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
 cp NOTICE "$APP/Contents/Resources/NOTICE.txt"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+codesign --force --sign - "$APP/Contents/Resources/Engine/whisper-runtime"
 codesign --force --sign - "$APP/Contents/Resources/Engine/whisper-worker"
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
+bash Scripts/verify-runtime.sh "$APP"
 mkdir -p "$BUILD/dmg"
 ditto "$APP" "$BUILD/dmg/Whisper Local.app"
 ln -sfn /Applications "$BUILD/dmg/Applications"

@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.6.0 — Self-contained native runtime
+- Replace Python transcription and downloader orchestration with bundled Swift runtime, AVFoundation PCM decoding, and CryptoKit SHA-256 verification.
+- Preserve 60-second committed chunks, resume, raw outputs, editor and waveform. No manual runtime installation.
+- Validate native WAV/MP3/M4A/MP4 processing, real resumed model transfer and dependency linkage. Clean-mac acceptance test remains open; FFmpeg-only formats are not guaranteed.
+
+## 2.5.5 — Native transcript editing direction
+- Explicit right-to-left Persian paragraph direction and right alignment independent of interface language; native left-to-right editing for English.
+- Deselect via X or Escape, preserving saved edits and stopping segment playback.
+
+## 2.5.4 — Project compatibility
+- Recover bounded duration discrepancies in legacy projects without altering timestamps or transcript edits; retain strict validation for malformed projects.
+- Prevent AVFoundation duration updates from overwriting the authoritative transcription timeline.
+- Report specific validation errors rather than generic format errors.
+
+## 2.5.3 — Review workflow
+- Loop segment playback while editing; bounded three-second seek and pause/resume.
+- Reversible exclusions, persisted action anchors and jump navigation.
+- User-selected project and export destinations with repeated atomic saves and Save As; preserve raw files.
+
 ## 2.5.2 — Startup focus
 - Prevent automatic selection of the masked start-time field on launch or navigation; preserve intentional focus and masked entry.
 

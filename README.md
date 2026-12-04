@@ -2,15 +2,15 @@
 
 **Open-source, private transcription studio for Apple Silicon macOS.** Developed at [imoein.com](https://imoein.com).
 
-[Development roadmap](ROADMAP.md) · [Track planned work](https://github.com/iMoein/whisper-local/issues)
-
 [فارسی](README.fa.md) · [Website](https://whisper.imoein.com) · [Releases](https://github.com/iMoein/whisper-local/releases) · [Issues](https://github.com/iMoein/whisper-local/issues)
 
 Whisper Local converts audio and video speech to timestamped text on your Mac without a cloud transcription service. It has a bilingual, native SwiftUI interface with Persian RTL and English LTR layouts, and uses the Metal-accelerated whisper.cpp engine.
 
-## Version 2.5.2
+## Version 2.6.0 — Self-contained installation
 
 Whisper Local is publicly distributed through GitHub Releases. Feedback and bug reports are welcome through [Issues](https://github.com/iMoein/whisper-local/issues).
+
+[Development roadmap](ROADMAP.md) · [Self-contained issue #1](https://github.com/iMoein/whisper-local/issues/1)
 
 ## Screenshots
 
@@ -54,6 +54,12 @@ Click a transcript segment or its play button to play its original time range; p
 
 Mark each committed segment as approved independently of editing. Edited and approved states are saved in the project; a subsequent edit invalidates approval. Filter by review status and track review counts. During full-file playback, the current segment is highlighted, an optional synchronized caption displays its text, and the transcript can follow audio automatically. Synchronization is segment-level, not word-level. Save status is displayed near the project title; errors remain dismissible with a retry option for failed project saves. The masked start-time field no longer steals focus on launch.
 
+## Review workflow and saving (2.5.3–2.5.5)
+
+While editing a committed segment, its audio loops until Finish editing saves successfully. Pause/resume and ±3-second controls stay inside that segment. The trash control excludes a committed segment from the review list, continuous text, copy and edited TXT/SRT exports without changing the source or raw transcript. Use the Excluded filter to restore it. The Jump menu navigates to first/last segment, latest edit/approval or first unreviewed segment; explicit jumps clear filters and suspend automatic scrolling. For legacy projects without action anchors, the last matching segment is used.
+
+First manual project save and first export of each format offer a destination. Subsequent saves overwrite the same selected file atomically; Save As chooses a new destination. Project and export paths are retained in project metadata. The original automatic checkpoint/raw files are preserved, and restart creates a new project. The native runtime in 2.6.0 removes external runtime installation.
+
 ## Software updates
 
 From 2.4.0 onward, Whisper Local checks GitHub Releases at launch and every six hours while running (optional). Use Settings → Software update or the Whisper Local menu to check manually. A new stable release displays an in-app notification, release notes, and the official DMG download link; SHA-256 checksums are linked when available. Download in the browser, verify the checksum, save your work, quit the app and replace the old app. No silent download or installation is performed. Models and project files remain separate. Only public release metadata is requested; no audio or transcript is sent.
@@ -68,32 +74,27 @@ From 2.4.0 onward, Whisper Local checks GitHub Releases at launch and every six 
 
 Model downloads come directly from the [upstream GGML model repository](https://huggingface.co/ggerganov/whisper.cpp). Audio is processed locally, even when no internet connection is available. Model selection checks file size; models downloaded through the app also receive SHA-256 verification before being installed. A partial download is not treated as installed.
 
-## Install
+## Install (2.6.0 and later)
 
 1. Download the Apple Silicon DMG from [Releases](https://github.com/iMoein/whisper-local/releases), verify the provided checksum, and drag the app into Applications.
-2. Install Python 3 and FFmpeg (including ffprobe), for example using Homebrew:
-
-   ```sh
-   brew install python ffmpeg
-   ```
-
-3. Open Whisper Local. Choose a model, click **Download model**, and wait until it is ready. Alternatively select a folder containing a compatible GGML model. Do not have two downloaders write into the same model folder simultaneously.
+2. Open Whisper Local. The bundled native Swift runtime and whisper.cpp engine require no Python, FFmpeg, Homebrew or developer tools on the user's Mac.
+3. Choose and download a model in the app, or select an existing compatible GGML model directory. Model downloads require internet; transcription is offline.
 4. Choose a media file, speech language, optional starting time and output folder, then start transcription.
 
 Apple Silicon only; the deployment target is macOS 14.0, but older target OS versions have not been independently tested. The installer is ad-hoc signed, **not Developer ID signed or notarized**. macOS Gatekeeper may require explicit approval in Privacy & Security. Only approve builds you trust; do not disable Gatekeeper globally.
 
-Large V3 may be impractical on 8 GB Macs. Download size is not runtime memory usage. Transcription accuracy varies by language, model, sound quality and domain vocabulary. Automatic detection is performed on independent chunks. ETA is an estimate based on completed audio throughput and becomes available after sufficient audio has been processed. The player supports media formats available to AVFoundation; FFmpeg may transcribe additional formats. Check results against the original audio. Stop preserves completed chunks; use Resume transcription rather than Start from beginning to continue a saved job.
+Large V3 may be impractical on 8 GB Macs. Download size is not runtime memory usage. Transcription accuracy varies by language, model, sound quality and domain vocabulary. Automatic detection is performed on independent chunks. ETA is an estimate based on completed audio throughput and becomes available after sufficient audio has been processed. Transcription, waveform and playback now use macOS AVFoundation. WAV, MP3, AAC/M4A and MP4 with supported audio were tested locally. MOV and other AVFoundation-supported media are candidates; FFmpeg-only codecs/containers are not guaranteed and may need conversion. Clean installation on a separate Mac and macOS 14 has not yet been independently verified. Check results against the original audio. Stop preserves completed chunks; use Resume transcription rather than Start from beginning to continue a saved job.
 
 ## Build from source
 
-On Apple Silicon, install Xcode/Command Line Tools, CMake, Python 3 and FFmpeg. Run:
+For development/builds only, install Xcode/Command Line Tools and CMake on Apple Silicon. Run:
 
 ```sh
-brew install cmake python ffmpeg
+brew install cmake
 bash Scripts/build.sh
 ```
 
-The build script fetches whisper.cpp 1.7.6 and Vazirmatn 33.003 from their upstream repositories, builds the native worker with Metal and creates the app, DMG, ZIP and SHA-256 checksums in `build/`.
+The build script compiles the bundled native runtime, fetches whisper.cpp 1.7.6 and Vazirmatn 33.003 from their upstream repositories, builds the native worker with Metal and creates the app, DMG, ZIP and SHA-256 checksums in `build/`.
 
 ## Privacy & licensing
 
