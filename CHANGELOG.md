@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.8.5 — Pause on editor click
+
+- Pause playback when clicking within an active segment text editor, then resume at the paused position with the segment play button.
+- Add a persistent, optional pause-on-click control next to loop-while-editing. Automatic focus and text redraws never pause playback.
+- Preserve the selected text, segment boundary and editing session; no project format changes.
+
 ## 2.8.4 — Focused review workspace
 
 - Collapse completed transcription metrics into a small header control, with one-click restore. Active and failed processing always remain visible.

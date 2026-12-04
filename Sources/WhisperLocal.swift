@@ -364,7 +364,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.8.4"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.8.5"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -883,6 +883,9 @@ final class Studio: ObservableObject {
     @Published var loopWhileEditing=UserDefaults.standard.object(forKey:"loopWhileEditing") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(loopWhileEditing,forKey:"loopWhileEditing")}}
     }
+    @Published var pauseOnEditorClick=UserDefaults.standard.object(forKey:"pauseOnEditorClick") as? Bool ?? true {
+        didSet{if !captureMode{UserDefaults.standard.set(pauseOnEditorClick,forKey:"pauseOnEditorClick")}}
+    }
     static let playbackRates:[Float]=[0.5,0.75,1,1.25,1.5,2]
     static func rateLabel(_ rate:Float)->String{String(format:"%g",Double(rate))+"×"}
     @Published var playbackSpeed:Float=1
@@ -1021,6 +1024,21 @@ final class Studio: ObservableObject {
             }
             seekSegment(seg,to:playbackTime,resume:true)
         }else{seekSegment(seg,to:seg.start,resume:true)}
+    }
+    // Pause on pointer interaction only, not automatic focus, typing or redraw.
+    // Keep an in-flight segment seek paused and retain its playback boundary.
+    func pauseForEditorClick(_ seg:LiveSegment){
+        guard pauseOnEditorClick,editingID==seg.id,playing,audio != nil else{return}
+        if activeSegmentID==seg.id{playSegment(seg);return}
+        let observed=segmentSeeking ? playbackTime:player.currentTime().seconds
+        let now=observed.isFinite ? observed:playbackTime
+        let bounds=segmentBounds(seg)
+        if now>=bounds.0 && now<bounds.1{
+            seekSegment(seg,to:now,resume:false)
+        }else{
+            player.pause();playing=false;clearSegmentPlayback()
+            playbackTime=max(0,min(duration,now))
+        }
     }
     func skipSegment(_ seg:LiveSegment,_ delta:Double){
         let pos=activeSegmentID==seg.id ? playbackTime:seg.start
@@ -1821,6 +1839,12 @@ enum SegmentWritingDirection {
     }
 }
 class SegmentNativeTextView:NSTextView{
+    var onPointerInteraction:(()->Void)?
+    override func mouseDown(with event:NSEvent){
+        notifyPointerInteraction()
+        super.mouseDown(with:event)
+    }
+    func notifyPointerInteraction(){if isEditable{onPointerInteraction?()}}
     override func viewDidMoveToWindow(){
         super.viewDidMoveToWindow()
         guard window != nil,!didRequestFocus else{return}
@@ -1868,6 +1892,7 @@ struct SegmentNativeEditor:NSViewRepresentable{
     let rtl:Bool
     let title:String
     let onDeselect:()->Void
+    let onPointerInteraction:()->Void
     var nativeFont:NSFont{rtl ? (NSFont(name:"Vazirmatn-Regular",size:15) ?? .systemFont(ofSize:15)):.systemFont(ofSize:15)}
     var paragraph:NSParagraphStyle{
         let p=NSMutableParagraphStyle()
@@ -1904,6 +1929,7 @@ struct SegmentNativeEditor:NSViewRepresentable{
         text.typingAttributes=attributes
         text.setAccessibilityLabel(title)
         text.delegate=context.coordinator
+        text.onPointerInteraction=onPointerInteraction
         scroll.documentView=text
         scroll.needsLayout=true
         return scroll
@@ -1911,6 +1937,7 @@ struct SegmentNativeEditor:NSViewRepresentable{
     func updateNSView(_ scroll:SegmentEditorScrollView,context:Context){
         context.coordinator.parent=self
         guard let text=scroll.documentView as? SegmentNativeTextView else{return}
+        text.onPointerInteraction=onPointerInteraction
         // Do not reset the caret, selection, undo stack or marked IME text on
         // periodic playback redraws. Apply external edits only when necessary.
         if text.string != value && !text.hasMarkedText(){
@@ -3362,7 +3389,7 @@ struct StudioView:View {
                 }.font(uiFont(10)).lineLimit(1)
             }
             if editing{
-                SegmentNativeEditor(value:Binding(get:{s.segmentText(seg)},set:{s.edit(seg,$0)}),rtl:rtl,title:t("متن بخش","Segment text"),onDeselect:deselectEditor)
+                SegmentNativeEditor(value:Binding(get:{s.segmentText(seg)},set:{s.edit(seg,$0)}),rtl:rtl,title:t("متن بخش","Segment text"),onDeselect:deselectEditor,onPointerInteraction:{s.pauseForEditorClick(seg)})
                     .frame(maxWidth:.infinity)
                     .background(Color(nsColor:.textBackgroundColor),in:RoundedRectangle(cornerRadius:7))
                     .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(accent.opacity(0.65),lineWidth:1))
@@ -3371,11 +3398,15 @@ struct StudioView:View {
                     HStack(spacing:8){
                         editorPlaybackControls(seg)
                         Spacer(minLength:8)
+                        editorPauseToggle
                         editorLoopToggle
                     }
                     VStack(alignment:.leading,spacing:8){
                         editorPlaybackControls(seg)
-                        editorLoopToggle
+                        ViewThatFits(in:.horizontal){
+                            HStack(spacing:6){editorPauseToggle;editorLoopToggle}
+                            VStack(alignment:.leading,spacing:6){editorPauseToggle;editorLoopToggle}
+                        }
                     }
                 }
             }else{
@@ -3397,6 +3428,21 @@ struct StudioView:View {
             editorIcon(s.activeSegmentID==seg.id && s.playing ? "pause.fill":"play.fill",t("پخش / مکث قطعه","Play / pause segment"),selected:true){s.playSegment(seg)}
             editorIcon("arrow.clockwise",t("۳ ثانیه جلو در همین قطعه","Forward 3 seconds within segment"),seconds:true){s.skipSegment(seg,3)}
         }.environment(\.layoutDirection,.leftToRight).fixedSize()
+    }
+    var editorPauseToggle:some View{
+        Button{s.pauseOnEditorClick.toggle()}label:{
+            HStack(spacing:5){
+                Image(systemName:"pause.circle").font(.system(size:13,weight:.semibold))
+                Text(s.pauseOnEditorClick ? t("مکث با کلیک","Pause on click"):t("مکث خودکار خاموش","Auto-pause off")).font(uiFont(11,.medium)).lineLimit(1)
+                Image(systemName:s.pauseOnEditorClick ? "checkmark.circle.fill":"circle").font(.system(size:12))
+            }.foregroundStyle(s.pauseOnEditorClick ? accent:Color.secondary)
+                .padding(.horizontal,9).frame(height:34)
+                .background(s.pauseOnEditorClick ? accent.opacity(0.12):raised,in:RoundedRectangle(cornerRadius:8))
+                .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(s.pauseOnEditorClick ? accent.opacity(0.35):outline))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).fixedSize().accessibilityLabel(t("مکث صدا با کلیک در متن","Pause audio when clicking text"))
+            .accessibilityValue(s.pauseOnEditorClick ? t("فعال","On"):t("غیرفعال","Off"))
+            .help(t("با کلیک در متن، صدا مکث می‌کند؛ با دکمه پخش از همان نقطه ادامه می‌یابد.","Click text to pause; press play to resume from the paused position."))
     }
     var editorLoopToggle:some View{
         Button{s.loopWhileEditing.toggle()}label:{
@@ -4155,7 +4201,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         window.toolbar=nil;installMenu();installBrand()
         toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
         window.center()
-        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui")){
+        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause")){
             window.orderBack(nil);window.contentView?.layoutSubtreeIfNeeded()
         }else{window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true);window.makeFirstResponder(host)}
         if !studio.captureMode{
@@ -4226,6 +4272,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             if CommandLine.arguments.contains("--test-workflow-integration"){
                 testWorkflow(folder);return
             }
+            if CommandLine.arguments.contains("--test-editor-click-pause"){testEditorClickPause(folder);return}
             if CommandLine.arguments.contains("--test-focus-workspace-ui"){testFocusWorkspace(folder);return}
             if CommandLine.arguments.contains("--test-review-progress-ui"){testReviewProgressUI(folder);return}
             if CommandLine.arguments.contains("--test-continuous-reader"){testContinuousReader(folder);return}
@@ -4501,6 +4548,63 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
                 }
             }
         }
+    }
+    func testEditorClickPause(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("editor-click-pause-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
+        func find(_ v:NSView)->SegmentNativeTextView?{
+            if let text=v as? SegmentNativeTextView,text.isEditable{return text}
+            for child in v.subviews{if let text=find(child){return text}}
+            return nil
+        }
+        guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
+        studio.changeVolume(0)
+        studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[i+1]))
+        let seg=LiveSegment(id:"click-pause",start:0.2,end:4.8,text:"این یک متن فارسی برای آزمایش مکث هنگام اصلاح کلمه و عبارت است. Verilog HDL",language:"fa")
+        func waitForMedia(_ attempts:Int){
+            guard self.studio.duration>5 else{
+                guard attempts>0 else{report("FAIL duration: \(self.studio.duration), media loaded=\(self.studio.audio != nil), player status=\(String(describing:self.studio.player.currentItem?.status.rawValue)), error=\(String(describing:self.studio.player.currentItem?.error))");return}
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.3){waitForMedia(attempts-1)};return
+            }
+            self.studio.fa=true;self.studio.jobLanguage="fa";self.studio.completed=[seg];self.studio.editingID=seg.id
+            self.studio.pauseOnEditorClick=true;self.studio.loopWhileEditing=true;self.studio.playbackCaptionVisible=false
+            self.studio.playSegment(seg)
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.8){
+                guard let root=self.window.contentView,let editor=find(root),editor.onPointerInteraction != nil,self.studio.playing else{report("FAIL initial play/editor");return}
+                let selection=NSRange(location:3,length:5);editor.setSelectedRange(selection)
+                let before=self.studio.player.currentTime().seconds
+                editor.notifyPointerInteraction()
+                let paused=self.studio.playbackTime
+                guard !self.studio.playing,self.studio.activeSegmentID==seg.id,abs(paused-before)<0.2,editor.selectedRange()==selection else{report("FAIL pause position/selection");return}
+                editor.notifyPointerInteraction()
+                guard !self.studio.playing else{report("FAIL repeated click resumed");return}
+                self.capture(folder.appendingPathComponent("editor-click-paused.png"))
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                    guard abs(self.studio.player.currentTime().seconds-paused)<0.15,!self.studio.playing else{report("FAIL playback moved while paused");return}
+                    self.studio.playSegment(seg)
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
+                        guard self.studio.playing,self.studio.player.currentTime().seconds>paused+0.15 else{report("FAIL resume from pause");return}
+                        self.studio.pauseOnEditorClick=false
+                        editor.notifyPointerInteraction()
+                        guard self.studio.playing else{report("FAIL disabled preference");return}
+                        self.studio.pauseOnEditorClick=true
+                        self.studio.playSegment(seg)
+                        self.studio.seekSegment(seg,to:1.6,resume:true)
+                        editor.notifyPointerInteraction()
+                        DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                            guard !self.studio.playing,self.studio.activeSegmentID==seg.id,abs(self.studio.player.currentTime().seconds-1.6)<0.15 else{report("FAIL pending seek resumed");return}
+                            self.studio.clearSegmentPlayback();self.studio.seek(2.2);self.studio.togglePlayback()
+                            DispatchQueue.main.asyncAfter(deadline:.now()+0.4){
+                                editor.notifyPointerInteraction()
+                                guard !self.studio.playing,self.studio.activeSegmentID==seg.id,self.studio.playbackTime>=2.1 else{report("FAIL global playback pause");return}
+                                guard self.studio.editingID==seg.id,self.studio.completed==[seg],self.studio.edits.isEmpty else{report("FAIL data changed");return}
+                                report("PASS: native editor pointer callback, exact pause and resume, repeated click, opt-out, in-flight seek, global playback attachment, preserved selection/text")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.5){waitForMedia(30)}
     }
     func testLoopToggle(_ folder:URL){
         func report(_ value:String){try? value.write(to:folder.appendingPathComponent("loop-toggle-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
@@ -5374,5 +5478,5 @@ if CommandLine.arguments.contains("--test-timecode"){
 let app=NSApplication.shared
 let delegate=AppDelegate()
 app.delegate=delegate
-app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui")) ? .accessory:.regular)
+app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause")) ? .accessory:.regular)
 app.run()
