@@ -291,18 +291,67 @@ struct ReviewTimeline{
     }
     func time(at fraction:Double)->Double{max(0,min(1,fraction.isFinite ? fraction:0))*end}
 }
-// A small, local incremental phrase learner. Only confirmed replacements
+// A small, local incremental phrase learner. Only saved replacements
 // are retained; no full transcripts, media or paths are stored in the dictionary.
 struct CorrectionRule:Codable,Identifiable,Equatable{
     var id=UUID()
-    let source:String
-    let replacement:String
+    var source:String
+    var replacement:String
     var evidence:[String]=[]
     var manual=false
     var enabled=true
 }
 struct CorrectionMemory:Codable{
     var rules:[CorrectionRule]=[]
+    // Optional for v1 dictionary compatibility. Keys and values are hashes,
+    // not transcripts. Remember imported revisions even if a rule is deleted.
+    var observations:[String:String]?=nil
+    static func digest(_ text:String)->String{
+        SHA256.hash(data:Data(text.utf8)).map{String(format:"%02x",$0)}.joined()
+    }
+    static func changes(_ original:String,_ edited:String)->[(String,String)]{
+        let a=tokens(original),b=tokens(edited)
+        guard a != b,a.count<=512,b.count<=512 else{return []}
+        // LCS separates independent substitutions instead of treating an
+        // entire paragraph as one correction. Ignore pure insert/delete.
+        let n=a.count,m=b.count
+        var dp=Array(repeating:0,count:(n+1)*(m+1))
+        if n>0 && m>0{
+            for i in stride(from:n-1,through:0,by:-1){
+                for j in stride(from:m-1,through:0,by:-1){
+                    dp[i*(m+1)+j]=a[i]==b[j] ? 1+dp[(i+1)*(m+1)+j+1]:max(dp[(i+1)*(m+1)+j],dp[i*(m+1)+j+1])
+                }
+            }
+        }
+        var i=0,j=0,x:[String]=[],y:[String]=[],result:[(String,String)]=[]
+        func flush(){
+            let from=x.joined(separator:" "),to=y.joined(separator:" ")
+            if valid(from,to),!result.contains(where:{$0.0==from && $0.1==to}){result.append((from,to))}
+            x=[];y=[]
+        }
+        while i<n || j<m{
+            if i<n && j<m && a[i]==b[j]{flush();i+=1;j+=1}
+            else if i<n && (j==m || dp[(i+1)*(m+1)+j]>=dp[i*(m+1)+j+1]){x.append(a[i]);i+=1}
+            else{y.append(b[j]);j+=1}
+        }
+        flush();return result
+    }
+    mutating func observe(identity:String,original:String,edited:String,legacyPrefix:String){
+        let key="v2:"+Self.digest(identity),revision=Self.digest(edited)
+        if observations?[key]==revision{return}
+        let migrateLegacy=observations?[key]==nil
+        if observations==nil{observations=[:]}
+        guard (observations?.count ?? 0)<50000 || observations?[key] != nil else{return}
+        let changes=Self.changes(original,edited)
+        // Replace rather than accumulate earlier drafts from this same segment.
+        for i in rules.indices{
+            let legacy=migrateLegacy ? Self.digest(legacyPrefix+"\u{001f}"+rules[i].source+"\u{001f}"+rules[i].replacement):""
+            rules[i].evidence.removeAll{$0==key || (migrateLegacy && $0==legacy)}
+        }
+        for (a,b) in changes{learn(a,b,evidence:key)}
+        rules.removeAll{!$0.manual && $0.evidence.isEmpty}
+        observations?[key]=revision
+    }
     static func tokens(_ text:String)->[String]{text.split(whereSeparator:{$0.isWhitespace}).map(String.init)}
     static func change(_ original:String,_ edited:String)->(String,String)?{
         var a=tokens(original),b=tokens(edited)
@@ -423,7 +472,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.8.6"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.9.0"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -661,6 +710,7 @@ final class Studio: ObservableObject {
             if activeSegmentID==seg.id{player.pause();playing=false;clearSegmentPlayback()}
             excludedIDs.insert(seg.id)
         }
+        if correctionLearning{correctionDirty.insert(seg.id)}
         scheduleSave()
     }
     func finishEditing()->Bool{
@@ -680,7 +730,8 @@ final class Studio: ObservableObject {
         else{
             approvedIDs.insert(seg.id);lastApprovedID=seg.id
             if correctionLearning,edits[seg.id] != nil{
-                if saveProject(){learnApproved(seg)}
+                correctionDirty.insert(seg.id)
+                _=saveProject()
                 return
             }
         }
@@ -812,6 +863,7 @@ final class Studio: ObservableObject {
         guard value != segmentText(seg) else{return}
         approvedIDs.remove(seg.id);if lastApprovedID==seg.id{lastApprovedID=nil};lastEditedID=seg.id
         if value==seg.text{edits.removeValue(forKey:seg.id)}else{edits[seg.id]=value}
+        if correctionLearning{correctionDirty.insert(seg.id)}
         scheduleSave()
     }
     func scheduleSave(){
@@ -837,6 +889,7 @@ final class Studio: ObservableObject {
             saveFailed=false;saveStatus=tr("پروژه ذخیره شد","Project saved")
             projectSaveState = .saved;lastSavedAt=Date();projectSaveError="";notices.removeAll{$0.source == .save && $0.kind == .error}
             if manual{clearNotice(.action);notify(.success,.save,tr("پروژه ذخیره شد","Project saved"),url.lastPathComponent)}
+            learnSavedCorrections()
             return true
         }catch{
             saveFailed=true;projectSaveError=error.localizedDescription
@@ -905,7 +958,9 @@ final class Studio: ObservableObject {
             elapsed=project.elapsed ?? 0;detectedLanguage=project.detectedLanguage ?? (completed.last?.language ?? "")
             processed=min(sourceLength,max(0,project.processed ?? ((completed.map(\.end).max() ?? jobStart)-jobStart)))
             progress=sourceLength>0 ? min(100,processed/sourceLength*100):0
-            state = project.finished==true ? .done:.stopped; if state == .done{progress=100};saveFailed=false;saveStatus=tr("پروژه برای ویرایش باز شد","Project reopened for editing");projectSaveState = .saved;lastSavedAt=nil;clearNotice(.action);notify(.success,.action,tr("پروژه باز شد","Project opened"),url.lastPathComponent);return true
+            state = project.finished==true ? .done:.stopped; if state == .done{progress=100};saveFailed=false;saveStatus=tr("پروژه برای ویرایش باز شد","Project reopened for editing");projectSaveState = .saved;lastSavedAt=nil
+            if correctionLearning{correctionDirty.formUnion(edits.keys);learnSavedCorrections()}
+            clearNotice(.action);notify(.success,.action,tr("پروژه باز شد","Project opened"),url.lastPathComponent);return true
         }catch{
             saveFailed=true
             let detail:String
@@ -951,8 +1006,12 @@ final class Studio: ObservableObject {
     }
     private var editorPausedID:String?
     @Published var correctionLearning=UserDefaults.standard.object(forKey:"correctionLearning") as? Bool ?? true{
-        didSet{if !captureMode{UserDefaults.standard.set(correctionLearning,forKey:"correctionLearning")}}
+        didSet{if !captureMode{UserDefaults.standard.set(correctionLearning,forKey:"correctionLearning")};if !correctionLearning{correctionDirty.removeAll()}}
     }
+    @Published var correctionSuggestionsEnabled=UserDefaults.standard.object(forKey:"correctionSuggestionsEnabled") as? Bool ?? true{
+        didSet{if !captureMode{UserDefaults.standard.set(correctionSuggestionsEnabled,forKey:"correctionSuggestionsEnabled")}}
+    }
+    private var correctionDirty=Set<String>()
     @Published var correctionMemory=CorrectionMemory()
     @Published var correctionError=""
     private var correctionFile:URL{URL(fileURLWithPath:Self.root).appendingPathComponent("correction-memory-v1.json")}
@@ -971,16 +1030,32 @@ final class Studio: ObservableObject {
             correctionMemory=memory
         }catch{correctionError=error.localizedDescription}
     }
-    func learnApproved(_ seg:LiveSegment){
-        guard correctionLearning,!excludedIDs.contains(seg.id),let edited=edits[seg.id],
-              let (a,b)=CorrectionMemory.change(seg.text,edited),let media=audio else{return}
-        let key=[media.path,String(seg.start),String(seg.end),seg.text,a,b].joined(separator:"\u{001f}")
-        let hash=SHA256.hash(data:Data(key.utf8)).map{String(format:"%02x",$0)}.joined()
-        var memory=correctionMemory;memory.learn(a,b,evidence:hash);updateCorrections(memory)
+    func learnSavedCorrections(){
+        guard correctionLearning,!correctionDirty.isEmpty,let media=audio,correctionError.isEmpty else{return}
+        var memory=correctionMemory
+        for seg in completed where correctionDirty.contains(seg.id){
+            let identity=[media.path,String(seg.start),String(seg.end),seg.text].joined(separator:"\u{001f}")
+            let edited=excludedIDs.contains(seg.id) ? seg.text:(edits[seg.id] ?? seg.text)
+            memory.observe(identity:identity,original:seg.text,edited:edited,legacyPrefix:identity)
+        }
+        if memory.rules != correctionMemory.rules || memory.observations != correctionMemory.observations{updateCorrections(memory)}
+        if correctionError.isEmpty{correctionDirty.removeAll()}
+    }
+    func importCurrentCorrections(){
+        guard correctionLearning,!edits.isEmpty else{return}
+        correctionDirty.formUnion(edits.keys)
+        _=saveProject()
+    }
+    func correctionFeedback(_ seg:LiveSegment)->String?{
+        guard correctionLearning,!excludedIDs.contains(seg.id),let edited=edits[seg.id] else{return nil}
+        let count=CorrectionMemory.changes(seg.text,edited).count
+        guard count>0 else{return nil}
+        if !correctionError.isEmpty{return tr("ذخیره فرهنگ اصلاحات ناموفق است.","Dictionary could not be saved.")}
+        return correctionDirty.contains(seg.id) ? tr("اصلاح قابل یادگیری؛ پس از ذخیره ثبت می‌شود.","Correction detected; learned after saving.") : tr("اصلاحات ذخیره‌شده برای یادگیری بررسی شدند.","Saved corrections processed for learning.")
     }
     func applyCorrection(_ rule:CorrectionRule,to seg:LiveSegment){
         let text=segmentText(seg)
-        guard rule.enabled,let range=CorrectionMemory.range(rule.source,in:text) else{return}
+        guard correctionSuggestionsEnabled,correctionMemory.suggestions(text).contains(where:{$0.id==rule.id}),let range=CorrectionMemory.range(rule.source,in:text) else{return}
         var revised=text;revised.replaceSubrange(range,with:rule.replacement);edit(seg,revised)
     }
     func resumeAfterEditorClick(_ seg:LiveSegment){
@@ -1072,6 +1147,7 @@ final class Studio: ObservableObject {
         return String(format:"%02d:%02d:%02d",n/3600,n/60%60,n%60)
     }
     func resetTranscript(){
+        correctionDirty.removeAll()
         saveWork?.cancel();saveWork=nil;projectSaveState = .none;lastSavedAt=nil;projectSaveError="";clearNotice(.save);clearNotice(.action);clearNotice(.playback);clearNotice(.transcription);clearNotice(.export);edits=[:];approvedIDs=[];excludedIDs=[];lastEditedID=nil;lastApprovedID=nil;editedTXT=nil;editedSRT=nil;readingSegmentID=nil;editingID=nil;saveStatus="";saveFailed=false;completed=[];provisional=[];processed=0;processingSeconds=0;detectedLanguage="";jobLanguage="";jobStart=0;jobEnhancement = .simple;enhancementSeconds=0;enhancementStage=false;enhancementFraction=0
     }
     func copyTranscript(){
@@ -1776,6 +1852,43 @@ struct MaskedTimeInput:NSViewRepresentable {
             default:return false
             }
         }
+    }
+}
+struct DictionaryTextInput:NSViewRepresentable{
+    @Binding var value:String
+    let placeholder:String
+    let rtl:Bool
+    final class Coordinator:NSObject,NSTextFieldDelegate{
+        var parent:DictionaryTextInput
+        init(_ parent:DictionaryTextInput){self.parent=parent}
+        func controlTextDidChange(_ obj:Notification){
+            if let field=obj.object as? NSTextField{parent.value=field.stringValue}
+        }
+        func controlTextDidBeginEditing(_ obj:Notification){
+            if let field=obj.object as? NSTextField,let editor=field.currentEditor(){
+                editor.alignment=parent.rtl ? .right:.left
+                editor.baseWritingDirection=parent.rtl ? .rightToLeft:.leftToRight
+            }
+        }
+    }
+    func makeCoordinator()->Coordinator{Coordinator(self)}
+    func makeNSView(context:Context)->NSTextField{
+        let field=NSTextField()
+        field.isBordered=false;field.isBezeled=false;field.drawsBackground=false
+        field.focusRingType = .none;field.delegate=context.coordinator
+        field.setContentHuggingPriority(.defaultLow,for:.horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
+        field.cell?.usesSingleLineMode=true
+        return field
+    }
+    func updateNSView(_ field:NSTextField,context:Context){
+        context.coordinator.parent=self
+        field.font=rtl ? (NSFont(name:"Vazirmatn-Regular",size:13) ?? .systemFont(ofSize:13)):.systemFont(ofSize:13)
+        field.alignment=rtl ? .right:.left
+        field.cell?.baseWritingDirection=rtl ? .rightToLeft:.leftToRight
+        field.placeholderString=placeholder
+        field.setAccessibilityLabel(placeholder)
+        if field.stringValue != value{field.stringValue=value}
     }
 }
 struct TimecodeField:View {
@@ -2589,8 +2702,7 @@ struct StudioView:View {
         if s.finishEditing(){NSApp.keyWindow?.makeFirstResponder(nil)}
     }
     @State private var followLive=true
-    private let pageContentWidth:CGFloat=1120
-    private let pageInset:CGFloat=26
+    private let pageInset:CGFloat=18
     @State private var sidebarWanted:CGFloat=188
     @State private var inspectorWanted:CGFloat=330
     @State private var sidebarDrag:CGFloat?
@@ -3591,13 +3703,18 @@ struct StudioView:View {
         }
     }
     @ViewBuilder func correctionSuggestions(_ seg:LiveSegment)->some View{
-        let suggestions=s.correctionLearning ? s.correctionMemory.suggestions(s.segmentText(seg)):[]
+        let suggestions=s.correctionSuggestionsEnabled ? s.correctionMemory.suggestions(s.segmentText(seg)):[]
+        if let feedback=s.correctionFeedback(seg){
+            Label(feedback,systemImage:"book.closed").font(uiFont(10)).foregroundStyle(.secondary)
+        }
         if !suggestions.isEmpty{
             VStack(alignment:.leading,spacing:5){
                 Text(t("پیشنهاد اصلاح از فرهنگ محلی","Local correction suggestions")).font(uiFont(10,.medium)).foregroundStyle(.secondary)
                 ForEach(suggestions){rule in
                     HStack(spacing:6){
-                        Text(rule.source+"  →  "+rule.replacement).font(uiFont(12)).lineLimit(2)
+                        Text(rule.source).font(uiFont(12)).lineLimit(2)
+                        Image(systemName:s.fa ? "arrow.left":"arrow.right").foregroundStyle(.secondary)
+                        Text(rule.replacement).font(uiFont(12,.medium)).foregroundStyle(.green).lineLimit(2)
                         Spacer(minLength:4)
                         Button(t("اعمال","Apply")){s.applyCorrection(rule,to:seg)}.buttonStyle(.bordered)
                     }.padding(6).background(raised,in:RoundedRectangle(cornerRadius:7))
@@ -3727,39 +3844,175 @@ struct StudioView:View {
     @State private var correctionSearch=""
     @State private var correctionSource=""
     @State private var correctionReplacement=""
+    @State private var correctionFilter="all"
+    @State private var correctionSort="recent"
+    @State private var correctionEditing:UUID?
+    @State private var correctionDelete:CorrectionRule?
+    func dictionaryField(_ title:String,_ hint:String,_ value:Binding<String>,icon:String?=nil)->some View{
+        VStack(alignment:.leading,spacing:6){
+            if !title.isEmpty{Text(title).font(uiFont(12,.medium))}
+            HStack(spacing:8){
+                if let icon=icon{Image(systemName:icon).foregroundStyle(.secondary)}
+                DictionaryTextInput(value:value,placeholder:hint,rtl:s.fa).frame(height:24)
+                if !value.wrappedValue.isEmpty{
+                    Button{value.wrappedValue=""}label:{Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)}.buttonStyle(.plain)
+                }
+            }.padding(.horizontal,12).frame(height:42)
+                .background(base,in:RoundedRectangle(cornerRadius:9))
+                .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(outline))
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+    func dictionaryMetric(_ title:String,_ count:Int,_ icon:String,_ color:Color)->some View{
+        HStack(spacing:10){
+            Image(systemName:icon).font(.system(size:18)).foregroundStyle(color).frame(width:36,height:36).background(color.opacity(0.10),in:RoundedRectangle(cornerRadius:9))
+            VStack(alignment:.leading,spacing:3){
+                Text(title).font(uiFont(11)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.75)
+                Text(localizedDigits(String(count))).font(uiFont(23,.semibold)).monospacedDigit()
+            }
+            Spacer(minLength:0)
+        }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
+            .background(surface,in:RoundedRectangle(cornerRadius:12)).overlay(RoundedRectangle(cornerRadius:12).strokeBorder(outline))
+    }
+    var filteredCorrections:[CorrectionRule]{
+        let q=correctionSearch.trimmingCharacters(in:.whitespacesAndNewlines)
+        let rows=s.correctionMemory.rules.filter{r in
+            (q.isEmpty || r.source.localizedCaseInsensitiveContains(q) || r.replacement.localizedCaseInsensitiveContains(q)) &&
+            (correctionFilter=="all" || (correctionFilter=="active" && r.enabled) || (correctionFilter=="inactive" && !r.enabled) || (correctionFilter=="learned" && !r.evidence.isEmpty) || (correctionFilter=="manual" && r.manual))
+        }
+        if correctionSort=="frequent"{return rows.sorted{$0.evidence.count>$1.evidence.count}}
+        if correctionSort=="alphabet"{return rows.sorted{$0.source.localizedStandardCompare($1.source) == .orderedAscending}}
+        return Array(rows.reversed())
+    }
+    func clearCorrectionForm(){correctionEditing=nil;correctionSource="";correctionReplacement=""}
+    func saveCorrectionForm(){
+        let a=correctionSource.trimmingCharacters(in:.whitespacesAndNewlines),b=correctionReplacement.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard CorrectionMemory.valid(a,b) else{return}
+        var m=s.correctionMemory
+        if let id=correctionEditing,let i=m.rules.firstIndex(where:{$0.id==id}){
+            // A manually revised mapping must not inherit evidence for another phrase.
+            if m.rules[i].source != a || m.rules[i].replacement != b{
+                let enabled=m.rules[i].enabled
+                m.rules.remove(at:i)
+                m.learn(a,b,evidence:"",manual:true)
+                if let j=m.rules.firstIndex(where:{$0.source==a && $0.replacement==b}){m.rules[j].enabled=enabled}
+            }
+        }else{m.learn(a,b,evidence:"",manual:true)}
+        s.updateCorrections(m);if s.correctionError.isEmpty{clearCorrectionForm()}
+    }
+    func dictionaryRule(_ rule:CorrectionRule)->some View{
+        HStack(alignment:.center,spacing:12){
+            VStack(alignment:.leading,spacing:7){
+                HStack(spacing:9){
+                    Text(rule.source).font(uiFont(14,.medium)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                    Image(systemName:s.fa ? "arrow.left":"arrow.right").foregroundStyle(accent)
+                    Text(rule.replacement).font(uiFont(15,.semibold)).fixedSize(horizontal:false,vertical:true)
+                }.frame(maxWidth:.infinity,alignment:.leading)
+                HStack(spacing:6){
+                    if rule.manual{pill(t("دستی","Manual"),accent)}
+                    if !rule.evidence.isEmpty{pill(t("آموخته‌شده","Learned"),.green)}
+                    Text(t("نمونه‌ها: ","Examples: ")+localizedDigits(String(rule.evidence.count))).font(uiFont(11)).foregroundStyle(.secondary)
+                    Text(rule.enabled ? t("فعال","Enabled"):t("غیرفعال","Disabled")).font(uiFont(11)).foregroundStyle(rule.enabled ? Color.green:Color.secondary)
+                }
+            }
+            Spacer(minLength:0)
+            Toggle(t("فعال","Enabled"),isOn:Binding(get:{rule.enabled},set:{enabled in
+                var m=s.correctionMemory;if let i=m.rules.firstIndex(where:{$0.id==rule.id}){m.rules[i].enabled=enabled;s.updateCorrections(m)}
+            })).toggleStyle(.switch).labelsHidden().help(t("فعال یا غیرفعال","Enable or disable"))
+            Button{correctionEditing=rule.id;correctionSource=rule.source;correctionReplacement=rule.replacement}label:{Image(systemName:"pencil").frame(width:25,height:25)}.buttonStyle(.bordered).help(t("ویرایش عبارت در فرم بالا","Edit phrase in the form above"))
+            Button{correctionDelete=rule}label:{Image(systemName:"trash").foregroundStyle(.red).frame(width:25,height:25)}.buttonStyle(.bordered).help(t("حذف عبارت","Delete phrase"))
+        }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
+            .background(raised,in:RoundedRectangle(cornerRadius:10)).opacity(rule.enabled ? 1:0.68)
+    }
+    var dictionaryTotalMetric:some View{dictionaryMetric(t("کل عبارت‌ها","All phrases"),s.correctionMemory.rules.count,"book.closed",accent).frame(minWidth:140)}
+    var dictionaryActiveMetric:some View{dictionaryMetric(t("فعال","Enabled"),s.correctionMemory.rules.filter{$0.enabled}.count,"checkmark.circle",.green).frame(minWidth:140)}
+    var dictionaryLearnedMetric:some View{dictionaryMetric(t("آموخته‌شده","Learned"),s.correctionMemory.rules.filter{!$0.evidence.isEmpty}.count,"sparkles",.orange).frame(minWidth:140)}
+    var dictionaryManualMetric:some View{dictionaryMetric(t("دستی","Manual"),s.correctionMemory.rules.filter{$0.manual}.count,"pencil.line",accent).frame(minWidth:140)}
+    func dictionarySwitch(_ title:String,_ subtitle:String,_ value:Binding<Bool>)->some View{
+        HStack(spacing:12){
+            VStack(alignment:.leading,spacing:4){
+                Text(title).font(uiFont(13,.medium))
+                Text(subtitle).font(uiFont(11)).foregroundStyle(.secondary)
+            }
+            Spacer(minLength:4)
+            Text(value.wrappedValue ? t("فعال","On"):t("غیرفعال","Off")).font(uiFont(11,.medium)).foregroundStyle(value.wrappedValue ? Color.green:Color.secondary)
+            Toggle(title,isOn:value).labelsHidden().toggleStyle(.switch).accessibilityLabel(title)
+        }.padding(10).background(raised,in:RoundedRectangle(cornerRadius:9))
+    }
     var dictionaryPage:some View{
         ScrollView{
-            VStack(alignment:.leading,spacing:16){
-                pageHeader(t("فرهنگ اصلاحات","Correction dictionary"),t("یادگیری محلی از اصلاحات تاییدشده؛ بدون ارسال داده یا تغییر خودکار متن.","Local learning from approved edits; no data transfer or automatic text changes."),"book.closed")
-                Toggle(t("یادگیری و پیشنهاد اصلاح","Learn and suggest corrections"),isOn:$s.correctionLearning)
-                if !s.correctionError.isEmpty{Text(s.correctionError).foregroundStyle(.red).font(uiFont(12))}
-                VStack(alignment:.leading,spacing:8){
-                    Text(t("افزودن عبارت","Add phrase")).font(uiFont(14,.semibold))
-                    TextField(t("عبارت اشتباه","Original phrase"),text:$correctionSource).textFieldStyle(.roundedBorder)
-                    TextField(t("اصلاح پیشنهادی","Replacement"),text:$correctionReplacement).textFieldStyle(.roundedBorder)
-                    Button(t("افزودن به فرهنگ","Add to dictionary")){
-                        var m=s.correctionMemory;m.learn(correctionSource.trimmingCharacters(in:.whitespacesAndNewlines),correctionReplacement.trimmingCharacters(in:.whitespacesAndNewlines),evidence:"",manual:true)
-                        s.updateCorrections(m);correctionSource="";correctionReplacement=""
-                    }.buttonStyle(.borderedProminent).disabled(!CorrectionMemory.valid(correctionSource.trimmingCharacters(in:.whitespacesAndNewlines),correctionReplacement.trimmingCharacters(in:.whitespacesAndNewlines)) || !s.correctionError.isEmpty)
-                }.padding(14).background(surface,in:RoundedRectangle(cornerRadius:12))
-                TextField(t("جستجوی عبارت‌ها","Search phrases"),text:$correctionSearch).textFieldStyle(.roundedBorder)
-                Text(t("عبارت‌ها: ","Entries: ")+localizedDigits(String(s.correctionMemory.rules.count))).font(uiFont(12,.medium))
-                if s.correctionMemory.rules.isEmpty{Text(t("هنوز عبارتی ثبت نشده است. متن اصلاح‌شده را تایید کنید یا یک عبارت اضافه کنید.","No entries yet. Approve an edited segment or add a phrase.")).font(uiFont(13)).foregroundStyle(.secondary)}
-                ForEach(s.correctionMemory.rules.filter{correctionSearch.isEmpty || $0.source.localizedCaseInsensitiveContains(correctionSearch) || $0.replacement.localizedCaseInsensitiveContains(correctionSearch)}){rule in
-                    HStack(spacing:10){
-                        VStack(alignment:.leading,spacing:4){
-                            Text(rule.source+"  →  "+rule.replacement).font(uiFont(14,.medium))
-                            Text(rule.manual ? t("دستی","Manual"):t("تاییدهای مستقل: ","Confirmed examples: ")+localizedDigits(String(rule.evidence.count))).font(uiFont(11)).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Toggle(t("فعال","Enabled"),isOn:Binding(get:{rule.enabled},set:{enabled in
-                            var m=s.correctionMemory;if let i=m.rules.firstIndex(where:{$0.id==rule.id}){m.rules[i].enabled=enabled;s.updateCorrections(m)}
-                        })).toggleStyle(.checkbox)
-                        Button{var m=s.correctionMemory;m.rules.removeAll{$0.id==rule.id};s.updateCorrections(m)}label:{Image(systemName:"trash").foregroundStyle(.red)}.buttonStyle(.bordered).help(t("حذف عبارت","Delete phrase"))
-                    }.padding(12).background(surface,in:RoundedRectangle(cornerRadius:10))
+            VStack(alignment:.leading,spacing:14){
+                pageHeader(t("فرهنگ اصلاحات","Correction dictionary"),t("حافظه محلی اصلاحات؛ یادگیری پس از ذخیره و پیشنهاد بدون تغییر خودکار متن.","Local correction memory; learns after saving and suggests without changing text automatically."),"book.closed")
+                ViewThatFits(in:.horizontal){
+                    HStack(spacing:10){dictionaryTotalMetric;dictionaryActiveMetric;dictionaryLearnedMetric;dictionaryManualMetric}
+                    VStack(spacing:10){
+                        HStack(spacing:10){dictionaryTotalMetric;dictionaryActiveMetric}
+                        HStack(spacing:10){dictionaryLearnedMetric;dictionaryManualMetric}
+                    }
                 }
-            }.padding(pageInset).frame(maxWidth:pageContentWidth).frame(maxWidth:.infinity)
-        }
+                Panel{
+                    VStack(alignment:.leading,spacing:12){
+                        groupTitle(t("یادگیری و پیشنهاد","Learning & suggestions"),"sparkles")
+                        dictionarySwitch(t("یادگیری خودکار","Automatic learning"),t("اصلاحات پس از ذخیره موفق پروژه ثبت می‌شوند.","Learn replacements after a successful project save."),$s.correctionLearning)
+                        dictionarySwitch(t("پیشنهاد اصلاح در ویرایشگر","Editor suggestions"),t("اعمال پیشنهاد فقط با انتخاب شما انجام می‌شود.","Apply a suggestion only when you choose it."),$s.correctionSuggestionsEnabled)
+                        Divider()
+                        ViewThatFits(in:.horizontal){
+                            HStack{Text(t("اصلاحات قبلی پروژه باز را هم بررسی کنید.","Recover earlier edits in the open project.")).font(uiFont(12)).foregroundStyle(.secondary);Spacer();Button(t("یادگیری از پروژه جاری","Learn from current project")){s.importCurrentCorrections()}.buttonStyle(.bordered)}
+                            VStack(alignment:.leading){Text(t("اصلاحات قبلی پروژه باز را هم بررسی کنید.","Recover earlier edits in the open project.")).font(uiFont(12)).foregroundStyle(.secondary);Button(t("یادگیری از پروژه جاری","Learn from current project")){s.importCurrentCorrections()}.buttonStyle(.bordered)}
+                        }.disabled(!s.correctionLearning || s.edits.isEmpty || !s.correctionError.isEmpty)
+                        Text(t("عبارت‌ها تنها روی همین مک ذخیره می‌شوند. پیشنهادها با انتخاب شما اعمال می‌شوند.","Phrases stay on this Mac. Suggestions are applied only on request.")).font(uiFont(11)).foregroundStyle(.secondary)
+                    }
+                }
+                if !s.correctionError.isEmpty{Label(s.correctionError,systemImage:"exclamationmark.triangle").foregroundStyle(.red).font(uiFont(12))}
+                Panel{
+                    VStack(alignment:.leading,spacing:12){
+                        groupTitle(correctionEditing == nil ? t("افزودن عبارت","Add phrase"):t("ویرایش عبارت","Edit phrase"),"plus.circle")
+                        ViewThatFits(in:.horizontal){
+                            HStack(spacing:12){dictionaryField(t("عبارت اصلی","Original phrase"),t("عبارت اشتباه","Original phrase"),$correctionSource).frame(minWidth:180);dictionaryField(t("عبارت اصلاح‌شده","Replacement"),t("اصلاح پیشنهادی","Replacement"),$correctionReplacement).frame(minWidth:180)}
+                            VStack(spacing:10){dictionaryField(t("عبارت اصلی","Original phrase"),t("عبارت اشتباه","Original phrase"),$correctionSource);dictionaryField(t("عبارت اصلاح‌شده","Replacement"),t("اصلاح پیشنهادی","Replacement"),$correctionReplacement)}
+                        }
+                        HStack{
+                            Text(t("حداکثر چهار کلمه برای هر عبارت","Up to four words per phrase")).font(uiFont(11)).foregroundStyle(.secondary)
+                            Spacer()
+                            Button(t("پاک کردن","Clear")){clearCorrectionForm()}.buttonStyle(.bordered)
+                            Button(correctionEditing == nil ? t("افزودن به فرهنگ","Add to dictionary"):t("ذخیره تغییر","Save changes")){saveCorrectionForm()}.buttonStyle(.borderedProminent)
+                                .disabled(!CorrectionMemory.valid(correctionSource.trimmingCharacters(in:.whitespacesAndNewlines),correctionReplacement.trimmingCharacters(in:.whitespacesAndNewlines)) || !s.correctionError.isEmpty)
+                        }
+                    }
+                }
+                Panel{
+                    VStack(alignment:.leading,spacing:12){
+                        HStack{groupTitle(t("عبارت‌های ثبت‌شده","Saved phrases"),"list.bullet");Spacer();Text(localizedDigits(String(filteredCorrections.count))).foregroundStyle(.secondary)}
+                        dictionaryField("",t("جستجوی عبارت‌ها","Search phrases"),$correctionSearch,icon:"magnifyingglass")
+                        ViewThatFits(in:.horizontal){
+                            HStack(spacing:12){dictionaryFilterPicker;dictionarySortPicker}
+                            VStack(alignment:.leading,spacing:8){dictionaryFilterPicker;dictionarySortPicker}
+                        }
+                        if filteredCorrections.isEmpty{
+                            VStack(spacing:8){
+                                Image(systemName:"book.closed").font(.system(size:29)).foregroundStyle(.secondary)
+                                Text(s.correctionMemory.rules.isEmpty ? t("هنوز عبارتی ثبت نشده است","No phrases yet"):t("نتیجه‌ای پیدا نشد","No matching phrases")).font(uiFont(15,.semibold))
+                                Text(s.correctionMemory.rules.isEmpty ? t("متن را ویرایش و ذخیره کنید یا یک عبارت در فرم بالا اضافه کنید.","Edit and save a transcript or add a phrase above."):t("جستجو یا فیلتر را تغییر دهید.","Change the search or filter.")).font(uiFont(12)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                            }.frame(maxWidth:.infinity).padding(.vertical,24)
+                        }else{
+                            LazyVStack(spacing:7){ForEach(filteredCorrections){dictionaryRule($0)}}
+                        }
+                    }
+                }
+            }.frame(maxWidth:.infinity,alignment:.leading).padding(pageInset)
+        }.background(base)
+        .environment(\.layoutDirection,s.fa ? .rightToLeft:.leftToRight)
+        .alert(t("حذف عبارت؟","Delete phrase?"),isPresented:Binding(get:{correctionDelete != nil},set:{if !$0{correctionDelete=nil}}),presenting:correctionDelete){rule in
+            Button(t("حذف","Delete"),role:.destructive){var m=s.correctionMemory;m.rules.removeAll{$0.id==rule.id};s.updateCorrections(m);correctionDelete=nil}
+            Button(t("انصراف","Cancel"),role:.cancel){correctionDelete=nil}
+        }message:{rule in Text(rule.source+" / "+rule.replacement)}
+    }
+    var dictionaryFilterPicker:some View{
+        let items=[ChoiceItem(id:"all",title:t("همه","All")),ChoiceItem(id:"active",title:t("فعال","Enabled")),ChoiceItem(id:"inactive",title:t("غیرفعال","Disabled")),ChoiceItem(id:"learned",title:t("آموخته‌شده","Learned")),ChoiceItem(id:"manual",title:t("دستی","Manual"))]
+        return ChoiceRow(title:t("وضعیت","Filter"),icon:"line.3.horizontal.decrease.circle",value:items.first(where:{$0.id==correctionFilter})?.title ?? items[0].title,items:items,selection:correctionFilter,fa:s.fa,enabled:true,searchable:false,matchTriggerWidth:true){correctionFilter=$0}.frame(minWidth:170)
+    }
+    var dictionarySortPicker:some View{
+        let items=[ChoiceItem(id:"recent",title:t("ترتیب ثبت","Insertion order")),ChoiceItem(id:"frequent",title:t("پرتکرارترین","Most examples")),ChoiceItem(id:"alphabet",title:t("الفبا","Alphabetical"))]
+        return ChoiceRow(title:t("ترتیب","Sort"),icon:"arrow.up.arrow.down",value:items.first(where:{$0.id==correctionSort})?.title ?? items[0].title,items:items,selection:correctionSort,fa:s.fa,enabled:true,searchable:false,matchTriggerWidth:true){correctionSort=$0}.frame(minWidth:170)
     }
     func pageHeader(_ title:String,_ subtitle:String,_ icon:String)->some View{
         HStack(spacing:14){
@@ -4090,7 +4343,7 @@ struct StudioView:View {
                         Text(t("نمودارها ۴۰ نمونه اخیر را نشان می‌دهند. پایش روی مک و بدون ارسال اطلاعات به سرور انجام می‌شود.","Charts show the latest 40 samples. Monitoring stays on this Mac; no telemetry is sent.")).font(uiFont(11)).foregroundStyle(.secondary)
                     }
                 }
-            }.padding(pageInset).frame(maxWidth:pageContentWidth,alignment:.leading).frame(maxWidth:.infinity,alignment:.top)
+            }.frame(maxWidth:.infinity,alignment:.leading).padding(pageInset)
         }.background(base)
     }
 
@@ -4112,7 +4365,7 @@ struct StudioView:View {
                 }
                 if !s.downloadState.isEmpty{Text(s.downloadTitle).font(uiFont(13,.medium)).foregroundStyle(s.downloadState=="ERROR" ? Color.red:Color.secondary)}
                 if s.downloadState=="ERROR"{Button{s.notify(.error,.download,t("دریافت مدل ناموفق بود","Model download failed"),s.downloadError)}label:{Label(t("مشاهده جزئیات خطا","View error details"),systemImage:"exclamationmark.circle")}.buttonStyle(.borderless).font(uiFont(12,.medium)).foregroundStyle(.red)}
-            }.padding(pageInset).frame(maxWidth:pageContentWidth,alignment:.leading).frame(maxWidth:.infinity,alignment:.top)
+            }.frame(maxWidth:.infinity,alignment:.leading).padding(pageInset)
         }.background(base)
     }
     var modelFoldersPanel:some View{
@@ -4239,7 +4492,7 @@ struct StudioView:View {
                         Button{ s.page = .about }label:{Label(t("درباره محصول","About the product"),systemImage:"arrow.up.right")}.buttonStyle(.bordered)
                     }
                 }
-            }.padding(pageInset).frame(maxWidth:pageContentWidth,alignment:.leading).frame(maxWidth:.infinity,alignment:.top)
+            }.frame(maxWidth:.infinity,alignment:.leading).padding(pageInset)
         }.background(base)
     }
     var updatePanel:some View{
@@ -4334,7 +4587,7 @@ struct StudioView:View {
                         Text(t("موتورهای whisper.cpp و DeepFilterNet با مجوز MIT و فونت وزیرمتن با مجوز OFL منتشر شده‌اند. برنامه از طریق GitHub به صورت عمومی در دسترس است. فایل نصب هنوز تایید Notarization اپل ندارد.","whisper.cpp and DeepFilterNet are MIT-licensed; Vazirmatn is OFL-licensed. The app is publicly available on GitHub. The installer is not yet notarized by Apple.")).font(uiFont(12)).foregroundStyle(.secondary)
                     }
                 }
-            }.padding(pageInset).frame(maxWidth:pageContentWidth,alignment:.leading).frame(maxWidth:.infinity,alignment:.top)
+            }.frame(maxWidth:.infinity,alignment:.leading).padding(pageInset)
         }.background(base)
     }
 
@@ -4421,7 +4674,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         window.toolbar=nil;installMenu();installBrand()
         toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
         window.center()
-        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui")){
+        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui")){
             window.orderBack(nil);window.contentView?.layoutSubtreeIfNeeded()
         }else{window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true);window.makeFirstResponder(host)}
         if !studio.captureMode{
@@ -4492,6 +4745,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             if CommandLine.arguments.contains("--test-workflow-integration"){
                 testWorkflow(folder);return
             }
+            if CommandLine.arguments.contains("--test-dictionary-ui"){testDictionaryUI(folder);return}
             if CommandLine.arguments.contains("--test-smart-review-ui"){testSmartReview(folder);return}
             if CommandLine.arguments.contains("--test-editor-click-pause"){testEditorClickPause(folder);return}
             if CommandLine.arguments.contains("--test-focus-workspace-ui"){testFocusWorkspace(folder);return}
@@ -4826,6 +5080,82 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             }
         }
         DispatchQueue.main.asyncAfter(deadline:.now()+0.5){waitForMedia(30)}
+    }
+    func testDictionaryUI(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("dictionary-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
+        func fields(_ view:NSView)->[NSTextField]{
+            let here=(view as? NSTextField).map{[$0]} ?? []
+            return here+view.subviews.flatMap{fields($0)}
+        }
+        guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
+        studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[i+1]))
+        let a=LiveSegment(id:"learn-a",start:0.2,end:1.9,text:"گیت منتقی و سیسم دودویی",language:"fa")
+        let b=LiveSegment(id:"learn-b",start:2,end:4,text:"گیت منتقی در مدار بررسی می‌شود.",language:"fa")
+        func wait(_ attempts:Int){
+            guard self.studio.duration>5 else{if attempts>0{DispatchQueue.main.asyncAfter(deadline:.now()+0.3){wait(attempts-1)}}else{report("FAIL duration")};return}
+            self.studio.fa=true;self.studio.jobLanguage="fa";self.studio.completed=[a,b];self.studio.processed=4
+            self.studio.stem=folder.appendingPathComponent("dictionary-test-project")
+            self.studio.correctionLearning=true;self.studio.correctionSuggestionsEnabled=true;self.studio.correctionMemory=CorrectionMemory()
+            self.studio.edit(a,"گیت منطقی و سیستم دودویی")
+            guard self.studio.correctionMemory.rules.isEmpty,self.studio.correctionFeedback(a) != nil else{report("FAIL draft");return}
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.9){
+                let memory=self.studio.correctionMemory
+                guard memory.rules.count==2,self.studio.approvedIDs.isEmpty,memory.suggestions(b.text).count==1,self.studio.projectSaveState == .saved else{report("FAIL autosave learning");return}
+                self.studio.edit(a,"گیت منطق و سیستم دودویی")
+                guard self.studio.finishEditing(),self.studio.correctionMemory.rules.count==2,!self.studio.correctionMemory.rules.contains(where:{$0.replacement=="منطقی"}) else{report("FAIL replace old draft");return}
+                self.studio.edit(a,"گیت منطقی و سیستم دودویی")
+                guard self.studio.saveProject(),self.studio.correctionMemory.rules.allSatisfy({$0.evidence.count==1}) else{report("FAIL dedup");return}
+                guard let url=self.studio.projectURL else{report("FAIL project URL");return}
+                self.studio.correctionMemory=CorrectionMemory()
+                guard self.studio.loadProject(url),self.studio.correctionMemory.rules.count==2 else{report("FAIL recovery from existing project");return}
+                var m=self.studio.correctionMemory
+                m.learn("وری لاگ","Verilog",evidence:"",manual:true)
+                self.studio.updateCorrections(m)
+                self.studio.page = .dictionary
+                self.window.setContentSize(NSSize(width:1800,height:1000))
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.7){
+                    guard let root=self.window.contentView else{report("FAIL root");return}
+                    let input=fields(root).filter{$0.isEditable && $0.placeholderString != nil}
+                    guard input.count>=3,input.allSatisfy({$0.alignment == .right && $0.cell?.baseWritingDirection == .rightToLeft}) else{report("FAIL RTL input: \(input.count)");return}
+                    print("RTL native input count=\(input.count) widths=\(input.map{$0.frame.width})")
+                    self.capture(folder.appendingPathComponent("dictionary-fa-wide.png"))
+                    self.studio.fa=false
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
+                        guard let root=self.window.contentView else{report("FAIL root");return}
+                        let input=fields(root).filter{$0.isEditable && $0.placeholderString != nil}
+                        guard input.count>=3,input.allSatisfy({$0.alignment == .left && $0.cell?.baseWritingDirection == .leftToRight}) else{report("FAIL LTR input");return}
+                        self.capture(folder.appendingPathComponent("dictionary-en-wide.png"))
+                        self.window.setContentSize(NSSize(width:800,height:620))
+                        DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                            self.capture(folder.appendingPathComponent("dictionary-en-narrow.png"))
+                            self.studio.correctionSuggestionsEnabled=false
+                            if let rule=self.studio.correctionMemory.rules.first(where:{$0.source=="منتقی"}){self.studio.applyCorrection(rule,to:b)}
+                            guard self.studio.segmentText(b)==b.text else{report("FAIL opt-out suggestions");return}
+                            self.studio.correctionLearning=false;self.studio.edit(b,"گیت منطقی در مدار بررسی می‌شود.")
+                            guard self.studio.saveProject(),self.studio.correctionMemory.rules.first(where:{$0.source=="منتقی"})?.evidence.count==1 else{report("FAIL opt-out learning");return}
+                            self.studio.correctionLearning=true;self.studio.importCurrentCorrections()
+                            guard self.studio.correctionMemory.rules.first(where:{$0.source=="منتقی"})?.evidence.count==2 else{report("FAIL import");return}
+                            self.studio.edit(b,b.text)
+                            guard self.studio.saveProject(),self.studio.correctionMemory.rules.first(where:{$0.source=="منتقی"})?.evidence.count==1 else{report("FAIL revert");return}
+                            self.window.setContentSize(NSSize(width:1800,height:1000))
+                            let pages:[(WorkspacePage,String)]=[(.models,"models"),(.settings,"settings"),(.about,"about"),(.monitor,"monitor")]
+                            func capturePages(_ i:Int){
+                                if i==pages.count{
+                                    report("PASS: actual autosave without approval, independent corrections, draft replacement, deduplication, historical project recovery, native RTL/LTR fields, compact/wide UI, independent opt-outs, revert and shared page layout");return
+                                }
+                                self.studio.fa=true;self.studio.page=pages[i].0
+                                DispatchQueue.main.asyncAfter(deadline:.now()+0.35){
+                                    self.capture(folder.appendingPathComponent("page-"+pages[i].1+"-fa.png"))
+                                    capturePages(i+1)
+                                }
+                            }
+                            capturePages(0)
+                        }
+                    }
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.5){wait(30)}
     }
     func testSmartReview(_ folder:URL){
         func report(_ value:String){try? value.write(to:folder.appendingPathComponent("smart-review-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
@@ -5642,6 +5972,28 @@ if CommandLine.arguments.contains("--test-model-folders"){
     try? fm.removeItem(at:base)
     exit(0)
 }
+if CommandLine.arguments.contains("--test-correction-learning"){
+    let old="گیت منتقی و سیسم دودویی",edited="گیت منطقی و سیستم دودویی"
+    let changes=CorrectionMemory.changes(old,edited)
+    precondition(changes.count==2 && changes.contains{$0.0=="منتقی" && $0.1=="منطقی"} && changes.contains{$0.0=="سیسم" && $0.1=="سیستم"})
+    precondition(CorrectionMemory.changes("سلام دنیا","سلام به دنیا").isEmpty)
+    var m=CorrectionMemory()
+    m.observe(identity:"a",original:old,edited:edited,legacyPrefix:"a")
+    m.observe(identity:"a",original:old,edited:edited,legacyPrefix:"a")
+    precondition(m.rules.count==2 && m.rules.allSatisfy{$0.evidence.count==1})
+    m.observe(identity:"b",original:old,edited:edited,legacyPrefix:"b")
+    precondition(m.rules.allSatisfy{$0.evidence.count==2})
+    m.observe(identity:"a",original:old,edited:old,legacyPrefix:"a")
+    precondition(m.rules.allSatisfy{$0.evidence.count==1})
+    m.rules.removeAll{$0.source=="منتقی"}
+    m.observe(identity:"b",original:old,edited:edited,legacyPrefix:"b")
+    precondition(m.rules.count==1)
+    let migrated=try! JSONDecoder().decode(CorrectionMemory.self,from:Data(#"{"rules":[]}"#.utf8))
+    precondition(migrated.observations==nil)
+    let restored=try! JSONDecoder().decode(CorrectionMemory.self,from:JSONEncoder().encode(m))
+    precondition(restored.rules==m.rules && restored.observations==m.observations)
+    print("PASS multi-change learning, unique evidence, revision rollback, deleted rule not reimported, v1 compatibility and persisted observations");exit(0)
+}
 if CommandLine.arguments.contains("--test-correction-memory"){
     var m=CorrectionMemory()
     let c=CorrectionMemory.change("گیت منتقی و مدار","گیت منطقی و مدار")!
@@ -5792,5 +6144,5 @@ if CommandLine.arguments.contains("--test-timecode"){
 let app=NSApplication.shared
 let delegate=AppDelegate()
 app.delegate=delegate
-app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui")) ? .accessory:.regular)
+app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui")) ? .accessory:.regular)
 app.run()

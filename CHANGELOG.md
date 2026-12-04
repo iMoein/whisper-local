@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.9.0 — Correction learning and unified workspace
+
+- Learn independent short phrase substitutions after successful project autosave, without requiring approval. Recover earlier saved edits when a project opens or on request. Replace earlier observations when an edit changes; deduplicate examples and preserve original text.
+- Redesign the local correction dictionary with native RTL/LTR inputs, metrics, search, filters, sorting, manual add/edit, enable/disable, delete confirmation and separate learning/suggestion switches. Suggestions remain opt-in per replacement.
+- Use full available workspace width and consistent studio padding across models, corrections, settings, monitoring and about pages.
+- Preserve v1 dictionary and project compatibility. The learner is local and rule-based, not neural retraining; this release does not add Shenava.
+
 ## 2.8.6 — Smart review and local correction dictionary
 
 - Optional outside-click resume rewinds up to five seconds inside the current segment; explicit playback actions take precedence.
