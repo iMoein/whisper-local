@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.8.4 — Focused review workspace
+
+- Collapse completed transcription metrics into a small header control, with one-click restore. Active and failed processing always remain visible.
+- Remove the full-width start/restart action when the processing inspector is closed; keep active stop and model setup cancellation reachable.
+- Collapse or restore review filters, progress and search while preserving the editing session, selected filters and text. Main transcript actions remain available.
+
 ## 2.8.3 — Review progress timeline
 
 - Show reviewed, remaining committed speech, edited and total speech durations, and a live review percentage.

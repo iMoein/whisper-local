@@ -311,6 +311,19 @@ enum TranscriptExport {
 struct MediaEvent: Decodable {let duration:Double;let start:Double;let requested:String}
 struct CommitEvent: Decodable {let segments:[LiveSegment];let processed:Double;let language:String;let seconds:Double}
 enum JobState { case idle, loading, running, stopping, done, stopped, failed }
+struct WorkspaceVisibility{
+    let completed:Bool
+    let busy:Bool
+    let autoStarting:Bool
+    let inspector:Bool
+    let completedDetails:Bool
+    var showCompletedToggle:Bool{completed && !busy && !autoStarting}
+    var showProcessingCard:Bool{!showCompletedToggle || completedDetails}
+    // Never duplicate the start/restart action in the main transcript workspace.
+    // Keep cancellation reachable even with the inspector closed.
+    var showMainAction:Bool{!inspector && (busy || autoStarting)}
+}
+
 struct UpdateRelease:Decodable {
     struct Asset:Decodable {
         let name:String
@@ -351,7 +364,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.8.3"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.8.4"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -454,6 +467,11 @@ final class Studio: ObservableObject {
     @Published var speechLanguage=UserDefaults.standard.string(forKey:"speechLanguage") ?? "fa" {didSet{if !captureMode{UserDefaults.standard.set(speechLanguage,forKey:"speechLanguage")}}}
     @Published var page:WorkspacePage? = .transcript
     @Published var inspectorVisible=true
+    @Published var completedDetailsVisible=false
+    @Published var reviewToolsVisible=true
+    var workspaceVisibility:WorkspaceVisibility{
+        WorkspaceVisibility(completed:state == .done,busy:busy,autoStarting:autoStarting,inspector:inspectorVisible,completedDetails:completedDetailsVisible)
+    }
     @Published var enhancement=AudioEnhancement.simple
     @Published private(set) var jobEnhancement=AudioEnhancement.simple
     @Published var enhancementStage=false
@@ -1046,7 +1064,9 @@ final class Studio: ObservableObject {
     @Published var audio:URL?
     @Published var destination=URL(fileURLWithPath:UserDefaults.standard.string(forKey:"outputDirectory") ?? FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent(Studio.storageName,isDirectory:true).path,isDirectory:true)
     @Published var start="00:00:00"
-    @Published var state:JobState = .idle
+    @Published var state:JobState = .idle{
+        didSet{if oldValue != state{completedDetailsVisible=false}}
+    }
     @Published var progress=0.0
     @Published var error=""
     @Published var stem:URL?
@@ -2588,12 +2608,17 @@ struct StudioView:View {
                     Spacer(minLength:0)
                     Button{s.openProject()}label:{Image(systemName:"folder")}.buttonStyle(.bordered).help(t("باز کردن پروژه","Open project")).disabled(s.busy || s.autoStarting || s.dialogOpen)
                     Button{s.saveProjectManually()}label:{Image(systemName:"square.and.arrow.down")}.buttonStyle(.bordered).help(t("ذخیره پروژه","Save project")).disabled(s.audio==nil || s.dialogOpen)
+                    if s.workspaceVisibility.showCompletedToggle{
+                        completedDetailsToggle(w.transcript)
+                    }
                     Button{s.inspectorVisible.toggle()}label:{Image(systemName:s.fa ? "sidebar.left":"sidebar.right")}.buttonStyle(.bordered)
                         .help(t("نمایش تنظیمات پردازش","Toggle inspector"))
                 }
-                if !s.inspectorVisible{primaryAction}
-                if height<740 || w.transcript<500{compactTimeline}
-                else{timeline(w.transcript)}
+                if s.workspaceVisibility.showMainAction{primaryAction}
+                if s.workspaceVisibility.showProcessingCard{
+                    if height<740 || w.transcript<500{compactTimeline}
+                    else{timeline(w.transcript)}
+                }
                 transcriptArea(w.transcript)
                     .layoutPriority(1)
                 VStack(spacing:6){
@@ -2608,6 +2633,23 @@ struct StudioView:View {
         }.frame(maxWidth:.infinity,maxHeight:.infinity).background(base).clipped()
     }
 
+    func completedDetailsToggle(_ width:CGFloat)->some View{
+        let expanded=s.completedDetailsVisible
+        let title=expanded ? t("جمع کردن جزئیات تبدیل","Hide transcription details"):t("نمایش جزئیات تبدیل تکمیل‌شده","Show completed transcription details")
+        return Button{
+            withAnimation(.easeInOut(duration:0.18)){s.completedDetailsVisible.toggle()}
+        }label:{
+            HStack(spacing:5){
+                Image(systemName:"checkmark.circle.fill").foregroundStyle(.green)
+                if width>=650{Text(t("تبدیل تکمیل شد","Transcription complete")).font(uiFont(11,.medium)).lineLimit(1)}
+                Image(systemName:expanded ? "chevron.up":"chevron.down").font(.system(size:9,weight:.semibold)).foregroundStyle(.secondary)
+            }.padding(.horizontal,8).frame(height:28)
+                .background(raised,in:RoundedRectangle(cornerRadius:7))
+                .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(outline))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).help(title).accessibilityLabel(title)
+            .accessibilityValue(expanded ? t("باز","Expanded"):t("جمع‌شده","Collapsed"))
+    }
     var importSection:some View{
         VStack(alignment:.leading,spacing:12){
             Button{s.pickAudio()}label:{
@@ -2746,6 +2788,8 @@ struct StudioView:View {
                 Toggle(t("دنبال کردن استخراج زنده","Follow transcription"),isOn:$followLive)
                 Toggle(t("پیمایش خودکار هنگام پخش","Follow audio playback"),isOn:$followPlayback)
                 Button(s.playbackCaptionVisible ? t("پنهان کردن متن همگام","Hide playback transcript"):t("نمایش متن همگام","Show playback transcript")){s.playbackCaptionVisible.toggle()}
+                if s.segmentCount>0{Button(s.reviewToolsVisible ? t("جمع کردن ابزارهای بازبینی","Hide review tools"):t("نمایش ابزارهای بازبینی","Show review tools")){s.reviewToolsVisible.toggle()}}
+                if s.workspaceVisibility.showCompletedToggle{Button(s.completedDetailsVisible ? t("جمع کردن جزئیات تبدیل","Hide transcription details"):t("نمایش جزئیات تبدیل","Show transcription details")){s.completedDetailsVisible.toggle()}}
             }label:{toolbarNativeLabel(t("نمایش","View"),"slider.horizontal.3",compact:compact)}
             .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize().padding(.horizontal,5).frame(height:31).background(raised.opacity(0.55),in:RoundedRectangle(cornerRadius:8)).overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
             if !s.completed.isEmpty{
@@ -2786,6 +2830,8 @@ struct StudioView:View {
                 Toggle(t("دنبال کردن استخراج زنده","Follow transcription"),isOn:$followLive)
                 Toggle(t("پیمایش خودکار هنگام پخش","Follow audio playback"),isOn:$followPlayback)
                 Button(s.playbackCaptionVisible ? t("پنهان کردن متن همگام","Hide playback transcript"):t("نمایش متن همگام","Show playback transcript")){s.playbackCaptionVisible.toggle()}
+                if s.segmentCount>0{Button(s.reviewToolsVisible ? t("جمع کردن ابزارهای بازبینی","Hide review tools"):t("نمایش ابزارهای بازبینی","Show review tools")){s.reviewToolsVisible.toggle()}}
+                if s.workspaceVisibility.showCompletedToggle{Button(s.completedDetailsVisible ? t("جمع کردن جزئیات تبدیل","Hide transcription details"):t("نمایش جزئیات تبدیل","Show transcription details")){s.completedDetailsVisible.toggle()}}
             }
             Menu(t("پیمایش","Jump")){
                         Button(t("اولین رکورد","First segment")){jumpTo(s.includedSegments.first?.id)}.disabled(s.includedSegments.isEmpty)
@@ -2993,17 +3039,39 @@ struct StudioView:View {
             .background(base,in:RoundedRectangle(cornerRadius:8))
             .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
     }
+    func reviewToolsToggle(_ width:CGFloat)->some View{
+        let visible=s.reviewToolsVisible
+        let filtered=reviewFilter != .all || !search.isEmpty
+        let title=visible ? t("جمع کردن فیلترها و پیشرفت بازبینی","Hide filters and review progress"):t("نمایش فیلترها و پیشرفت بازبینی","Show filters and review progress")
+        return Button{
+            withAnimation(.easeInOut(duration:0.18)){s.reviewToolsVisible.toggle()}
+        }label:{
+            HStack(spacing:5){
+                Image(systemName:visible ? "rectangle.compress.vertical":"rectangle.expand.vertical")
+                    .font(.system(size:12,weight:.medium))
+                if width>=1000{Text(t("بازبینی","Review")).font(uiFont(11,.medium))}
+                if !visible && filtered{Circle().fill(accent).frame(width:5,height:5)}
+                Image(systemName:visible ? "chevron.up":"chevron.down").font(.system(size:8,weight:.semibold))
+            }.foregroundStyle(visible ? Color.secondary:accent)
+                .padding(.horizontal,7).frame(height:31)
+                .background(visible ? raised:accent.opacity(0.10),in:RoundedRectangle(cornerRadius:8))
+                .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(visible ? outline:accent.opacity(0.35)))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).help(title).accessibilityLabel(title)
+            .accessibilityValue(visible ? t("باز","Expanded"):t("جمع‌شده","Collapsed"))
+            .accessibilityHint(filtered ? t("فیلتر یا جستجو فعال است.","A filter or search is active."):"")
+    }
     func transcriptToolbar(_ width:CGFloat)->some View{
         VStack(alignment:.leading,spacing:width<500 ? 6:9){
             if width<500{
-                HStack(spacing:6){modeSelector;Spacer(minLength:0);compactReviewActions}
+                HStack(spacing:6){modeSelector;Spacer(minLength:0);if s.segmentCount>0{reviewToolsToggle(width)};compactReviewActions}
             }else if width>=650{
-                HStack(spacing:8){modeSelector;Spacer(minLength:4);toolbarActions(compact:width<800)}
+                HStack(spacing:8){modeSelector;Spacer(minLength:4);if s.segmentCount>0{reviewToolsToggle(width)};toolbarActions(compact:width<900)}
             }else{
-                HStack{modeSelector;Spacer(minLength:0)}
+                HStack{modeSelector;Spacer(minLength:0);if s.segmentCount>0{reviewToolsToggle(width)}}
                 HStack{toolbarActions(compact:width<530);Spacer(minLength:0)}
             }
-            if s.segmentCount>0{
+            if s.segmentCount>0 && s.reviewToolsVisible{
                 reviewChips(width)
                 if !s.completed.isEmpty{reviewProgress(width)}
                 HStack(spacing:7){
@@ -4087,7 +4155,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         window.toolbar=nil;installMenu();installBrand()
         toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
         window.center()
-        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui")){
+        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui")){
             window.orderBack(nil);window.contentView?.layoutSubtreeIfNeeded()
         }else{window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true);window.makeFirstResponder(host)}
         if !studio.captureMode{
@@ -4158,6 +4226,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             if CommandLine.arguments.contains("--test-workflow-integration"){
                 testWorkflow(folder);return
             }
+            if CommandLine.arguments.contains("--test-focus-workspace-ui"){testFocusWorkspace(folder);return}
             if CommandLine.arguments.contains("--test-review-progress-ui"){testReviewProgressUI(folder);return}
             if CommandLine.arguments.contains("--test-continuous-reader"){testContinuousReader(folder);return}
             if CommandLine.arguments.contains("--test-review-integration"){
@@ -4737,6 +4806,45 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             }
         }
     }
+    func testFocusWorkspace(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("focus-workspace-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
+        studio.fa=true;studio.page = .transcript;studio.jobLanguage="fa";studio.playbackCaptionVisible=false
+        studio.inspectorVisible=false;studio.duration=600;studio.processed=600;studio.progress=100
+        let a=LiveSegment(id:"focus-a",start:0,end:90,text:"این یک متن فارسی برای بررسی فضای ویرایش و تمرکز است.",language:"fa")
+        let b=LiveSegment(id:"focus-b",start:90,end:180,text:"این بخش برای بازبینی آماده است.",language:"fa")
+        studio.completed=[a,b];studio.approvedIDs=[a.id];studio.edits=[a.id:"متن اصلاح شده برای تست"];studio.state = .done
+        studio.reviewQuery="";studio.reviewFilterSelection = .all;studio.editingID=b.id
+        guard !studio.workspaceVisibility.showProcessingCard,!studio.workspaceVisibility.showMainAction,studio.workspaceVisibility.showCompletedToggle else{report("FAIL completed visibility");return}
+        let original=studio.completed,edits=studio.edits
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
+            self.capture(folder.appendingPathComponent("focus-completed-fa.png"))
+            self.studio.reviewToolsVisible=false
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                self.capture(folder.appendingPathComponent("focus-hidden-fa.png"))
+                guard self.studio.editingID==b.id,self.studio.completed==original,self.studio.edits==edits else{report("FAIL focus changed editor/data");return}
+                self.studio.completedDetailsVisible=true;self.studio.reviewToolsVisible=true
+                self.studio.reviewQuery="آماده";self.studio.reviewFilterSelection = .unreviewed
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                    guard self.studio.workspaceVisibility.showProcessingCard else{report("FAIL details restore");return}
+                    self.capture(folder.appendingPathComponent("focus-restored-fa.png"))
+                    self.studio.reviewToolsVisible=false
+                    guard self.studio.reviewQuery=="آماده",self.studio.reviewFilterSelection == .unreviewed,self.studio.editingID==b.id else{report("FAIL hidden filters changed");return}
+                    self.studio.state = .running
+                    guard self.studio.workspaceVisibility.showProcessingCard,!self.studio.workspaceVisibility.showCompletedToggle,!self.studio.completedDetailsVisible else{report("FAIL active status reset");return}
+                    self.studio.state = .failed
+                    guard self.studio.workspaceVisibility.showProcessingCard else{report("FAIL error hidden");return}
+                    self.studio.state = .done;self.studio.fa=false;self.studio.inspectorVisible=true
+                    self.window.setContentSize(NSSize(width:800,height:620))
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                        self.capture(folder.appendingPathComponent("focus-narrow-en.png"))
+                        self.studio.reviewToolsVisible=true
+                        guard self.studio.reviewQuery=="آماده",self.studio.reviewFilterSelection == .unreviewed,self.studio.edits==edits else{report("FAIL restored filter/data");return}
+                        report("PASS: completion collapse and restore, hidden main start, focus visibility, preserved edit/filter/data, active/error status and compact FA/EN layout")
+                    }
+                }
+            }
+        }
+    }
     func testReviewProgressUI(_ folder:URL){
         func report(_ value:String){try? value.write(to:folder.appendingPathComponent("review-progress-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
         studio.fa=true;studio.page = .transcript;studio.jobLanguage="fa";studio.playbackCaptionVisible=false
@@ -5135,6 +5243,17 @@ if CommandLine.arguments.contains("--test-model-folders"){
     try? fm.removeItem(at:base)
     exit(0)
 }
+if CommandLine.arguments.contains("--test-workspace-visibility"){
+    var count=0
+    for done in [false,true]{for busy in [false,true]{for setup in [false,true]{for inspector in [false,true]{for expanded in [false,true]{
+        let v=WorkspaceVisibility(completed:done,busy:busy,autoStarting:setup,inspector:inspector,completedDetails:expanded)
+        precondition(v.showCompletedToggle == (done && !busy && !setup))
+        precondition(v.showProcessingCard == (!done || busy || setup || expanded))
+        precondition(v.showMainAction == (!inspector && (busy || setup)))
+        count+=1
+    }}}}}
+    print("\(count) workspace visibility tests passed");exit(0)
+}
 if CommandLine.arguments.contains("--test-review-progress"){
     func segment(_ id:String,_ a:Double,_ b:Double)->LiveSegment{LiveSegment(id:id,start:a,end:b,text:id,language:"fa")}
     let a=segment("a",10,30),b=segment("b",20,40),c=segment("c",50,60),d=segment("d",60,70)
@@ -5255,5 +5374,5 @@ if CommandLine.arguments.contains("--test-timecode"){
 let app=NSApplication.shared
 let delegate=AppDelegate()
 app.delegate=delegate
-app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui")) ? .accessory:.regular)
+app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui")) ? .accessory:.regular)
 app.run()
