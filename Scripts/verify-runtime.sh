@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 APP="${1:?Usage: verify-runtime.sh '/path/Whisper Local.app'}"
-for binary in "$APP/Contents/MacOS/WhisperLocal" "$APP/Contents/Resources/Engine/whisper-runtime" "$APP/Contents/Resources/Engine/whisper-worker"; do
+for binary in "$APP/Contents/MacOS/WhisperLocal" "$APP/Contents/Resources/Engine/whisper-runtime" "$APP/Contents/Resources/Engine/whisper-worker" "$APP/Contents/Resources/Engine/whisper-quantize"; do
   test -x "$binary"
   /usr/bin/file "$binary" | grep -q arm64
   /usr/bin/otool -L "$binary" | tail -n +2 | awk '{print $1}' | while IFS= read -r lib; do
@@ -12,6 +12,8 @@ for binary in "$APP/Contents/MacOS/WhisperLocal" "$APP/Contents/Resources/Engine
   done
   /usr/bin/vtool -show-build "$binary"
 done
+test -s "$APP/Contents/Resources/Models.json"
+test -s "$APP/Contents/Resources/ModelHeaders/taraneh-wbase-fp16.header"
 test ! -e "$APP/Contents/Resources/transcribe.py"
 test ! -e "$APP/Contents/Resources/download_model.py"
 /usr/bin/codesign --verify --deep --strict "$APP"

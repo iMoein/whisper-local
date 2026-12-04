@@ -6,7 +6,7 @@
 
 Whisper Local converts audio and video speech to timestamped text on your Mac without a cloud transcription service. It has a bilingual, native SwiftUI interface with Persian RTL and English LTR layouts, and uses the Metal-accelerated whisper.cpp engine.
 
-## Version 2.6.0 — Self-contained installation
+## Version 2.7.0 — Persian models and optional audio enhancement
 
 Whisper Local is publicly distributed through GitHub Releases. Feedback and bug reports are welcome through [Issues](https://github.com/iMoein/whisper-local/issues).
 
@@ -28,6 +28,8 @@ Actual app views captured with local paths redacted for publication.
 
 ![Transcript editor](docs/screenshots/whisper-editor-en.png)
 
+![Audio sample comparison](docs/screenshots/whisper-enhancement-fa.png)
+
 ![Hardware monitoring](docs/screenshots/whisper-monitor-en.png)
 
 ## Features
@@ -38,7 +40,7 @@ Actual app views captured with local paths redacted for publication.
 - Import or drag/drop audio/video; single masked HH:MM:SS start-time input with validation; supports Persian and Latin digits.
 - Searchable language selection and full-row model/language controls. Persian UI uses Vazirmatn for numeric counters as well as text.
 - Model library, in-app downloads with pause/resume, retries, disk-space checks and SHA-256 verification. Download & transcribe downloads the selected missing model with explicit user approval, verifies it, and starts the requested transcription.
-- Configurable shared model and output directories. Existing compatible models can be reused.
+- Multiple registered model folders with a separate default download location; adding or removing references never deletes model files. Existing compatible models can be reused.
 - Apple Metal acceleration; one transcription job at a time.
 - Live segment previews from whisper.cpp callbacks, committed text, language detection, audio covered/remaining, wall-clock time and estimated processing time.
 - Search and copy the transcript, follow live updates, seek the native media player to timestamps, and export TXT/SRT/LOG. Completed chunks remain after stopping. Provisional text may be revised before a chunk is committed.
@@ -66,13 +68,23 @@ From 2.4.0 onward, Whisper Local checks GitHub Releases at launch and every six 
 
 ## Models
 
-| Model | Download size | Trade-off |
-| --- | ---: | --- |
-| Small Q5 | 190 MB | Lightweight and fast |
-| Large V3 Turbo Q5 | 574 MB | Balanced speed and quality |
-| Large V3 Full | 3.10 GB | Highest precision among these options; substantial memory requirements |
+| Model | Initial transfer (up to) | Ready size |
+| --- | ---: | ---: |
+| Small Q5 | 190 MB | 190 MB |
+| Large V3 Turbo Q5 | 574 MB | 574 MB |
+| Large V3 Full | 3.10 GB | 3.10 GB |
+| Persian V3 Turbo V4 FP16 | 1.62 GB | 1.62 GB |
+| Persian V3 Turbo V4 Q5 | 1.62 GB | 574 MB |
+| Persian V3 Turbo Q5 (legacy) | 574 MB | 574 MB |
+| Taraneh WBase FP16 | 290 MB | 148 MB |
+| Taraneh WMedium FP16 | 3.06 GB | 1.53 GB |
+| Taraneh WLarge FP16 | 6.17 GB | 3.10 GB |
 
-Model downloads come directly from the [upstream GGML model repository](https://huggingface.co/ggerganov/whisper.cpp). Audio is processed locally, even when no internet connection is available. Model selection checks file size; models downloaded through the app also receive SHA-256 verification before being installed. A partial download is not treated as installed.
+Choose a model and let the app handle download, verification and preparation. Source weights already present in registered folders are reused after verification. The Q5 V4 and Taraneh models are prepared locally with a bundled native quantizer/converter; initial setup may temporarily require the source plus output size. Source weights are not bundled. See [model registry](Resources/Models.json) for pinned revisions, sizes, hashes, upstream links and licenses. The original three IDs are unchanged. Existing files are located by size and verified with SHA-256 before use. Persian model choices are experimental quality options, not a measured ranking; the legacy Q5 is not V4. Full-size models can be heavy on 8 GB Macs.
+
+## Optional audio enhancement
+
+Enable Audio enhancement in transcription settings. Choose gentle, balanced or strong noise reduction; optional clarity, volume normalization and click suppression are under More settings. Simple is the default. The native DSP pipeline is not DeepFilterNet and needs no external tools. Compare sample lets you choose 15, 30 or 60 seconds, listen to both versions and compare transcripts with the same model and language. The two samples share a single PCM decode. Full processing uses bounded chunks with padding and trimming to retain the original timeline. Enhanced projects use schema 2 to prevent older apps silently resuming without the saved pipeline; older projects still open normally. All audio stays on-device. Enhancement may degrade recognition; no general accuracy improvement is claimed.
 
 ## Install (2.6.0 and later)
 

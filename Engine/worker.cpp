@@ -26,9 +26,37 @@ static std::vector<float> wav(const std::string& path){
  }
  if(!fmt||samples.empty())throw std::runtime_error("Expected 16k mono PCM");return samples;
 }
+// Model tokens can contain incomplete or invalid UTF-8 byte sequences.
+// Preserve every valid sequence and explicitly mark damaged bytes with U+FFFD.
+// JSON output must always be Unicode, both in live events and final results.
+static std::string valid_utf8(const char* value, size_t& replacements){
+ std::string output;
+ if(!value)return output;
+ const auto* p=reinterpret_cast<const unsigned char*>(value);
+ const size_t n=std::strlen(value);
+ output.reserve(n);
+ for(size_t i=0;i<n;){
+  const unsigned char c=p[i];
+  if(c<0x80){output.push_back(static_cast<char>(c));++i;continue;}
+  size_t len=0;
+  if(c>=0xc2&&c<=0xdf)len=2;
+  else if(c>=0xe0&&c<=0xef)len=3;
+  else if(c>=0xf0&&c<=0xf4)len=4;
+  bool ok=len!=0 && len<=n-i;
+  if(ok){
+   for(size_t j=1;j<len;++j)if((p[i+j]&0xc0)!=0x80){ok=false;break;}
+   if(ok&&((c==0xe0&&p[i+1]<0xa0)||(c==0xed&&p[i+1]>=0xa0)||(c==0xf0&&p[i+1]<0x90)||(c==0xf4&&p[i+1]>=0x90)))ok=false;
+  }
+  if(ok){output.append(reinterpret_cast<const char*>(p+i),len);i+=len;}
+  else{output.append("\xef\xbf\xbd",3);++replacements;++i;}
+ }
+ return output;
+}
 static void quote(std::ostream& out,const char* value){
- out<<'"';for(const unsigned char* p=(const unsigned char*)value;*p;p++){
-  unsigned char c=*p;
+ size_t repaired=0;
+ const std::string clean=valid_utf8(value,repaired);
+ if(repaired)std::cerr<<"[WARN] Replaced "<<repaired<<" invalid UTF-8 byte(s) in model output; review replacement markers."<<std::endl;
+ out<<'"';for(const unsigned char c:clean){
   if(c=='"'||c=='\\')out<<'\\'<<c;
   else if(c<32){const char* hex="0123456789abcdef";out<<"\\u00"<<hex[c>>4]<<hex[c&15];}
   else out<<c;
@@ -45,6 +73,16 @@ static void segment_event(whisper_context*,whisper_state* state,int n_new,void*)
  }
 }
 int main(int argc,char** argv){
+ if(argc==2 && std::string(argv[1])=="--test-utf8"){
+  size_t repaired=0;
+  const std::string good="\xd8\xb3\xd9\x84\xd8\xa7\xd9\x85 \xf0\x9f\x98\x80";
+  if(valid_utf8(good.c_str(),repaired)!=good || repaired)return 10;
+  const std::string bad="A\xdb" "B\xed\xa0\x80" "C\xf4\x90\x80\x80" "D\xe2\x82";
+  const std::string expected="A\xef\xbf\xbd" "B\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd" "C\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd" "D\xef\xbf\xbd\xef\xbf\xbd";
+  if(valid_utf8(bad.c_str(),repaired)!=expected || repaired!=10)return 11;
+  std::cout<<"PASS UTF-8 valid Persian/emoji preservation and invalid/truncated/surrogate/out-of-range byte repair"<<std::endl;
+  return 0;
+ }
  if(argc!=4 && argc!=5)return 2;
  const std::string lang=argc==5?argv[4]:"fa";
  if(lang!="auto" && whisper_lang_id(lang.c_str())<0){std::cerr<<"Unsupported language"<<std::endl;return 2;}
@@ -74,6 +112,6 @@ int main(int argc,char** argv){
     quote(out,whisper_full_get_segment_text(ctx.get(),i));out<<'}';
    }
    out<<"]}";out.close();if(!out)throw std::runtime_error("Write failed");std::cout<<"DONE"<<std::endl;
-  }catch(const std::exception&){std::cout<<"ERROR"<<std::endl;}
+  }catch(const std::exception& e){std::cerr<<"[ERROR] "<<e.what()<<std::endl;std::cout<<"ERROR "<<e.what()<<std::endl;}
  }
 }

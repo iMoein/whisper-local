@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.7.0 — Persian models and optional speech enhancement
+- Nine registered models: three original general models and six Persian-specialized variants; checksum-pinned sources, automatic native conversion/quantization, resumable downloads and multiple model folders.
+- Optional native DSP enhancement: gentle/balanced/strong noise reduction, speech clarity, volume normalization and click suppression. Compare original and enhanced audio/transcripts in a selectable 15/30/60-second sample.
+- Store pipeline and engine version with enhanced projects (schema 2), preserve original timing and resume at committed checkpoints; legacy projects use Simple mode.
+- Review toolbar, visible status filters, RTL search, collapsible synchronized caption above playback and compact layout.
+- Repair invalid model UTF-8 bytes with visible replacement markers; report engine errors without discarding committed text.
+- Tested local inference, automatic preparation, real resumed transfer, A/B playback/cancellation, stop/reopen/resume, MP4 with nonzero start and a Persian speech sample. Further accuracy/RAM benchmarks and neural denoising remain open.
+
 ## 2.6.0 — Self-contained native runtime
 - Replace Python transcription and downloader orchestration with bundled Swift runtime, AVFoundation PCM decoding, and CryptoKit SHA-256 verification.
 - Preserve 60-second committed chunks, resume, raw outputs, editor and waveform. No manual runtime installation.

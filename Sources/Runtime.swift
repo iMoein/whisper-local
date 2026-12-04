@@ -83,16 +83,70 @@ final class LineReader {
         }
     }
 }
-struct Model {
-    let name: String
-    let size: Int64
-    let sha: String
+struct PreparationInput: Codable {
+    let name:String
+    let size:Int64
+    let sha:String
+    let url:String
 }
-let models: [String: Model] = [
-    "small": Model(name: "ggml-small-q5_1.bin", size: 190085487, sha: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb"),
-    "turbo": Model(name: "ggml-large-v3-turbo-q5_0.bin", size: 574041195, sha: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"),
-    "large": Model(name: "ggml-large-v3.bin", size: 3095033483, sha: "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2")
-]
+struct PreparationRecipe: Codable {
+    let kind:String
+    let inputs:[PreparationInput]
+    let header:String?
+    let headerSHA:String?
+    let tensorCount:Int?
+    var downloadSize:Int64{inputs.reduce(0){$0+$1.size}}
+    static func safeName(_ name:String)->Bool{!name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\\") && URL(fileURLWithPath:name).lastPathComponent==name}
+    static func validSHA(_ sha:String)->Bool{sha.count==64 && sha.allSatisfy{"0123456789abcdef".contains($0)}}
+    static func validURL(_ value:String)->Bool{
+        guard let c=URLComponents(string:value),c.scheme=="https",c.host=="huggingface.co",c.user==nil,c.password==nil,c.port==nil,c.path.contains("/resolve/") else{return false}
+        return true
+    }
+    var valid:Bool{
+        guard !inputs.isEmpty,inputs.count<=8,Set(inputs.map(\.name)).count==inputs.count,inputs.allSatisfy({Self.safeName($0.name) && $0.size>0 && $0.size<20_000_000_000 && Self.validSHA($0.sha) && Self.validURL($0.url)}) else{return false}
+        if kind=="q5_0"{return inputs.count==1 && inputs[0].name.hasSuffix(".bin")}
+        if kind=="safetensors-fp16",let h=header,let sha=headerSHA,let count=tensorCount{
+            return Self.safeName(h) && Self.validSHA(sha) && count>0 && count<=3000 && inputs.allSatisfy{$0.name.hasSuffix(".safetensors")}
+        }
+        return false
+    }
+}
+struct CatalogEntry: Codable {
+    let id:String
+    let name:String
+    let title:String
+    let size:Int64
+    let sha:String
+    let downloadURL:String?
+    let group:String
+    let license:String
+    let source:String
+    var preparation:PreparationRecipe?=nil
+    var obtainable:Bool{downloadURL != nil || preparation != nil}
+    var downloadSize:Int64{downloadURL != nil ? size:(preparation?.downloadSize ?? size)}
+}
+enum ModelCatalog {
+    static let builtin:[CatalogEntry] = [
+        CatalogEntry(id:"small",name:"ggml-small-q5_1.bin",title:"Small Q5",size:190085487,sha:"ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",downloadURL:"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",group:"general",license:"MIT",source:"ggerganov/whisper.cpp"),
+        CatalogEntry(id:"turbo",name:"ggml-large-v3-turbo-q5_0.bin",title:"Large V3 Turbo Q5",size:574041195,sha:"394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",downloadURL:"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",group:"general",license:"MIT",source:"ggerganov/whisper.cpp"),
+        CatalogEntry(id:"large",name:"ggml-large-v3.bin",title:"Large V3 Full",size:3095033483,sha:"64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2",downloadURL:"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin",group:"general",license:"MIT",source:"ggerganov/whisper.cpp")
+    ]
+    static func load(_ url:URL)->[CatalogEntry]{
+        guard let data=try? Data(contentsOf:url),let extra=try? JSONDecoder().decode([CatalogEntry].self,from:data) else{return builtin}
+        var result=builtin
+        for e in extra {
+            guard !e.id.isEmpty,!e.name.isEmpty,e.name.hasSuffix(".bin"),URL(fileURLWithPath:e.name).lastPathComponent==e.name,!e.name.contains("/"),!e.name.contains("\\"),e.size>0,e.sha.count==64,e.sha.allSatisfy({"0123456789abcdef".contains($0)}),!result.contains(where:{$0.id==e.id || $0.name==e.name}) else{continue}
+            if !PreparationRecipe.safeName(e.id){continue}
+            if let url=e.downloadURL,!PreparationRecipe.validURL(url){continue}
+            if let prep=e.preparation,!prep.valid{continue}
+            result.append(e)
+        }
+        return result
+    }
+}
+typealias Model=CatalogEntry
+let modelCatalogURL=URL(fileURLWithPath:CommandLine.arguments[0]).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Models.json")
+let models=Dictionary(uniqueKeysWithValues:ModelCatalog.load(modelCatalogURL).map{($0.id,$0)})
 func size(_ url: URL) throws -> Int64 {
     let attrs = try fm.attributesOfItem(atPath: url.path)
     guard let n = attrs[.size] as? NSNumber else { throw Failure("Cannot determine file size") }
@@ -109,11 +163,12 @@ func digest(_ url: URL) throws -> String {
     return hash.finalize().map { String(format: "%02x", $0) }.joined()
 }
 func verify(_ url: URL, _ model: Model) throws -> Bool {
-    guard try size(url) == model.size else { return false }
+    guard regularSize(url)==model.size else{return false}
     return try digest(url) == model.sha
 }
-func download(_ modelID: String, _ directory: URL) throws {
-    guard let model = models[modelID] else { throw Failure("Unknown model") }
+func fetchArtifact(_ model:Model,_ directory:URL,completed:Int64=0,total:Int64?=nil,announceDone:Bool=true)throws {
+    guard let url=model.downloadURL else{throw Failure("No download source")}
+    let transferTotal=total ?? model.size
     try fm.createDirectory(at: directory, withIntermediateDirectories: true)
     let target = directory.appendingPathComponent(model.name)
     let partial = directory.appendingPathComponent(model.name + ".download.part")
@@ -127,10 +182,10 @@ func download(_ modelID: String, _ directory: URL) throws {
     if fm.fileExists(atPath: target.path) {
         say("VERIFYING")
         guard try verify(target, model) else { throw Failure("An existing model is invalid; move it to a backup location before downloading.") }
-        say("DONE"); return
+        if announceDone{say("DONE")}; return
     }
+    if fm.fileExists(atPath:partial.path),regularSize(partial)==nil{throw Failure("Invalid partial file")}
     guard !fm.fileExists(atPath: legacy.path) else { throw Failure("An external partial download exists. Finish or stop the other downloader first.") }
-    let url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/" + model.name
     for attempt in 0..<12 {
         try cancellation.check()
         let n = fm.fileExists(atPath: partial.path) ? try size(partial) : 0
@@ -140,6 +195,11 @@ func download(_ modelID: String, _ directory: URL) throws {
         guard let free = attrs[.systemFreeSize] as? NSNumber, free.int64Value >= model.size - n + 32 * 1024 * 1024 else { throw Failure("Not enough free disk space.") }
         say("DOWNLOADING \(attempt + 1)")
         let task = try cancellation.launch("/usr/bin/curl", ["-q", "--proto", "=https", "--proto-redir", "=https", "--location", "--fail", "--continue-at", "-", "--connect-timeout", "30", "--speed-limit", "1024", "--speed-time", "90", "--silent", "--show-error", "--output", partial.path, url])
+        while task.isRunning {
+            if cancellation.cancelled{task.terminate();break}
+            say("TRANSFER "+String(completed+min(model.size,regularSize(partial) ?? 0))+" "+String(transferTotal))
+            Thread.sleep(forTimeInterval:0.4)
+        }
         task.waitUntilExit(); cancellation.remove(task)
         try cancellation.check()
         if fm.fileExists(atPath: partial.path), try size(partial) == model.size { break }
@@ -159,7 +219,361 @@ func download(_ modelID: String, _ directory: URL) throws {
     // Atomic no-overwrite publication, compatible with the legacy lock and part files.
     guard link(partial.path, target.path) == 0 else { throw Failure("Cannot publish verified model; partial file retained.") }
     try fm.removeItem(at: partial)
+    say("TRANSFER "+String(completed+model.size)+" "+String(transferTotal))
+    if announceDone{say("DONE")}
+}
+
+// Native model preparation from checksum-pinned public weights. No model code is executed.
+let resourcesURL = URL(fileURLWithPath:CommandLine.arguments[0]).deletingLastPathComponent().deletingLastPathComponent()
+func regularSize(_ url:URL)->Int64? {
+    guard let a=try? fm.attributesOfItem(atPath:url.path),a[.type] as? FileAttributeType == .typeRegular,let n=a[.size] as? NSNumber else{return nil}
+    return n.int64Value
+}
+func safeDirectory(_ url:URL)throws {
+    try fm.createDirectory(at:url,withIntermediateDirectories:true)
+    let a=try fm.attributesOfItem(atPath:url.path)
+    guard a[.type] as? FileAttributeType == .typeDirectory else{throw Failure("Invalid model preparation directory")}
+}
+func freeSpace(_ directory:URL,_ needed:Int64)throws {
+    let a=try fm.attributesOfFileSystem(forPath:directory.path)
+    guard let n=a[.systemFreeSize] as? NSNumber,n.int64Value>=needed+32*1024*1024 else{throw Failure("Not enough free storage. Select a model folder with more free space.")}
+}
+func matches(_ url:URL,_ input:PreparationInput)throws->Bool {
+    guard regularSize(url)==input.size else{return false}
+    return try digest(url)==input.sha
+}
+func verifiedInput(_ input:PreparationInput,_ search:[URL])throws->URL? {
+    var seen=Set<String>()
+    for dir in search {
+        try cancellation.check()
+        let url=dir.appendingPathComponent(input.name)
+        guard seen.insert(url.standardizedFileURL.path).inserted,regularSize(url)==input.size else{continue}
+        say("VERIFYING")
+        if try matches(url,input){return url}
+    }
+    return nil
+}
+func little<T:FixedWidthInteger>(_ x:T)->Data {
+    var v=x.littleEndian;return withUnsafeBytes(of:&v){Data($0)}
+}
+func readExact(_ f:FileHandle,_ count:Int)throws->Data {
+    guard let d=try f.read(upToCount:count),d.count==count else{throw Failure("Incomplete model weights")}
+    return d
+}
+struct SafeTensor:Decodable {
+    let dtype:String
+    let shape:[Int]
+    let data_offsets:[UInt64]
+}
+let tensorMap:[String:String] = [
+    "self_attn.k_proj":"attn.key","self_attn.q_proj":"attn.query","self_attn.v_proj":"attn.value","self_attn.out_proj":"attn.out",
+    "self_attn_layer_norm":"attn_ln","encoder_attn.k_proj":"cross_attn.key","encoder_attn.q_proj":"cross_attn.query","encoder_attn.v_proj":"cross_attn.value","encoder_attn.out_proj":"cross_attn.out","encoder_attn_layer_norm":"cross_attn_ln",
+    "fc1":"mlp.0","fc2":"mlp.2","final_layer_norm":"mlp_ln","encoder.layer_norm.bias":"encoder.ln_post.bias","encoder.layer_norm.weight":"encoder.ln_post.weight","encoder.embed_positions.weight":"encoder.positional_embedding","decoder.layer_norm.bias":"decoder.ln.bias","decoder.layer_norm.weight":"decoder.ln.weight","decoder.embed_positions.weight":"decoder.positional_embedding","decoder.embed_tokens.weight":"decoder.token_embedding.weight"
+]
+func tensorName(_ key:String)throws->String {
+    guard key.hasPrefix("model.") else{throw Failure("Unsupported tensor name")}
+    let n=String(key.dropFirst(6)),parts=n.components(separatedBy:".")
+    guard parts.count>=2 else{throw Failure("Invalid tensor name")}
+    if parts[1]=="layers" {
+        guard parts.count>=5,let m=tensorMap[parts[3..<(parts.count-1)].joined(separator:".")] else{throw Failure("Unsupported tensor mapping")}
+        return [parts[0],"blocks",parts[2],m,parts.last!].joined(separator:".")
+    }
+    return tensorMap[n] ?? n
+}
+func convertTensorData(_ data:Data,from32:Bool,to32:Bool)->Data {
+    if from32==to32{return data}
+    if from32{
+        var output=[UInt16](repeating:0,count:data.count/4)
+        data.withUnsafeBytes { src in
+            for i in output.indices {
+                let v=src.loadUnaligned(fromByteOffset:i*4,as:UInt32.self)
+                output[i]=Float16(Float(bitPattern:UInt32(littleEndian:v))).bitPattern.littleEndian
+            }
+        }
+        return output.withUnsafeBytes{Data($0)}
+    }
+    var output=[UInt32](repeating:0,count:data.count/2)
+    data.withUnsafeBytes { src in
+        for i in output.indices {
+            let v=src.loadUnaligned(fromByteOffset:i*2,as:UInt16.self)
+            output[i]=Float(Float16(bitPattern:UInt16(littleEndian:v))).bitPattern.littleEndian
+        }
+    }
+    return output.withUnsafeBytes{Data($0)}
+}
+func convertSafetensors(_ recipe:PreparationRecipe,_ inputs:[URL],_ output:URL)throws {
+    guard let header=recipe.header,let checksum=recipe.headerSHA,let expected=recipe.tensorCount else{throw Failure("Missing model format metadata")}
+    let h=resourcesURL.appendingPathComponent("ModelHeaders").appendingPathComponent(header)
+    guard try digest(h)==checksum else{throw Failure("Model format metadata failed verification")}
+    let prefix=try Data(contentsOf:h)
+    guard prefix.count<2*1024*1024,prefix.count>48 else{throw Failure("Invalid model header")}
+    guard fm.createFile(atPath:output.path,contents:nil,attributes:[.posixPermissions:0o600]) else{throw Failure("Cannot create prepared model")}
+    let out=try FileHandle(forWritingTo:output);defer{try? out.close()}
+    try out.write(contentsOf:prefix)
+    var seen=Set<String>()
+    var count=0
+    for shard in inputs{
+        let sf=try FileHandle(forReadingFrom:shard);defer{try? sf.close()}
+        let headerSize=UInt64(littleEndian:try readExact(sf,8).withUnsafeBytes{$0.loadUnaligned(as:UInt64.self)})
+        guard headerSize>0,headerSize<20*1024*1024,let length=regularSize(shard) else{throw Failure("Invalid tensor header")}
+        let bytes=try readExact(sf,Int(headerSize))
+        guard var raw=try JSONSerialization.jsonObject(with:bytes) as? [String:Any] else{throw Failure("Invalid tensor table")}
+        raw.removeValue(forKey:"__metadata__")
+        let tensors=try JSONDecoder().decode([String:SafeTensor].self,from:JSONSerialization.data(withJSONObject:raw))
+        let base=8+headerSize
+        guard base<=UInt64(length) else{throw Failure("Truncated tensor table")}
+        for key in tensors.keys.sorted(){
+            try cancellation.check()
+            guard let t=tensors[key],t.dtype=="F32" || t.dtype=="F16",t.data_offsets.count==2,t.shape.count>0,t.shape.count<=3,t.shape.allSatisfy({$0>0 && $0<=100000}) else{throw Failure("Unsupported tensor data")}
+            let name=try tensorName(key);guard seen.insert(name).inserted else{throw Failure("Duplicate tensor")}
+            var shape=t.shape
+            let bias=["encoder.conv1.bias","encoder.conv2.bias"].contains(name)
+            if bias{shape.append(1)}
+            let fp32=shape.count<2 || bias || name=="encoder.positional_embedding" || name=="decoder.positional_embedding"
+            let from32=t.dtype=="F32",inputStride=from32 ? 4:2
+            let n=shape.reduce(UInt64(1)){$0*UInt64($1)}
+            let start=t.data_offsets[0],end=t.data_offsets[1]
+            guard end>=start,end-start==n*UInt64(inputStride),end<=UInt64(length)-base else{throw Failure("Invalid tensor offsets")}
+            let nameBytes=Data(name.utf8)
+            try out.write(contentsOf:little(Int32(shape.count)));try out.write(contentsOf:little(Int32(nameBytes.count)));try out.write(contentsOf:little(Int32(fp32 ? 0:1)))
+            for dim in shape.reversed(){try out.write(contentsOf:little(Int32(dim)))}
+            try out.write(contentsOf:nameBytes);try sf.seek(toOffset:base+start)
+            var remaining=n
+            while remaining>0{
+                try cancellation.check()
+                let take=Int(min(remaining,UInt64(2*1024*1024)))
+                let input=try readExact(sf,take*inputStride)
+                try out.write(contentsOf:convertTensorData(input,from32:from32,to32:fp32))
+                remaining-=UInt64(take)
+            }
+            count+=1
+            if count%10==0 || count==expected{say("PREPARING_PROGRESS "+String(count)+" "+String(expected))}
+        }
+    }
+    guard count==expected else{throw Failure("Incomplete tensor set")}
+    try out.synchronize()
+}
+func prepareModel(_ model:Model,_ recipe:PreparationRecipe,_ directory:URL,_ search:[URL])throws {
+    try safeDirectory(directory)
+    let target=directory.appendingPathComponent(model.name)
+    let lockURL=directory.appendingPathComponent(model.name+".download.lock")
+    let fd=open(lockURL.path,O_CREAT | O_RDWR | O_NOFOLLOW,0o600)
+    guard fd>=0 else{throw Failure("Cannot lock model folder")}
+    defer{close(fd)}
+    guard flock(fd,LOCK_EX | LOCK_NB)==0 else{throw Failure("Another task is preparing this model")}
+    defer{flock(fd,LOCK_UN)}
+    if fm.fileExists(atPath:target.path){
+        say("VERIFYING");guard try verify(target,model) else{throw Failure("Existing model is invalid; its file was preserved.")}
+        say("DONE");return
+    }
+    let staging=directory.appendingPathComponent(".whisper-preparation",isDirectory:true)
+    try safeDirectory(staging)
+    let cache=staging.appendingPathComponent(model.id,isDirectory:true)
+    try safeDirectory(cache)
+    let output=cache.appendingPathComponent("prepared.bin")
+    // Only our temporary output is discarded. Source weights and partial transfers are preserved on cancellation.
+    if fm.fileExists(atPath:output.path){
+        if try verify(output,model){
+            try cancellation.check()
+            guard link(output.path,target.path)==0 else{throw Failure("Cannot publish verified model")}
+            try fm.removeItem(at:output);say("DONE");return
+        }
+        guard regularSize(output) != nil else{throw Failure("Invalid temporary model file")}
+        try fm.removeItem(at:output)
+    }
+    var resolved:[URL?]=[]
+    var needed=model.size
+    let total=recipe.inputs.reduce(Int64(0)){$0+$1.size}
+    for input in recipe.inputs{
+        let found=try verifiedInput(input,[cache]+search)
+        resolved.append(found)
+        if found==nil {
+            let part=cache.appendingPathComponent(input.name+".download.part")
+            needed+=max(0,input.size-(regularSize(part) ?? 0))
+        }
+    }
+    try freeSpace(directory,needed)
+    var done:Int64=0
+    var inputs:[URL]=[]
+    for (i,input) in recipe.inputs.enumerated(){
+        try cancellation.check()
+        if let source=resolved[i] {inputs.append(source)}
+        else{
+            let entry=CatalogEntry(id:model.id,name:input.name,title:model.title,size:input.size,sha:input.sha,downloadURL:input.url,group:model.group,license:model.license,source:model.source)
+            try fetchArtifact(entry,cache,completed:done,total:total,announceDone:false)
+            inputs.append(cache.appendingPathComponent(input.name))
+        }
+        done+=input.size
+        say("TRANSFER "+String(done)+" "+String(total))
+    }
+    try cancellation.check()
+    try freeSpace(directory,model.size)
+    say("PREPARING")
+    if recipe.kind=="q5_0"{
+        guard inputs.count==1 else{throw Failure("Invalid quantization recipe")}
+        let executable=resourcesURL.appendingPathComponent("Engine/whisper-quantize")
+        guard fm.isExecutableFile(atPath:executable.path) else{throw Failure("Bundled model preparation engine unavailable")}
+        let task=try cancellation.launch(executable.path,[inputs[0].path,output.path,"q5_0"],error:FileHandle.nullDevice)
+        task.waitUntilExit();cancellation.remove(task);try cancellation.check()
+        guard task.terminationStatus==0 else{throw Failure("Could not prepare compact model")}
+    }else if recipe.kind=="safetensors-fp16"{
+        try convertSafetensors(recipe,inputs,output)
+    }else{throw Failure("Unsupported model preparation")}
+    say("VERIFYING")
+    guard try verify(output,model) else{throw Failure("Prepared model failed integrity check; source files retained.")}
+    try cancellation.check()
+    guard link(output.path,target.path)==0 else{throw Failure("Cannot publish verified model; temporary file preserved")}
+    try fm.removeItem(at:output)
+    for input in recipe.inputs{
+        let cached=cache.appendingPathComponent(input.name)
+        if regularSize(cached)==input.size{try? fm.removeItem(at:cached)}
+    }
     say("DONE")
+}
+func download(_ modelID:String,_ directory:URL,_ search:[URL])throws{
+    guard let model=models[modelID] else{throw Failure("Unknown model")}
+    if model.downloadURL != nil {try fetchArtifact(model,directory)}
+    else if let recipe=model.preparation{try prepareModel(model,recipe,directory,search)}
+    else{throw Failure("Model has no registered source")}
+}
+
+// Versioned, project-portable settings. Simple is the default and legacy behavior.
+enum EnhancementProfile:String,Codable,CaseIterable,Identifiable{
+    case gentle,balanced,strong
+    var id:String{rawValue}
+}
+struct AudioEnhancement:Codable,Equatable{
+    var enabled=false
+    var engine="native-dsp-v1"
+    var profile:EnhancementProfile = .balanced
+    var denoise=true
+    var clarity=true
+    var normalize=true
+    var declick=false
+    static let simple=AudioEnhancement()
+    var valid:Bool{engine=="native-dsp-v1" && (!enabled || denoise || clarity || normalize || declick)}
+    var signature:String{[engine,enabled ? "1":"0",profile.rawValue,denoise ? "1":"0",clarity ? "1":"0",normalize ? "1":"0",declick ? "1":"0"].joined(separator:":")}
+    func encoded()->String{(try? JSONEncoder().encode(self)).map{String(decoding:$0,as:UTF8.self)} ?? ""}
+}
+
+// Native speech enhancement, deterministic 16 kHz PCM -> same-length PCM.
+// Spectral noise estimation is conservative; not a trained neural model.
+struct SpeechDSP {
+    static let rate=16000.0
+    static let n=512
+    static let hop=256
+    static let window=(0..<n).map{0.5-0.5*cos(2*Double.pi*Double($0)/Double(n))}
+    static let reverse=(0..<n).map{v -> Int in
+        var a=v,b=0
+        for _ in 0..<9{b=(b<<1)|(a&1);a>>=1};return b
+    }
+    static let cosTable=(0..<n/2).map{cos(2*Double.pi*Double($0)/Double(n))}
+    static let sinTable=(0..<n/2).map{sin(2*Double.pi*Double($0)/Double(n))}
+    static func fft(_ r:inout [Double],_ im:inout [Double],inverse:Bool){
+        for i in 0..<n{let j=reverse[i];if i<j{r.swapAt(i,j);im.swapAt(i,j)}}
+        var m=2
+        while m<=n{
+            let half=m/2,step=n/m
+            for offset in stride(from:0,to:n,by:m){
+                for k in 0..<half{
+                    let a=offset+k,b=a+half,c=cosTable[k*step],s=sinTable[k*step]*(inverse ? 1:-1)
+                    let tr=c*r[b]-s*im[b],ti=s*r[b]+c*im[b],ar=r[a],ai=im[a]
+                    r[a]=ar+tr;im[a]=ai+ti;r[b]=ar-tr;im[b]=ai-ti
+                }
+            };m*=2
+        }
+        if inverse{for i in 0..<n{r[i]/=Double(n);im[i]/=Double(n)}}
+    }
+    static func spectrum(_ x:[Double],_ start:Int)->([Double],[Double]){
+        var r=[Double](repeating:0,count:n),i=r
+        for k in 0..<n{let p=start+k;if p>=0 && p<x.count{r[k]=x[p]*window[k]}}
+        fft(&r,&i,inverse:false);return(r,i)
+    }
+    static func process(_ data:Data,_ options:AudioEnhancement,progress:(Double)->Void={_ in})throws->Data{
+        guard options.valid,data.count%2==0 else{throw Failure("Invalid enhancement settings or PCM")}
+        guard options.enabled,!data.isEmpty else{return data}
+        var x=data.withUnsafeBytes{raw in (0..<data.count/2).map{Double(Int16(littleEndian:raw.loadUnaligned(fromByteOffset:$0*2,as:Int16.self)))/32768}}
+        try cancellation.check()
+        if options.declick && x.count>2{
+            // Only isolated high-amplitude impulses with quiet/similar neighbors.
+            for j in 1..<(x.count-1){
+                if j%16384==0{try cancellation.check()}
+                let a=x[j-1],b=x[j+1],v=x[j]
+                if abs(a-b)<0.035 && abs(v-(a+b)/2)>0.42 && abs(v)>4*max(0.04,max(abs(a),abs(b))){x[j]=(a+b)/2}
+            }
+        }
+        if options.clarity{
+            let hp=exp(-2*Double.pi*75/rate),presence=exp(-2*Double.pi*2400/rate)
+            var last=0.0,y=0.0,low=0.0
+            for j in x.indices{
+                if j%16384==0{try cancellation.check()}
+                let v=x[j];y=hp*(y+v-last);last=v
+                low=presence*low+(1-presence)*y
+                x[j]=y+0.20*(y-low)
+            }
+        }
+        progress(0.10)
+        if options.denoise{
+            let count=max(1,(x.count+hop-1)/hop)
+            let strideFrames=max(1,count/192)
+            var powers=[[Double]](repeating:[],count:n/2+1)
+            for f in stride(from:0,to:count,by:strideFrames){
+                try cancellation.check()
+                let (r,i)=spectrum(x,f*hop-hop)
+                for k in 0...n/2{powers[k].append(r[k]*r[k]+i[k]*i[k])}
+            }
+            // Per-band lower percentile of the observed spectrum. Floor gains
+            // deliberately retain speech and avoid hard gating/musical noise.
+            let noise=powers.map{p -> Double in let q=p.sorted();return q[min(q.count-1,Int(Double(q.count-1)*0.20))]}
+            let strength:Double=options.profile == .gentle ? 0.8:options.profile == .balanced ? 1.4:2.1
+            let floorGain:Double=options.profile == .gentle ? 0.50:options.profile == .balanced ? 0.25:0.126
+            var previous=[Double](repeating:1,count:n/2+1)
+            var output=[Double](repeating:0,count:x.count),weight=output
+            for f in 0...count{
+                try cancellation.check()
+                let start=f*hop-hop
+                var (r,i)=spectrum(x,start)
+                var gain=[Double](repeating:1,count:n/2+1)
+                for k in 0...n/2{
+                    let power=r[k]*r[k]+i[k]*i[k]
+                    let target=sqrt(max(floorGain*floorGain,1-strength*noise[k]/max(power,1e-14)))
+                    gain[k]=0.60*target+0.40*previous[k]
+                }
+                for k in 0...n/2{
+                    let g=0.6*gain[k]+0.2*gain[max(0,k-1)]+0.2*gain[min(n/2,k+1)]
+                    previous[k]=g;r[k]*=g;i[k]*=g
+                    if k>0 && k<n/2{r[n-k]*=g;i[n-k]*=g}
+                }
+                fft(&r,&i,inverse:true)
+                for k in 0..<n{let j=start+k;if j>=0 && j<x.count{let w=window[k];output[j]+=r[k]*w;weight[j]+=w*w}}
+                if f%64==0{progress(0.10+0.76*Double(f)/Double(count))}
+            }
+            for j in x.indices{x[j]=weight[j]>1e-9 ? output[j]/weight[j]:0}
+        }
+        progress(0.88)
+        if options.normalize{
+            // Smooth speech-band compression; no makeup amplification of silence.
+            var rms=0.0,gain=1.0
+            let alpha=exp(-1/(0.12*rate)),attack=exp(-1/(0.015*rate)),release=exp(-1/(0.18*rate))
+            for j in x.indices{
+                if j%16384==0{try cancellation.check()}
+                rms=alpha*rms+(1-alpha)*x[j]*x[j]
+                let level=sqrt(rms)
+                let target=level<0.008 ? 1:min(2.5,max(0.35,0.10/max(0.012,level)))
+                let a=target<gain ? attack:release
+                gain=a*gain+(1-a)*target
+                x[j]=max(-0.80,min(0.80,x[j]*gain))
+            }
+        }
+        var result=Data(count:data.count)
+        result.withUnsafeMutableBytes{raw in
+            for j in x.indices{
+                let sample=Int16(max(-32768,min(32767,(x[j]*32768).rounded())))
+                raw.storeBytes(of:sample.littleEndian,toByteOffset:j*2,as:Int16.self)
+            }
+        }
+        try cancellation.check();progress(1);return result
+    }
 }
 
 struct Media {
@@ -209,7 +623,7 @@ struct Media {
         try cancellation.check()
         guard reader.status == .completed else { throw reader.error ?? Failure("Audio decode incomplete") }
     }
-    func chunk(start: Double, length: Double, to url: URL) throws {
+    func samples(start: Double, length: Double) throws -> Data {
         let frames = max(1, Int((length * 16000).rounded()))
         var samples = Data(count: frames * 2)
         try pcm(start: start, length: length) { timestamp, data in
@@ -220,6 +634,30 @@ struct Media {
                 samples.replaceSubrange(dest*2..<(dest+n)*2, with: data[source*2..<(source+n)*2])
             }
         }
+        return samples
+    }
+    func chunk(start:Double,length:Double,to url:URL)throws {
+        try Self.writePCM(samples(start:start,length:length),to:url)
+    }
+    func enhancementPair(start:Double,length:Double,options:AudioEnhancement,progress:(Double)->Void)throws->(Data,Data){
+        let left=min(0.75,start),right=min(0.75,max(0,duration-start-length))
+        let padded=try samples(start:start-left,length:left+length+right)
+        let enhanced=try SpeechDSP.process(padded,options,progress:progress)
+        let trim=Int((left*16000).rounded()),frames=max(1,Int((length*16000).rounded()))
+        func crop(_ data:Data)->Data{
+            let offset=min(data.count,trim*2),end=min(data.count,offset+frames*2)
+            var clipped=Data(data[offset..<end])
+            if clipped.count<frames*2{clipped.append(Data(count:frames*2-clipped.count))}
+            return clipped
+        }
+        return (crop(padded),crop(enhanced))
+    }
+    func enhancedChunk(start:Double,length:Double,to url:URL,options:AudioEnhancement,progress:(Double)->Void)throws{
+        guard options.enabled else{try chunk(start:start,length:length,to:url);return}
+        let pair=try enhancementPair(start:start,length:length,options:options,progress:progress)
+        try Self.writePCM(pair.1,to:url)
+    }
+    static func writePCM(_ samples:Data,to url:URL)throws{
         // Silent gaps are deliberately zero-filled to retain the original timeline.
         var wav = Data()
         func ascii(_ text: String) { wav.append(Data(text.utf8)) }
@@ -271,13 +709,15 @@ struct WorkerSegment: Decodable {
 }
 struct WorkerResult: Decodable { let language: String; let segments: [WorkerSegment] }
 func transcribe(_ args: [String]) throws {
-    guard args.count == 6, let start = Double(args[1]), let model = models[args[3]] else { throw Failure("Invalid transcription arguments") }
+    guard (args.count == 6 || args.count == 7), let start = Double(args[1]), let model = models[args[3]] else { throw Failure("Invalid transcription arguments") }
+    let options = args.count==7 ? try JSONDecoder().decode(AudioEnhancement.self,from:Data(args[6].utf8)):.simple
+    guard options.valid else{throw Failure("Unsupported or empty enhancement settings")}
     let media = try Media(args[0])
     let duration = media.duration
     guard start.isFinite, start >= 0, start < duration else { throw Failure("Invalid start time") }
     let output = URL(fileURLWithPath: args[2], isDirectory: true)
     let modelURL = URL(fileURLWithPath: args[4], isDirectory: true).appendingPathComponent(model.name)
-    guard try size(modelURL) == model.size else { throw Failure("Selected model is not ready") }
+    guard try verify(modelURL, model) else { throw Failure("Selected model failed SHA-256 verification; select the correct verified file.") }
     let language = args[5]
     // CommandLine.arguments[0] is absolute when invoked by the application.
     let enginePath = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("whisper-worker").path
@@ -296,6 +736,7 @@ func transcribe(_ args: [String]) throws {
     }
     let txt = try create("txt"), srt = try create("srt"), log = try create("log")
     defer { try? txt.close(); try? srt.close(); try? log.close() }
+    try log.write(contentsOf:Data(("[PIPELINE] "+options.encoded()+"\n").utf8))
     try event("MEDIA", ["duration": duration, "start": start, "requested": language])
     say("OUTPUT " + stem)
     let input = Pipe(), out = Pipe()
@@ -315,12 +756,21 @@ func transcribe(_ args: [String]) throws {
     say("PROGRESS 0"); try event("READY", [:])
     let begun = ProcessInfo.processInfo.systemUptime
     var pos = start, chunk = 0, index = 0
+    var enhancementSeconds=0.0
     while pos < duration {
         try cancellation.check()
         let length = min(60, duration-pos)
         let wav = temp.appendingPathComponent("audio.wav"), result = temp.appendingPathComponent("result.json")
         try? fm.removeItem(at: result)
-        try media.chunk(start: pos, length: length, to: wav)
+        if options.enabled{
+            say("STAGE enhancement");say("ENHANCEMENT_PROGRESS 0")
+            let started=ProcessInfo.processInfo.systemUptime
+            try media.enhancedChunk(start:pos,length:length,to:wav,options:options){fraction in say("ENHANCEMENT_PROGRESS "+String(fraction))}
+            enhancementSeconds+=ProcessInfo.processInfo.systemUptime-started
+            say("ENHANCEMENT_SECONDS "+String(enhancementSeconds))
+            try log.write(contentsOf:Data(("[ENHANCEMENT] "+stamp(pos)+" duration "+String(length)+"; total seconds "+String(enhancementSeconds)+"\n").utf8))
+            say("STAGE transcription")
+        }else{try media.chunk(start:pos,length:length,to:wav)}
         try cancellation.check()
         try event("CHUNK", ["start": pos, "length": length])
         func absolute(_ seg: WorkerSegment, _ i: Int, _ lang: String) -> [String: Any] {
@@ -332,18 +782,33 @@ func transcribe(_ args: [String]) throws {
         var done = false
         while let line = try reader.next() {
             if line == "DONE" { done = true; break }
-            if line == "ERROR" { throw Failure("Transcription failed; partial outputs retained") }
+            if line == "ERROR" || line.hasPrefix("ERROR ") { throw Failure("Engine error at "+stamp(pos)+": "+(line=="ERROR" ? "Inference failed":String(line.dropFirst(6)))+"; completed sections retained.") }
             if line.hasPrefix("SEGMENT ") {
-                let seg = try JSONDecoder().decode(WorkerSegment.self, from: Data(line.dropFirst(8).utf8))
+                let seg:WorkerSegment
+                do{seg=try JSONDecoder().decode(WorkerSegment.self,from:Data(line.dropFirst(8).utf8))}
+                catch{say("WARN Live segment could not be decoded at "+stamp(pos)+"; final chunk will be verified.");continue}
                 let value = absolute(seg, seg.index ?? 0, seg.language ?? "")
                 if !(value["text"] as? String ?? "").isEmpty { try event("LIVE", value) }
             } else if line.hasPrefix("PROGRESS "), let percent = Double(line.dropFirst(9)), percent.isFinite {
                 say("PROGRESS " + String(min(99, max(0, Int((pos-start+length*percent/100)/(duration-start)*100)))))
             }
         }
-        guard done else { throw Failure("Engine stopped unexpectedly") }
+        guard done else { throw Failure("Engine stopped unexpectedly at "+stamp(pos)+"; completed sections retained.") }
         try cancellation.check()
-        let decoded = try JSONDecoder().decode(WorkerResult.self, from: Data(contentsOf: result))
+        let decoded:WorkerResult
+        do{
+            let raw=try Data(contentsOf:result)
+            let repaired=String(decoding:raw,as:UTF8.self)
+            if String(data:raw,encoding:.utf8)==nil {
+                say("WARN Invalid UTF-8 repaired in chunk at "+stamp(pos)+"; review replacement characters.")
+                try log.write(contentsOf:Data(("[WARN] Repaired invalid UTF-8 in final chunk at "+stamp(pos)+"\n").utf8))
+            }
+            decoded=try JSONDecoder().decode(WorkerResult.self,from:Data(repaired.utf8))
+        }catch{
+            let reason="Could not read the engine result at "+stamp(pos)+": "+error.localizedDescription
+            try? log.write(contentsOf:Data(("[ERROR] "+reason+"\n").utf8))
+            throw Failure(reason+"; completed sections retained.")
+        }
         var committed: [[String: Any]] = []
         for (i, seg) in decoded.segments.enumerated() {
             let value = absolute(seg, i, decoded.language)
@@ -360,11 +825,111 @@ func transcribe(_ args: [String]) throws {
     }
     say("PROGRESS 100"); say("DONE " + stem + ".txt")
 }
+// Preview uses the same decode, enhancement and recognition engine as a full run.
+// Only a bounded, private temporary sample is written; no project is altered.
+func previewEnhancement(_ args:[String])throws{
+    guard args.count==8,let start=Double(args[1]),let requested=Double(args[2]),start.isFinite,requested.isFinite,start>=0,requested>0,requested<=60,let model=models[args[4]] else{throw Failure("Invalid preview parameters")}
+    let settings=try JSONDecoder().decode(AudioEnhancement.self,from:Data(args[7].utf8))
+    guard settings.valid,settings.enabled else{throw Failure("Enable at least one enhancement option")}
+    let media=try Media(args[0])
+    let length=min(requested,media.duration-start)
+    guard length>0.1 else{throw Failure("Choose a sample within the recording")}
+    let output=URL(fileURLWithPath:args[3],isDirectory:true)
+    try safeDirectory(output)
+    let raw=output.appendingPathComponent("original.wav"),enhanced=output.appendingPathComponent("enhanced.wav")
+    let result=output.appendingPathComponent("preview.json")
+    let modelURL=URL(fileURLWithPath:args[5],isDirectory:true).appendingPathComponent(model.name)
+    say("PREVIEW_STAGE enhancement")
+    let began=ProcessInfo.processInfo.systemUptime
+    let pair=try media.enhancementPair(start:start,length:length,options:settings){_ in}
+    try Media.writePCM(pair.0,to:raw)
+    try Media.writePCM(pair.1,to:enhanced)
+    let enhancementTime=ProcessInfo.processInfo.systemUptime-began
+    try cancellation.check()
+    say("PREVIEW_STAGE loading")
+    guard try verify(modelURL,model) else{throw Failure("Selected model failed verification")}
+    let engine=URL(fileURLWithPath:CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("whisper-worker").path
+    let input=Pipe(),out=Pipe()
+    let worker=try cancellation.launch(engine,[modelURL.path,"2","metal",args[6]],input:input,output:out,error:FileHandle.standardError)
+    let reader=LineReader(out.fileHandleForReading)
+    defer{
+        try? input.fileHandleForWriting.close()
+        if worker.isRunning{
+            worker.terminate()
+            let deadline=Date().addingTimeInterval(3)
+            while worker.isRunning && Date()<deadline{Thread.sleep(forTimeInterval:0.05)}
+            if worker.isRunning{kill(worker.processIdentifier,SIGKILL)}
+        }
+        worker.waitUntilExit();cancellation.remove(worker)
+    }
+    guard try reader.next()=="READY" else{throw Failure("Preview engine initialization failed")}
+    func recognize(_ file:URL,_ label:String)throws->(String,Double,String){
+        try cancellation.check();say("PREVIEW_STAGE "+label)
+        let started=ProcessInfo.processInfo.systemUptime
+        let path=output.appendingPathComponent(label+".json")
+        try input.fileHandleForWriting.write(contentsOf:Data((file.path+"\t"+path.path+"\n").utf8))
+        var done=false
+        while let line=try reader.next(){
+            if line=="DONE"{done=true;break}
+            if line=="ERROR" || line.hasPrefix("ERROR "){throw Failure("Sample recognition failed: "+label)}
+        }
+        guard done else{throw Failure("Sample engine stopped unexpectedly")}
+        try cancellation.check()
+        let raw=try Data(contentsOf:path)
+        let decoded=try JSONDecoder().decode(WorkerResult.self,from:Data(String(decoding:raw,as:UTF8.self).utf8))
+        return (decoded.segments.map(\.text).joined(separator:" ").trimmingCharacters(in:.whitespacesAndNewlines),ProcessInfo.processInfo.systemUptime-started,decoded.language)
+    }
+    let a=try recognize(raw,"original"),b=try recognize(enhanced,"enhanced")
+    try cancellation.check()
+    let data=try JSONSerialization.data(withJSONObject:["start":start,"length":length,"originalText":a.0,"enhancedText":b.0,"originalSeconds":a.1,"enhancedSeconds":b.1,"preparationSeconds":enhancementTime,"originalLanguage":a.2,"enhancedLanguage":b.2])
+    try data.write(to:result,options:.atomic)
+    say("PREVIEW_DONE")
+}
+func testSpeechDSP()throws{
+    let frames=16000*3
+    var noiseState:UInt64=12345
+    var data=Data(count:frames*2)
+    var reference=[Double](repeating:0,count:frames)
+    data.withUnsafeMutableBytes{raw in
+        for i in 0..<frames{
+            let t=Double(i)/16000
+            noiseState=noiseState &* 6364136223846793005 &+ 1
+            let noise=(Double((noiseState>>33)&65535)/32768-1)*0.024
+            let signal=t<0.7 ? 0:0.16*sin(2*Double.pi*440*t)+0.04*sin(2*Double.pi*880*t)
+            reference[i]=signal
+            raw.storeBytes(of:Int16((signal+noise)*32768).littleEndian,toByteOffset:i*2,as:Int16.self)
+        }
+    }
+    guard try SpeechDSP.process(data,.simple)==data else{throw Failure("Simple mode changed PCM")}
+    var o=AudioEnhancement();o.enabled=true;o.clarity=false;o.normalize=false
+    let result=try SpeechDSP.process(data,o)
+    guard result.count==data.count,result != data else{throw Failure("Enhancement failed length or change check")}
+    func rms(_ d:Data,_ count:Int)->Double{d.withUnsafeBytes{raw in sqrt((0..<count).reduce(0.0){sum,i in let x=Double(raw.loadUnaligned(fromByteOffset:i*2,as:Int16.self))/32768;return sum+x*x}/Double(count))}}
+    let before=rms(data,8000),after=rms(result,8000)
+    guard after<before,rms(result,frames)>0.03 else{throw Failure("Noise reduction or signal retention check failed")}
+    let quiet=Data(count:32000)
+    o.normalize=true;o.clarity=true;o.declick=true
+    guard try SpeechDSP.process(quiet,o)==quiet else{throw Failure("Silence altered")}
+    for profile in EnhancementProfile.allCases{
+        o.profile=profile
+        guard try SpeechDSP.process(data,o).count==data.count else{throw Failure("Incorrect preset duration")}
+    }
+    o.engine="unsupported"
+    guard !o.valid else{throw Failure("Unknown pipeline accepted")}
+    say("PASS native DSP: Simple byte identity, noise RMS "+String(before)+" -> "+String(after)+", signal retention, silence, presets, exact frame count, engine validation")
+}
 let args = Array(CommandLine.arguments.dropFirst())
 do {
     switch args.first {
-    case "download" where args.count == 3: try download(args[1], URL(fileURLWithPath: args[2], isDirectory: true))
+    case "download" where args.count >= 3: try download(args[1], URL(fileURLWithPath: args[2], isDirectory: true), args.dropFirst(3).map{URL(fileURLWithPath:$0,isDirectory:true)})
     case "transcribe": try transcribe(Array(args.dropFirst()))
+    case "preview-enhancement": try previewEnhancement(Array(args.dropFirst()))
+    case "test-enhancement": try testSpeechDSP()
+    case "test-enhanced-chunk" where args.count==6:
+        guard let start=Double(args[2]),let length=Double(args[3]),start.isFinite,length.isFinite,start>=0,length>0,length<=60 else{throw Failure("Invalid range")}
+        let config=try JSONDecoder().decode(AudioEnhancement.self,from:Data(args[5].utf8))
+        guard config.valid else{throw Failure("Invalid enhancement")}
+        try Media(args[1]).enhancedChunk(start:start,length:length,to:URL(fileURLWithPath:args[4]),options:config){_ in}
     case "waveform" where args.count == 2: try Media(args[1]).waveform()
     case "probe" where args.count == 2: say(String(try Media(args[1]).duration))
     case "test-chunk" where args.count == 5:

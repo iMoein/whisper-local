@@ -1,0 +1,127 @@
+[
+  {
+    "id": "persian-v4-fp16",
+    "name": "ggml-persian-v3-turbo.bin",
+    "title": "Persian V3 Turbo V4 FP16",
+    "size": 1624555275,
+    "sha": "5bdb38e5d99b1a7157bad6483f88e31b57d8bf650c4b572a89c3c3ce264d8795",
+    "downloadURL": "https://huggingface.co/givia/whisper-large-v3-turbo-persian/resolve/e4eb3838adffe41f05f357a3f6eb8193130b6793/ggml-persian-v3-turbo.bin",
+    "group": "persian",
+    "license": "cc-by-4.0",
+    "source": "givia/whisper-large-v3-turbo-persian"
+  },
+  {
+    "id": "persian-v4-q5",
+    "name": "ggml-persian-v3-turbo-v4-q5_0.bin",
+    "title": "Persian V3 Turbo V4 Q5",
+    "size": 574041195,
+    "sha": "0dcb5dd4dfd2850febd7e6af0f1966e0d0ba6cdc79700b3ec4816b854f3e7d07",
+    "downloadURL": null,
+    "group": "persian",
+    "license": "CC BY 4.0",
+    "source": "givia/whisper-large-v3-turbo-persian (local Q5_0)",
+    "preparation": {
+      "kind": "q5_0",
+      "inputs": [
+        {
+          "name": "ggml-persian-v3-turbo.bin",
+          "size": 1624555275,
+          "sha": "5bdb38e5d99b1a7157bad6483f88e31b57d8bf650c4b572a89c3c3ce264d8795",
+          "url": "https://huggingface.co/givia/whisper-large-v3-turbo-persian/resolve/e4eb3838adffe41f05f357a3f6eb8193130b6793/ggml-persian-v3-turbo.bin"
+        }
+      ]
+    }
+  },
+  {
+    "id": "persian-legacy-q5",
+    "name": "ggml-large-v3-turbo-persian-q5_0.bin",
+    "title": "Persian V3 Turbo Q5 (legacy)",
+    "size": 574041195,
+    "sha": "d832fe5cd81c756bc1962765cff4a33cacde00a7701809837875245870b6d5a8",
+    "downloadURL": "https://huggingface.co/pejmans21/whisper-large-v3-turbo-persian-ggml/resolve/28739ad1094c007d67fc7e2276b1e9b709d58e2d/ggml-large-v3-turbo-persian-q5_0.bin",
+    "group": "persian",
+    "license": "cc-by-4.0",
+    "source": "pejmans21/whisper-large-v3-turbo-persian-ggml"
+  },
+  {
+    "id": "taraneh-wbase-fp16",
+    "name": "ggml-taraneh-wbase-fp16.bin",
+    "title": "Taraneh WBase FP16",
+    "size": 147951465,
+    "sha": "f855e9937d55b1b3e2beaad92cd080e0435e940b5ffb0ecd7365eba75c5fb658",
+    "downloadURL": null,
+    "group": "persian",
+    "license": "mit",
+    "source": "areffarhadi/Taraneh-WBase",
+    "preparation": {
+      "kind": "safetensors-fp16",
+      "inputs": [
+        {
+          "name": "model.safetensors",
+          "size": 290403936,
+          "sha": "fd823b15a47d6b84d7f7d7c22c7fb4c14281b1d0cf51b72b7c45b0e4b536ab6b",
+          "url": "https://huggingface.co/areffarhadi/Taraneh-WBase/resolve/8fdba9ee5b7cd82537f7c86dc86cdf3cdfaaeef2/model.safetensors"
+        }
+      ],
+      "header": "taraneh-wbase-fp16.header",
+      "headerSHA": "c72a570e67db20e64460b577c02489fe65fddfcedf0346a6feba44f3a95bda36",
+      "tensorCount": 245
+    }
+  },
+  {
+    "id": "taraneh-wmedium-fp16",
+    "name": "ggml-taraneh-wmedium-fp16.bin",
+    "title": "Taraneh WMedium FP16",
+    "size": 1533763059,
+    "sha": "435802e98a11702f818f96fc8e195e63bc9791f665d5ba816ce81300ecd3b142",
+    "downloadURL": null,
+    "group": "persian",
+    "license": "mit",
+    "source": "areffarhadi/Taraneh-WMedium",
+    "preparation": {
+      "kind": "safetensors-fp16",
+      "inputs": [
+        {
+          "name": "model.safetensors",
+          "size": 3055544304,
+          "sha": "a2344effe6b1b228f9052158965c3b4048ae176afbb485a09d0179d75adb9835",
+          "url": "https://huggingface.co/areffarhadi/Taraneh-WMedium/resolve/09b6de55ecb64bb450360dbd30a7d3d88d08165b/model.safetensors"
+        }
+      ],
+      "header": "taraneh-wmedium-fp16.header",
+      "headerSHA": "49639ac8580c3985225c05981ed17f85c8d193ebeaaab3bde2a0cddc38d2eb56",
+      "tensorCount": 947
+    }
+  },
+  {
+    "id": "taraneh-wlarge-fp16",
+    "name": "ggml-taraneh-wlarge-fp16.bin",
+    "title": "Taraneh WLarge FP16",
+    "size": 3095033483,
+    "sha": "b5024754b6ddbdb2c66dbcb81d1f6924deef040f507f60ef77fd3c828c9215d0",
+    "downloadURL": null,
+    "group": "persian",
+    "license": "mit",
+    "source": "areffarhadi/Taraneh-WLarge",
+    "preparation": {
+      "kind": "safetensors-fp16",
+      "inputs": [
+        {
+          "name": "model-00001-of-00002.safetensors",
+          "size": 4993448880,
+          "sha": "19cf9ebd66d7307ab04fd766bd7bc706830919a109911f2234809563539d9747",
+          "url": "https://huggingface.co/areffarhadi/Taraneh-WLarge/resolve/876da71621f711fbd41e63310c166614caef0b31/model-00001-of-00002.safetensors"
+        },
+        {
+          "name": "model-00002-of-00002.safetensors",
+          "size": 1180663192,
+          "sha": "8416ede7e55692f0bf5adb7357f2d8eaee49e08d150120944ea19aafbb552303",
+          "url": "https://huggingface.co/areffarhadi/Taraneh-WLarge/resolve/876da71621f711fbd41e63310c166614caef0b31/model-00002-of-00002.safetensors"
+        }
+      ],
+      "header": "taraneh-wlarge-fp16.header",
+      "headerSHA": "8d4fd14c41462c162ec417a556caeaf3cfc0fd87b36d292399f71fc3043697cc",
+      "tensorCount": 1259
+    }
+  }
+]

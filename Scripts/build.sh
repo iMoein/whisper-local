@@ -24,11 +24,15 @@ fi
 cmake -S "$UP" -B "$BUILD/engine" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DWHISPER_COREML=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=OFF -DGGML_NATIVE=OFF
 cmake --build "$BUILD/engine" --config Release --target whisper-worker -j 2
 cp "$BUILD/engine/bin/whisper-worker" "$APP/Contents/Resources/Engine/whisper-worker"
+cmake -S "$UP" -B "$BUILD/quantizer" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=OFF -DWHISPER_COREML=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=ON -DGGML_NATIVE=OFF
+cmake --build "$BUILD/quantizer" --config Release --target quantize -j 2
+cp "$BUILD/quantizer/bin/quantize" "$APP/Contents/Resources/Engine/whisper-quantize"
 swiftc -swift-version 5 -target arm64-apple-macos14.0 Sources/WhisperLocal.swift -o "$APP/Contents/MacOS/WhisperLocal"
 swiftc -swift-version 5 -target arm64-apple-macos14.0 -O Sources/Runtime.swift -o "$APP/Contents/Resources/Engine/whisper-runtime"
 # Remove obsolete runtime scripts from an incremental build.
 rm -f "$APP/Contents/Resources/transcribe.py" "$APP/Contents/Resources/download_model.py"
 "$APP/Contents/Resources/Engine/whisper-runtime" self-test
+"$APP/Contents/Resources/Engine/whisper-runtime" test-enhancement
 mkdir -p "$APP/Contents/Resources/Fonts" "$BUILD/fonts"
 for weight in Regular Medium SemiBold; do
   f=Vazirmatn-$weight.ttf
@@ -42,12 +46,17 @@ iconutil -c icns "$BUILD/Whisper.iconset" -o "$APP/Contents/Resources/Whisper.ic
 cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
 cp NOTICE "$APP/Contents/Resources/NOTICE.txt"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+cp Resources/Models.json "$APP/Contents/Resources/Models.json"
+cp -R Resources/ModelHeaders "$APP/Contents/Resources/"
+codesign --force --sign - "$APP/Contents/Resources/Engine/whisper-quantize"
 codesign --force --sign - "$APP/Contents/Resources/Engine/whisper-runtime"
 codesign --force --sign - "$APP/Contents/Resources/Engine/whisper-worker"
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 bash Scripts/verify-runtime.sh "$APP"
 mkdir -p "$BUILD/dmg"
+# Remove only the previous generated bundle to prevent stale resources.
+rm -rf "$BUILD/dmg/Whisper Local.app"
 ditto "$APP" "$BUILD/dmg/Whisper Local.app"
 ln -sfn /Applications "$BUILD/dmg/Applications"
 hdiutil create -ov -volname "Whisper Local" -srcfolder "$BUILD/dmg" -format UDZO "$BUILD/Whisper-Local-$VERSION-macOS-arm64.dmg"

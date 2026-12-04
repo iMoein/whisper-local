@@ -2,48 +2,43 @@
 
 [فارسی](#نقشه-راه-فارسی) · [Issues](https://github.com/iMoein/whisper-local/issues)
 
-This roadmap tracks completed and planned work. Priorities may change based on testing, available time and hardware. No release dates are committed.
+Priorities may change based on testing and hardware. No release dates are committed.
 
-## Planned work
-
-| Priority | Initiative | Tracking |
+| Status | Initiative | Tracking |
 | --- | --- | --- |
 | Shipped in [2.6.0](https://github.com/iMoein/whisper-local/releases/tag/v2.6.0) | Self-contained macOS application | [#1](https://github.com/iMoein/whisper-local/issues/1) |
-| P1 | Expanded multilingual and Persian models | [#2](https://github.com/iMoein/whisper-local/issues/2) |
-| P1 | Optional speech enhancement before transcription | [#3](https://github.com/iMoein/whisper-local/issues/3) |
+| Shipped in [2.7.0](https://github.com/iMoein/whisper-local/releases/tag/v2.7.0) | Expanded model library and native preparation | [#2](https://github.com/iMoein/whisper-local/issues/2) |
+| Shipped in [2.7.0](https://github.com/iMoein/whisper-local/releases/tag/v2.7.0) | Optional native DSP enhancement and A/B preview | [#3](https://github.com/iMoein/whisper-local/issues/3) |
+| P1 | Clean-Mac compatibility and distribution hardening | [#5](https://github.com/iMoein/whisper-local/issues/5) |
+| P1 | Persian model benchmarks, additional variants and BuzzASR compatibility | [#6](https://github.com/iMoein/whisper-local/issues/6) |
+| P1 | Neural enhancement evaluation and recognition-quality validation | [#7](https://github.com/iMoein/whisper-local/issues/7) |
 | P2 | Native Windows edition and shared core | [#4](https://github.com/iMoein/whisper-local/issues/4) |
 
-- [x] **Self-contained installation:** released in 2.6.0 with bundled Swift runtime, AVFoundation and system frameworks; no manual Python, FFmpeg or Homebrew installation. Models remain separate downloads. Follow-up validation: clean Mac/macOS 14, wider codec coverage, reproducibility and signing/notarization.
-- [ ] **Model library:** validate new official and Persian-specialized models, their licenses, checksums, engine compatibility and accuracy/speed/memory benchmarks before release.
-- [ ] **Speech enhancement:** default Simple mode remains unchanged; optional Enhanced mode processes audio in chunks, using conservative standard filters or a validated local neural denoiser. Provide a short A/B sample with audio and transcripts before full processing.
-- [ ] **Windows edition:** investigate shared processing core, native UI, Windows x64 baseline, CPU/GPU support, portable projects, clean install and actual Windows testing. ARM64 is a separate evaluation.
+## Audio processing
 
-### Audio processing design
+- [x] Simple: original audio → native decode/resample → Whisper → commit.
+- [x] Enhanced: decode a bounded chunk with padding → native DSP → trim → Whisper → commit; preserve source and project pipeline.
+- [x] A/B sample: shared PCM decode, original and enhanced audio/transcripts with the same model and language.
+- [x] Separate processing stage, cancellation and safe resume.
+- [ ] Neural speech enhancement, rigorous WER/CER, listening quality, memory/speed and multi-hour tests (#7).
 
-```text
-Simple:    source -> decode/resample -> Whisper -> commit
-Enhanced:  source -> decode chunk -> enhance -> Whisper -> commit -> next chunk
-Sample:    selected range -> raw and enhanced audio -> same ASR model -> A/B comparison
-```
+## Models
 
-Preserve original media and timeline. Keep sample processing separate from production checkpoints. Record settings and engine versions, handle stop/resume at committed chunk boundaries, and show separate enhancement/transcription progress. Account for overlap, filter latency and edge trimming. Compare WER/CER, listening quality, runtime and memory on identical samples. Enhancement may degrade recognition on some recordings; no universal accuracy improvement is promised. All processing remains local.
+- [x] Nine registered models, native automatic preparation for four variants, multi-folder library, pinned metadata and SHA-256 checks.
+- [ ] Additional candidates, independent Persian benchmarks, clean-Mac full-download validation and optional direct hosting of prepared models (#6).
+
+Enhancement may degrade recognition. No universal improvement or model accuracy ranking is claimed. Full-size models can be heavy on 8 GB Macs. The installer remains ad-hoc signed, not notarized.
 
 ## نقشه راه فارسی
 
-این نقشه راه شامل موارد منتشرشده و برنامه‌های توسعه آینده است. اولویت‌ها پیشنهادی و بدون تاریخ انتشار قطعی هستند.
-
-| اولویت | مسیر توسعه | پیگیری |
+| وضعیت | مسیر توسعه | پیگیری |
 | --- | --- | --- |
-| منتشرشده در [2.6.0](https://github.com/iMoein/whisper-local/releases/tag/v2.6.0) | برنامه مستقل از ابزارهای جانبی (Self-contained) | [#1](https://github.com/iMoein/whisper-local/issues/1) |
-| P1 | مدل‌های جدید چندزبانه و تخصصی فارسی | [#2](https://github.com/iMoein/whisper-local/issues/2) |
-| P1 | بهبود اختیاری صدا پیش از رونویسی | [#3](https://github.com/iMoein/whisper-local/issues/3) |
-| P2 | نسخه بومی ویندوز و هسته مشترک | [#4](https://github.com/iMoein/whisper-local/issues/4) |
+| منتشرشده در 2.6.0 | برنامه مستقل از ابزارهای جانبی | [#1](https://github.com/iMoein/whisper-local/issues/1) |
+| منتشرشده در 2.7.0 | ۹ مدل و آماده‌سازی خودکار بومی | [#2](https://github.com/iMoein/whisper-local/issues/2) |
+| منتشرشده در 2.7.0 | بهبود اختیاری صدا با DSP و مقایسه نمونه | [#3](https://github.com/iMoein/whisper-local/issues/3) |
+| P1 | آزمایش مک تمیز و بهبود توزیع | [#5](https://github.com/iMoein/whisper-local/issues/5) |
+| P1 | بنچمارک مدل‌های فارسی و مدل‌های تکمیلی | [#6](https://github.com/iMoein/whisper-local/issues/6) |
+| P1 | موتور عصبی بهبود صدا و سنجش دقت | [#7](https://github.com/iMoein/whisper-local/issues/7) |
+| P2 | نسخه بومی ویندوز | [#4](https://github.com/iMoein/whisper-local/issues/4) |
 
-### بهبود صدا
-- [ ] حالت ساده: پردازش مستقیم صدای اصلی بدون فیلتر بهبود.
-- [ ] حالت بهبودیافته: کاهش نویز و افزایش وضوح گفتار با فیلترهای استاندارد یا موتور هوشمند محلی پس از بررسی سازگاری و مجوز.
-- [ ] نمونه آزمایشی قابل انتخاب (پیشنهاد ۳۰ ثانیه)، شنیدن صدای اصلی و بهبودیافته و مقایسه متن هر دو با مدل و زبان یکسان.
-- [ ] پردازش قطعه‌به‌قطعه، حفظ زمان‌بندی و فایل اصلی، توقف و ادامه امن و نمایش مرحله پردازش.
-- [ ] مقایسه دقت، سرعت و مصرف حافظه؛ بدون تضمین بهبود همه فایل‌ها.
-
-جزئیات فنی و معیار پذیرش در Issueهای مرتبط ثبت شده‌اند.
+حالت ساده پیش‌فرض است. تنظیمات بهبود صدا در پروژه ثبت می‌شوند، صوت اصلی تغییر نمی‌کند و ادامه پردازش از آخرین قطعه کامل انجام می‌شود. موتور عصبی، سنجش WER/CER، آزمایش‌های چندساعته و مدل‌های تکمیلی در ایشوهای مستقل باقی مانده‌اند. بهبود دقت تضمین‌شده نیست.

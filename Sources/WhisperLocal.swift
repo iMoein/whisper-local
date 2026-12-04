@@ -6,6 +6,93 @@ import CoreText
 import AVFoundation
 import Darwin
 
+struct PreparationInput: Codable {
+    let name:String
+    let size:Int64
+    let sha:String
+    let url:String
+}
+struct PreparationRecipe: Codable {
+    let kind:String
+    let inputs:[PreparationInput]
+    let header:String?
+    let headerSHA:String?
+    let tensorCount:Int?
+    var downloadSize:Int64{inputs.reduce(0){$0+$1.size}}
+    static func safeName(_ name:String)->Bool{!name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\\") && URL(fileURLWithPath:name).lastPathComponent==name}
+    static func validSHA(_ sha:String)->Bool{sha.count==64 && sha.allSatisfy{"0123456789abcdef".contains($0)}}
+    static func validURL(_ value:String)->Bool{
+        guard let c=URLComponents(string:value),c.scheme=="https",c.host=="huggingface.co",c.user==nil,c.password==nil,c.port==nil,c.path.contains("/resolve/") else{return false}
+        return true
+    }
+    var valid:Bool{
+        guard !inputs.isEmpty,inputs.count<=8,Set(inputs.map(\.name)).count==inputs.count,inputs.allSatisfy({Self.safeName($0.name) && $0.size>0 && $0.size<20_000_000_000 && Self.validSHA($0.sha) && Self.validURL($0.url)}) else{return false}
+        if kind=="q5_0"{return inputs.count==1 && inputs[0].name.hasSuffix(".bin")}
+        if kind=="safetensors-fp16",let h=header,let sha=headerSHA,let count=tensorCount{
+            return Self.safeName(h) && Self.validSHA(sha) && count>0 && count<=3000 && inputs.allSatisfy{$0.name.hasSuffix(".safetensors")}
+        }
+        return false
+    }
+}
+struct CatalogEntry: Codable {
+    let id:String
+    let name:String
+    let title:String
+    let size:Int64
+    let sha:String
+    let downloadURL:String?
+    let group:String
+    let license:String
+    let source:String
+    var preparation:PreparationRecipe?=nil
+    var obtainable:Bool{downloadURL != nil || preparation != nil}
+    var downloadSize:Int64{downloadURL != nil ? size:(preparation?.downloadSize ?? size)}
+}
+enum ModelCatalog {
+    static let builtin:[CatalogEntry] = [
+        CatalogEntry(id:"small",name:"ggml-small-q5_1.bin",title:"Small Q5",size:190085487,sha:"ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",downloadURL:"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",group:"general",license:"MIT",source:"ggerganov/whisper.cpp"),
+        CatalogEntry(id:"turbo",name:"ggml-large-v3-turbo-q5_0.bin",title:"Large V3 Turbo Q5",size:574041195,sha:"394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",downloadURL:"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",group:"general",license:"MIT",source:"ggerganov/whisper.cpp"),
+        CatalogEntry(id:"large",name:"ggml-large-v3.bin",title:"Large V3 Full",size:3095033483,sha:"64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2",downloadURL:"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin",group:"general",license:"MIT",source:"ggerganov/whisper.cpp")
+    ]
+    static func load(_ url:URL)->[CatalogEntry]{
+        guard let data=try? Data(contentsOf:url),let extra=try? JSONDecoder().decode([CatalogEntry].self,from:data) else{return builtin}
+        var result=builtin
+        for e in extra {
+            guard !e.id.isEmpty,!e.name.isEmpty,e.name.hasSuffix(".bin"),URL(fileURLWithPath:e.name).lastPathComponent==e.name,!e.name.contains("/"),!e.name.contains("\\"),e.size>0,e.sha.count==64,e.sha.allSatisfy({"0123456789abcdef".contains($0)}),!result.contains(where:{$0.id==e.id || $0.name==e.name}) else{continue}
+            if !PreparationRecipe.safeName(e.id){continue}
+            if let url=e.downloadURL,!PreparationRecipe.validURL(url){continue}
+            if let prep=e.preparation,!prep.valid{continue}
+            result.append(e)
+        }
+        return result
+    }
+}
+
+enum ModelPaths {
+    static func canonical(_ path:String)->String{URL(fileURLWithPath:path,isDirectory:true).standardizedFileURL.resolvingSymlinksInPath().path}
+    static func unique(_ paths:[String])->[String]{var seen=Set<String>();return paths.map(canonical).filter{seen.insert($0).inserted}}
+    static func added(_ path:String,to paths:[String])->[String]{unique(paths+[path])}
+    static func exists(_ path:String)->Bool{var isDir:ObjCBool=false;return FileManager.default.fileExists(atPath:path,isDirectory:&isDir) && isDir.boolValue}
+    static func candidates(_ roots:[String])->[URL]{
+        var paths:[String]=[]
+        for root in unique(roots) where exists(root){
+            paths.append(root)
+            let entries=(try? FileManager.default.contentsOfDirectory(at:URL(fileURLWithPath:root,isDirectory:true),includingPropertiesForKeys:[.isDirectoryKey,.isSymbolicLinkKey],options:[.skipsHiddenFiles])) ?? []
+            for entry in entries.sorted(by:{$0.path<$1.path}).prefix(256){
+                if let v=try? entry.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey]),v.isDirectory==true,v.isSymbolicLink != true{paths.append(entry.path)}
+            }
+        }
+        return unique(paths).map{URL(fileURLWithPath:$0,isDirectory:true)}
+    }
+    static func fileSize(_ url:URL)->Int64?{
+        guard let attrs=try? FileManager.default.attributesOfItem(atPath:url.path),attrs[.type] as? FileAttributeType == .typeRegular,let n=attrs[.size] as? NSNumber else{return nil}
+        return n.int64Value
+    }
+    static func resolve(_ entry:CatalogEntry,in folders:[URL])->URL?{folders.first{fileSize($0.appendingPathComponent(entry.name))==entry.size}}
+    static func partial(_ entry:CatalogEntry,in folders:[URL],suffix:String)->(URL,Int64)?{
+        folders.compactMap{f in fileSize(f.appendingPathComponent(entry.name+suffix)).map{(f,min(entry.size,$0))}}.max(by:{$0.1<$1.1})
+    }
+}
 enum WorkspacePage: String, CaseIterable, Identifiable {
     case transcript, models, settings, about, monitor
     var id:String{rawValue}
@@ -17,6 +104,25 @@ struct LiveSegment: Codable, Identifiable, Equatable {
     let text:String
     let language:String
 }
+// Versioned, project-portable settings. Simple is the default and legacy behavior.
+enum EnhancementProfile:String,Codable,CaseIterable,Identifiable{
+    case gentle,balanced,strong
+    var id:String{rawValue}
+}
+struct AudioEnhancement:Codable,Equatable{
+    var enabled=false
+    var engine="native-dsp-v1"
+    var profile:EnhancementProfile = .balanced
+    var denoise=true
+    var clarity=true
+    var normalize=true
+    var declick=false
+    static let simple=AudioEnhancement()
+    var valid:Bool{engine=="native-dsp-v1" && (!enabled || denoise || clarity || normalize || declick)}
+    var signature:String{[engine,enabled ? "1":"0",profile.rawValue,denoise ? "1":"0",clarity ? "1":"0",normalize ? "1":"0",declick ? "1":"0"].joined(separator:":")}
+    func encoded()->String{(try? JSONEncoder().encode(self)).map{String(decoding:$0,as:UTF8.self)} ?? ""}
+}
+
 struct TranscriptProject: Codable {
     let schema:Int
     let mediaPath:String
@@ -41,16 +147,20 @@ struct TranscriptProject: Codable {
     var rawStemPath:String?=nil
     var editedTXTPath:String?=nil
     var editedSRTPath:String?=nil
+    var enhancement:AudioEnhancement?=nil
+    var enhancementSeconds:Double?=nil
 }
 enum ProjectValidationError:Error {
-    case extensionMismatch,unsupportedSchema,invalidTimeline,duplicateIDs,invalidSegment(Int),invalidCheckpoint
+    case extensionMismatch,unsupportedSchema,invalidTimeline,duplicateIDs,invalidSegment(Int),invalidCheckpoint,invalidEnhancement
 }
 enum ProjectValidation {
     // AVFoundation and ffprobe can differ by a few codec frames. Accept only
     // a bounded end-of-media discrepancy, retaining every original timestamp.
     static let endTolerance:Double=0.1
     static func canonicalDuration(_ project:TranscriptProject)throws->Double{
-        guard project.schema==1 else{throw ProjectValidationError.unsupportedSchema}
+        guard project.schema==1 || project.schema==2 else{throw ProjectValidationError.unsupportedSchema}
+        if project.schema==2 && project.enhancement?.enabled != true{throw ProjectValidationError.invalidEnhancement}
+        guard project.enhancement?.valid != false,project.enhancementSeconds.map({$0.isFinite && $0>=0}) != false else{throw ProjectValidationError.invalidEnhancement}
         guard project.duration.isFinite,project.duration>0,project.start.isFinite,project.start>=0,project.start<project.duration else{throw ProjectValidationError.invalidTimeline}
         guard Set(project.segments.map(\.id)).count==project.segments.count else{throw ProjectValidationError.duplicateIDs}
         var extent=project.duration
@@ -162,7 +272,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.6.0"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.7.0"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -241,14 +351,56 @@ final class Studio: ObservableObject {
     }
     @Published var modelDirectory=URL(fileURLWithPath:UserDefaults.standard.string(forKey:"modelDirectory") ?? root+"/Models",isDirectory:true)
     @Published var dependenciesReady=false
-    let ids=["small","turbo","large"]
-    let files=["ggml-small-q5_1.bin","ggml-large-v3-turbo-q5_0.bin","ggml-large-v3.bin"]
-    let names=["Small Q5","Large V3 Turbo Q5","Large V3 Full"]
-    let sizes:[Int64]=[190085487,574041195,3095033483]
+    static let catalog=ModelCatalog.load(Bundle.main.resourceURL!.appendingPathComponent("Models.json"))
+    var catalog:[CatalogEntry]{Self.catalog}
+    var ids:[String]{catalog.map(\.id)}
+    var files:[String]{catalog.map(\.name)}
+    var names:[String]{catalog.map(\.title)}
+    var sizes:[Int64]{catalog.map(\.size)}
+    @Published var modelDirectories:[String]=UserDefaults.standard.stringArray(forKey:"modelDirectories") ?? []
+    @Published var modelLocations:[URL?]=Array(repeating:nil,count:Studio.catalog.count)
+    private var downloadLocations:[URL?]=Array(repeating:nil,count:Studio.catalog.count)
+    var downloadFolderReady:Bool{ModelPaths.exists(modelDirectory.path)}
+    func canDownload(_ i:Int)->Bool{catalog.indices.contains(i) && catalog[i].obtainable && downloadLocations.indices.contains(i) && downloadLocations[i] != nil}
+    var modelFoldersLocked:Bool{busy || downloadBusy || autoStarting || dialogOpen || previewActive}
+    func modelAvailability(_ i:Int)->String{
+        if modelReady[i]{return tr("آماده","Ready")}
+        if !catalog[i].obtainable{return tr("در دسترس نیست","Unavailable")}
+        if catalog[i].downloadURL==nil{return tr("نیاز به آماده‌سازی","Preparation required")}
+        return tr("نیاز به دانلود","Download required")
+    }
     let languageCodes=["fa","en","auto","ar","tr","de","fr","es","nl","ru","zh","ja","ko","pt","it","hi","ur","az","uk","pl","ca","sv","id","fi","vi","he","el","ms","cs","ro","da","hu","ta","no","th","hr","bg","lt","la","mi","ml","cy","sk","te","lv","bn","sr","sl","kn","et","mk","br","eu","is","hy","ne","mn","bs","kk","sq","sw","gl","mr","pa","si","km","sn","yo","so","af","oc","ka","be","tg","sd","gu","am","yi","lo","uz","fo","ht","ps","tk","nn","mt","sa","lb","my","bo","tl","mg","as","tt","haw","ln","ha","ba","jw","su","yue"]
     @Published var speechLanguage=UserDefaults.standard.string(forKey:"speechLanguage") ?? "fa" {didSet{if !captureMode{UserDefaults.standard.set(speechLanguage,forKey:"speechLanguage")}}}
     @Published var page:WorkspacePage? = .transcript
     @Published var inspectorVisible=true
+    @Published var enhancement=AudioEnhancement.simple
+    @Published private(set) var jobEnhancement=AudioEnhancement.simple
+    @Published var enhancementStage=false
+    @Published var enhancementFraction=0.0
+    @Published var enhancementSeconds=0.0
+    private var enhancementBase=0.0
+    let preview=EnhancementPreviewController()
+    @Published var previewOpen=false
+    var previewActive:Bool{previewOpen || preview.busy}
+    func closeEnhancementPreview(){if preview.busy{preview.cancel()}else{preview.dispose()}}
+    var enhancementLocked:Bool{busy || autoStarting || downloadBusy || previewActive}
+    var canPreviewEnhancement:Bool{!enhancementLocked && !dialogOpen && audio != nil && duration>0 && enhancement.enabled && enhancement.valid && selectedReady && dependenciesReady}
+    func openEnhancementPreview(){
+        refresh()
+        guard canPreviewEnhancement else{return}
+        clearSegmentPlayback();player.pause();playing=false;preview.dispose();previewOpen=true
+    }
+    func enhancementProfileName(_ profile:EnhancementProfile)->String{
+        switch profile{case .gentle:return tr("ملایم","Gentle");case .balanced:return tr("متعادل","Balanced");case .strong:return tr("قوی","Strong")}
+    }
+
+    @Published var playbackCaptionVisible=UserDefaults.standard.object(forKey:"playbackCaptionVisible") as? Bool ?? true {
+        didSet{if !captureMode{UserDefaults.standard.set(playbackCaptionVisible,forKey:"playbackCaptionVisible")}}
+    }
+    @Published var reviewModeContinuous=false
+    @Published var reviewFilterSelection:ReviewFilter = .all
+    @Published var reviewQuery=""
+
     @Published var autoStarting=false
     private var autoStartSignature:[String]?
     private var resumeBase:Double=0
@@ -260,12 +412,13 @@ final class Studio: ObservableObject {
     private var sourceSize:Int64?
     private var sourceModified:Double?
     @Published var dialogOpen=false
-    private var jobSignature:[String]{[audio?.path ?? "",String(model),speechLanguage,start,destination.path,modelDirectory.path]}
+    private var jobSignature:[String]{[audio?.path ?? "",String(model),speechLanguage,start,destination.path,modelDirectory.path,enhancement.signature]}
     var startValid:Bool{guard let x=parseStart() else{return false};return duration<=0 || x<duration}
     var canRequestStart:Bool{
-        audio != nil && startValid && volumeReady && dependenciesReady && !busy && !autoStarting && (selectedReady || (!downloadBusy && !externalPartial[model]))
+        !previewActive && enhancement.valid && audio != nil && startValid && volumeReady && dependenciesReady && !busy && !downloadBusy && !autoStarting && (selectedReady || (!downloadBusy && !externalPartial[model] && canDownload(model)))
     }
     @discardableResult func requestStart(forceNew:Bool=false)->Bool{
+        guard !previewActive else{return false}
         if !forceNew && canResume{return resumeTranscription()}
         guard !dialogOpen,canRequestStart,confirmRestart() else{return false}
         if selectedReady{run();return true}
@@ -292,6 +445,36 @@ final class Studio: ObservableObject {
     @Published var editedTXT:URL?
     @Published var editedSRT:URL?
     var includedSegments:[LiveSegment]{completed.filter{!excludedIDs.contains($0.id)}}
+    var reviewMatchingSegments:[LiveSegment]{
+        let all=reviewModeContinuous ? completed:completed+provisional
+        return all.filter{seg in
+            let excluded=excludedIDs.contains(seg.id)
+            guard reviewFilterSelection == .excluded ? excluded:!excluded else{return false}
+            return (reviewFilterSelection == .excluded || TranscriptReview.matches(reviewFilterSelection,id:seg.id,edits:edits,approved:approvedIDs) || editingID==seg.id) &&
+                (reviewQuery.isEmpty || segmentText(seg).localizedCaseInsensitiveContains(reviewQuery) || editingID==seg.id)
+        }
+    }
+    var reviewStatusCounts:[ReviewFilter:Int]{
+        let included=includedSegments
+        let live=provisional.filter{!excludedIDs.contains($0.id)}
+        let source=reviewModeContinuous ? included:included+live
+        return [.all:source.count,.unreviewed:source.filter{!approvedIDs.contains($0.id)}.count,
+                .approved:included.filter{approvedIDs.contains($0.id)}.count,
+                .edited:included.filter{edits[$0.id] != nil}.count,
+                .excluded:completed.filter{excludedIDs.contains($0.id)}.count]
+    }
+    @discardableResult func selectReviewStatus(_ value:ReviewFilter)->Bool{
+        if editingID != nil && !finishEditing(){return false}
+        reviewFilterSelection=reviewFilterSelection==value ? .all:value
+        if reviewFilterSelection == .excluded{reviewModeContinuous=false}
+        return true
+    }
+    @discardableResult func selectReviewMode(_ continuous:Bool)->Bool{
+        if continuous && editingID != nil && !finishEditing(){return false}
+        if continuous && reviewFilterSelection == .excluded{reviewFilterSelection = .all}
+        reviewModeContinuous=continuous
+        return true
+    }
     var lastEditTarget:String?{
         if let id=lastEditedID,edits[id] != nil,!excludedIDs.contains(id),completed.contains(where:{$0.id==id}){return id}
         return includedSegments.last(where:{edits[$0.id] != nil})?.id
@@ -421,20 +604,21 @@ final class Studio: ObservableObject {
         guard url.lastPathComponent.hasSuffix(".whisper.json"),!busy,!autoStarting,let audio=audio,duration>0 else{showActionError(tr("نام فایل باید به whisper.json ختم شود.","Use the .whisper.json extension."));return false}
         if sameFile(url,audio) || [editedTXT,editedSRT].compactMap({$0}).contains(where:{sameFile(url,$0)}){showActionError(tr("مسیر ذخیره با فایل دیگری تداخل دارد.","Choose a different project filename."));return false}
         let previous=projectLocation,chosen=manualLocationChosen
-        if projectURL==nil{jobStart=parseStart() ?? 0;jobLanguage=speechLanguage;jobModelID=ids[model]}
+        if projectURL==nil{jobStart=parseStart() ?? 0;jobLanguage=speechLanguage;jobModelID=ids[model];jobEnhancement=enhancement}
         projectLocation=url;manualLocationChosen=true
         if saveProject(manual:true){return true}
         projectLocation=previous;manualLocationChosen=chosen
         return false
     }
     @discardableResult func resumeTranscription()->Bool{
-        guard canResume,!dialogOpen,let audio=audio else{return false}
+        guard canResume,!downloadBusy,!dialogOpen,!previewActive,let audio=audio else{return false}
         let identity=mediaIdentity(audio)
         if !FileManager.default.fileExists(atPath:audio.path) || (sourceSize != nil && identity.0 != sourceSize) || (sourceModified != nil && identity.1 != sourceModified){
             showActionError(tr("فایل صوتی اصلی تغییر کرده یا در دسترس نیست؛ ادامه امن نیست.","Original media changed or is unavailable; cannot safely resume."));return false
         }
-        if let id=jobModelID,let i=ids.firstIndex(of:id){model=i}
+        if let id=jobModelID{guard let i=ids.firstIndex(of:id) else{showActionError(tr("مدل اصلی در کتابخانه موجود نیست.","The original model is not in this library."));return false};model=i}
         if languageCodes.contains(jobLanguage){speechLanguage=jobLanguage}
+        enhancement=jobEnhancement
         refresh()
         guard selectedReady,dependenciesReady,volumeReady else{
             showActionError(tr("مدل اصلی یا موتور داخلی برنامه در دسترس نیست.","The original model or bundled runtime is unavailable."));return false
@@ -467,7 +651,7 @@ final class Studio: ObservableObject {
             saveStatus=projectSaveError;showSaveError();return false
         }
         do{
-            let project=TranscriptProject(schema:1,mediaPath:audio.path,duration:duration,start:jobStart,language:jobLanguage,segments:completed,edits:edits,processed:processed,finished:state == .done,elapsed:elapsed,detectedLanguage:detectedLanguage,modelID:jobModelID,lastRunPath:lastRun?.path,sourceSize:sourceSize,sourceModified:sourceModified,approvedIDs:approvedIDs.sorted(),excludedIDs:excludedIDs.sorted(),lastEditedID:lastEditedID,lastApprovedID:lastApprovedID,manualLocationChosen:manualLocationChosen,rawStemPath:stem?.path,editedTXTPath:editedTXT?.path,editedSRTPath:editedSRT?.path)
+            let project=TranscriptProject(schema:jobEnhancement.enabled ? 2:1,mediaPath:audio.path,duration:duration,start:jobStart,language:jobLanguage,segments:completed,edits:edits,processed:processed,finished:state == .done,elapsed:elapsed,detectedLanguage:detectedLanguage,modelID:jobModelID,lastRunPath:lastRun?.path,sourceSize:sourceSize,sourceModified:sourceModified,approvedIDs:approvedIDs.sorted(),excludedIDs:excludedIDs.sorted(),lastEditedID:lastEditedID,lastApprovedID:lastApprovedID,manualLocationChosen:manualLocationChosen,rawStemPath:stem?.path,editedTXTPath:editedTXT?.path,editedSRTPath:editedSRT?.path,enhancement:jobEnhancement,enhancementSeconds:enhancementSeconds)
             let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
             try encoder.encode(project).write(to:url,options:.atomic)
             saveFailed=false;saveStatus=tr("پروژه ذخیره شد","Project saved")
@@ -512,7 +696,7 @@ final class Studio: ObservableObject {
         }
     }
     @discardableResult func loadProject(_ url:URL)->Bool{
-        guard !busy,!autoStarting,saveProject() else{return false}
+        guard !busy,!autoStarting,!previewActive,saveProject() else{return false}
         do{
             let project=try JSONDecoder().decode(TranscriptProject.self,from:Data(contentsOf:url))
             guard url.lastPathComponent.hasSuffix(".whisper.json") else{throw ProjectValidationError.extensionMismatch}
@@ -534,6 +718,7 @@ final class Studio: ObservableObject {
             excludedIDs=Set(project.excludedIDs ?? []).intersection(Set(completed.map(\.id)))
             lastEditedID=project.lastEditedID;lastApprovedID=project.lastApprovedID
             jobModelID=project.modelID
+            jobEnhancement=project.enhancement ?? .simple;enhancement=jobEnhancement;enhancementSeconds=project.enhancementSeconds ?? 0
             if let id=project.modelID,let i=ids.firstIndex(of:id){model=i}
             if languageCodes.contains(project.language){speechLanguage=project.language}
             lastRun=project.lastRunPath.map{URL(fileURLWithPath:$0)} ?? (project.manualLocationChosen==nil ? stem:nil)
@@ -550,6 +735,7 @@ final class Studio: ObservableObject {
             case ProjectValidationError.invalidTimeline:detail=tr("مدت فایل یا زمان شروع پروژه نامعتبر است.","Invalid project duration or start time.")
             case ProjectValidationError.duplicateIDs:detail=tr("شناسه تکراری در قطعات پروژه وجود دارد.","Duplicate segment identifiers.")
             case ProjectValidationError.invalidSegment(let index):detail=tr("زمان‌بندی قطعه شماره ","Invalid timing in segment ")+String(index)
+            case ProjectValidationError.invalidEnhancement:detail=tr("تنظیمات یا نسخه موتور بهبود صدا پشتیبانی نمی‌شود.","Unsupported audio enhancement settings or engine version.")
             case ProjectValidationError.invalidCheckpoint:detail=tr("نقطه ادامه پردازش نامعتبر است.","Invalid transcription checkpoint.")
             case is DecodingError:detail=tr("ساختار JSON پروژه قابل خواندن نیست.","Project JSON could not be decoded.")
             default:detail=error.localizedDescription
@@ -656,7 +842,7 @@ final class Studio: ObservableObject {
         return String(format:"%02d:%02d:%02d",n/3600,n/60%60,n%60)
     }
     func resetTranscript(){
-        saveWork?.cancel();saveWork=nil;projectSaveState = .none;lastSavedAt=nil;projectSaveError="";clearNotice(.save);clearNotice(.action);clearNotice(.playback);clearNotice(.transcription);clearNotice(.export);edits=[:];approvedIDs=[];excludedIDs=[];lastEditedID=nil;lastApprovedID=nil;editedTXT=nil;editedSRT=nil;readingSegmentID=nil;editingID=nil;saveStatus="";saveFailed=false;completed=[];provisional=[];processed=0;processingSeconds=0;detectedLanguage="";jobLanguage="";jobStart=0
+        saveWork?.cancel();saveWork=nil;projectSaveState = .none;lastSavedAt=nil;projectSaveError="";clearNotice(.save);clearNotice(.action);clearNotice(.playback);clearNotice(.transcription);clearNotice(.export);edits=[:];approvedIDs=[];excludedIDs=[];lastEditedID=nil;lastApprovedID=nil;editedTXT=nil;editedSRT=nil;readingSegmentID=nil;editingID=nil;saveStatus="";saveFailed=false;completed=[];provisional=[];processed=0;processingSeconds=0;detectedLanguage="";jobLanguage="";jobStart=0;jobEnhancement = .simple;enhancementSeconds=0;enhancementStage=false;enhancementFraction=0
     }
     func copyTranscript(){
         guard !completed.isEmpty else{return}
@@ -730,8 +916,8 @@ final class Studio: ObservableObject {
         if playing{player.pause();playing=false;clearSegmentPlayback()}
         else{clearSegmentPlayback();if playbackTime>=duration && duration>0{seek(0)};player.playImmediately(atRate:playbackSpeed);playing=true}
     }
-    @Published var partialBytes:[Int64]=[0,0,0]
-    @Published var externalPartial=[false,false,false]
+    @Published var partialBytes:[Int64]=Array(repeating:0,count:Studio.catalog.count)
+    @Published var externalPartial=Array(repeating:false,count:Studio.catalog.count)
     @Published var downloading:Int?
     @Published var downloadState=""
     @Published var downloadError=""
@@ -757,11 +943,17 @@ final class Studio: ObservableObject {
     @Published var progress=0.0
     @Published var error=""
     @Published var stem:URL?
-    @Published var modelReady=[false,false,false]
+    @Published var modelReady=Array(repeating:false,count:Studio.catalog.count)
     @Published var downloadBytes:Int64=0
+    @Published var transferReceived:Int64=0
+    @Published var transferTotal:Int64=0
+    @Published var preparationFraction:Double?=nil
+    var transferFraction:Double{transferTotal>0 ? min(1,max(0,Double(transferReceived)/Double(transferTotal))):0}
+    var preparingModel:Bool{downloadState=="PREPARING" || downloadState=="VERIFYING"}
     @Published var volumeReady=true
     @Published var elapsed=0.0
     @Published var lastLog=""
+    private var runtimeFailure=""
     private var startDate:Date?
     private var timer:AnyCancellable?
     private var proc:Process?
@@ -787,68 +979,114 @@ final class Studio: ObservableObject {
             guard let self=self,let item=notification.object as? AVPlayerItem,item === self.player.currentItem,let end=self.playbackLimit,self.player.currentTime().seconds>=end-0.1 else{return}
             self.atSegmentEnd()
         }
+        modelDirectory=URL(fileURLWithPath:ModelPaths.canonical(modelDirectory.path),isDirectory:true)
+        modelDirectories=ModelPaths.unique([modelDirectory.path]+modelDirectories)
         refresh()
         timer=Timer.publish(every:1.5,on:.main,in:.common).autoconnect().sink{[weak self] _ in self?.refresh()}
     }
     func tr(_ f:String,_ e:String)->String{fa ? f:e}
     func refresh(){
-        volumeReady=FileManager.default.isExecutableFile(atPath:Self.engine) && FileManager.default.fileExists(atPath:modelDirectory.path)
+        let folders=ModelPaths.candidates(modelDirectories)
         dependenciesReady=Self.runtimeReady
-        modelReady=files.enumerated().map{i,name in
-            var info=stat();guard stat(modelDirectory.path+"/"+name,&info)==0 else{return false}
-            return Int64(info.st_size)==sizes[i]
+        volumeReady=dependenciesReady && !folders.isEmpty
+        let locations=catalog.map{ModelPaths.resolve($0,in:folders)}
+        let ready=locations.map{$0 != nil}
+        let ext=catalog.map{ModelPaths.partial($0,in:folders,suffix:".part")}
+        let external=ext.map{$0 != nil}
+        let partial=catalog.map{ModelPaths.partial($0,in:folders,suffix:".download.part")}
+        let recipes=catalog.map{entry -> (URL,Int64)? in
+            guard entry.downloadURL==nil,let recipe=entry.preparation else{return nil}
+            return folders.compactMap{f -> (URL,Int64)? in
+                let c=f.appendingPathComponent(".whisper-preparation").appendingPathComponent(entry.id)
+                let bytes=recipe.inputs.reduce(Int64(0)){sum,input in
+                    sum+min(input.size,ModelPaths.fileSize(c.appendingPathComponent(input.name)) ?? ModelPaths.fileSize(c.appendingPathComponent(input.name+".download.part")) ?? 0)
+                }
+                return bytes>0 ? (f,bytes):nil
+            }.max(by:{$0.1<$1.1})
         }
-        externalPartial=files.map{FileManager.default.fileExists(atPath:modelDirectory.appendingPathComponent($0+".part").path)}
-        partialBytes=files.enumerated().map{i,name in
-            if modelReady[i]{return sizes[i]}
-            let suffix=externalPartial[i] ? ".part" : ".download.part"
-            var info=stat();let ok=stat(modelDirectory.appendingPathComponent(name+suffix).path,&info)==0
-            return ok ? min(sizes[i],Int64(info.st_size)):0
+        let bytes=catalog.indices.map{i -> Int64 in
+            if ready[i]{return sizes[i]}
+            if let e=ext[i]{return e.1}
+            if let recipe=recipes[i]{return recipe.1}
+            return partial[i]?.1 ?? 0
         }
-        downloadBytes=partialBytes[2]
+        if modelLocations != locations{modelLocations=locations}
+        if modelReady != ready{modelReady=ready}
+        if externalPartial != external{externalPartial=external}
+        if partialBytes != bytes{partialBytes=bytes}
+        downloadLocations=catalog.indices.map{i in
+            if let p=partial[i]{return p.0}
+            if let r=recipes[i]{return r.0}
+            return downloadFolderReady ? modelDirectory:nil
+        }
+        downloadBytes=partialBytes[downloading ?? model]
         if busy,let date=startDate{elapsed=elapsedBase+Date().timeIntervalSince(date)}
     }
     func beginDownload(_ i:Int){
-        guard !downloadBusy,!busy,modelReady.indices.contains(i),!modelReady[i],!externalPartial[i],Self.runtimeReady else{return}
+        guard !previewActive,!downloadBusy,!busy,modelReady.indices.contains(i),!modelReady[i],!externalPartial[i],Self.runtimeReady,canDownload(i),let folder=downloadLocations[i] else{return}
         let task=Process(),pipe=Pipe()
         task.executableURL=URL(fileURLWithPath:Self.runtime)
-        task.arguments=["download",ids[i],modelDirectory.path]
+        task.arguments=["download",ids[i],folder.path]+ModelPaths.candidates(modelDirectories).map(\.path)
         task.standardOutput=pipe;task.standardError=pipe
+        transferReceived=partialBytes[i];transferTotal=catalog[i].downloadSize;preparationFraction=nil
         clearNotice(.download);downloadProc=task;downloading=i;downloadState="DOWNLOADING";downloadError="";pauseRequested=false;downloadBuffer=Data()
-        pipe.fileHandleForReading.readabilityHandler={[weak self] handle in
-            let data=handle.availableData
-            if data.isEmpty{handle.readabilityHandler=nil;return}
-            DispatchQueue.main.async{self?.consumeDownload(data)}
-        }
-        task.terminationHandler={[weak self] task in DispatchQueue.main.async{
-            guard let self=self else{return}
-            self.downloadProc=nil;self.downloading=nil;self.refresh()
-            if self.pauseRequested || task.terminationStatus==130{self.downloadState="PAUSED"}
-            else if task.terminationStatus==0 && self.modelReady[i]{self.downloadState="DONE"}
-            else{self.downloadState="ERROR";if self.downloadError.isEmpty{self.downloadError=self.tr("دانلود کامل نشد؛ دوباره ادامه دهید.","Download incomplete; resume to retry.")}}
-            if self.downloadState=="ERROR"{self.notify(.error,.download,self.tr("دریافت مدل ناموفق بود","Model download failed"),self.downloadError)}
-            else if self.downloadState=="DONE"{self.notify(.success,.download,self.tr("مدل آماده استفاده است","Model ready"),self.names[i])}
-            if self.autoStarting{self.finishAutoStart(task.terminationStatus==0 && self.modelReady[i] && !self.pauseRequested)}
-        }}
-        do{try task.run()}catch{downloadProc=nil;downloading=nil;downloadState="ERROR";downloadError=error.localizedDescription;notify(.error,.download,tr("دریافت مدل ناموفق بود","Model download failed"),downloadError);finishAutoStart(false)}
+        do{
+            try task.run()
+            DispatchQueue.global(qos:.userInitiated).async{[weak self] in
+                let h=pipe.fileHandleForReading
+                while true{
+                    let data=h.availableData
+                    if data.isEmpty{break}
+                    DispatchQueue.main.async{self?.consumeDownload(data)}
+                }
+                task.waitUntilExit()
+                let status=task.terminationStatus
+                DispatchQueue.main.async{
+                    guard let self=self else{return}
+                    self.downloadProc=nil;self.downloading=nil;self.refresh()
+                    if self.pauseRequested || status==130{self.downloadState="PAUSED"}
+                    else if status==0 && self.modelReady[i]{self.downloadState="DONE"}
+                    else{self.downloadState="ERROR";if self.downloadError.isEmpty{self.downloadError=self.tr("دریافت کامل نشد؛ دوباره ادامه دهید.","Setup incomplete; resume to retry.")}}
+                    if self.downloadState=="ERROR"{self.notify(.error,.download,self.tr("دریافت مدل ناموفق بود","Model setup failed"),self.downloadError)}
+                    else if self.downloadState=="DONE"{self.notify(.success,.download,self.tr("مدل آماده استفاده است","Model ready"),self.names[i])}
+                    if self.autoStarting{self.finishAutoStart(status==0 && self.modelReady[i] && !self.pauseRequested)}
+                }
+            }
+        }catch{downloadProc=nil;downloading=nil;downloadState="ERROR";downloadError=error.localizedDescription;notify(.error,.download,tr("دریافت مدل ناموفق بود","Model setup failed"),downloadError);finishAutoStart(false)}
     }
     func consumeDownload(_ data:Data){
         downloadBuffer.append(data)
         while let nl=downloadBuffer.firstIndex(of:10){
             let line=String(decoding:downloadBuffer.prefix(upTo:nl),as:UTF8.self);downloadBuffer.removeSubrange(...nl)
-            if line.hasPrefix("ERROR "){downloadError=String(line.dropFirst(6))}
-            else if line.hasPrefix("DOWNLOADING"){downloadState="DOWNLOADING"}
-            else if ["VERIFYING","RETRYING","PAUSED","DONE"].contains(line){downloadState=line}
+            if line.hasPrefix("ERROR "){
+                let raw=String(line.dropFirst(6))
+                if raw.hasPrefix("Not enough free storage") || raw.hasPrefix("Not enough free disk space"){downloadError=tr("فضای کافی نیست. در کتابخانه مدل‌ها، پوشه دانلود دیگری انتخاب کنید.","Not enough storage. Choose another download folder in Model Library.")}
+                else if raw.contains("integrity check") || raw.contains("Checksum mismatch"){downloadError=tr("بررسی صحت مدل ناموفق بود. فایل‌های قبلی محفوظ هستند؛ دریافت را دوباره انجام دهید.","Model integrity check failed. Previous files are preserved; retry setup.")}
+                else if raw.contains("Transfer incomplete") || raw.contains("Server refused resume"){downloadError=tr("دریافت به دلیل مشکل اتصال کامل نشد؛ دوباره ادامه دهید.","Network transfer incomplete; resume to retry.")}
+                else{downloadError=raw}
+            }
+            else if line.hasPrefix("TRANSFER "){
+                let parts=line.split(separator:" ")
+                if parts.count==3,let got=Int64(parts[1]),let total=Int64(parts[2]),got>=0,total>0{transferReceived=min(got,total);transferTotal=total}
+            }
+            else if !pauseRequested && line.hasPrefix("PREPARING_PROGRESS "){
+                let parts=line.split(separator:" ")
+                if parts.count==3,let got=Double(parts[1]),let total=Double(parts[2]),total>0{preparationFraction=min(1,max(0,got/total))}
+                downloadState="PREPARING"
+            }
+            else if !pauseRequested && line.hasPrefix("DOWNLOADING"){downloadState="DOWNLOADING"}
+            else if !pauseRequested && ["VERIFYING","PREPARING","RETRYING","PAUSED","DONE"].contains(line){downloadState=line}
         }
     }
     func pauseDownload(){guard let p=downloadProc,p.isRunning else{return};pauseRequested=true;autoStartSignature=nil;autoStarting=false;downloadState="PAUSING";p.terminate()}
     var downloadTitle:String{
         switch downloadState {
-        case "VERIFYING":return tr("در حال بررسی صحت فایل","Verifying SHA-256")
+        case "VERIFYING":return tr("در حال بررسی صحت فایل","Checking model integrity")
+        case "PREPARING":return tr("در حال آماده‌سازی مدل","Preparing model")
         case "RETRYING":return tr("تلاش مجدد پس از قطع ارتباط","Retrying connection")
         case "PAUSING":return tr("در حال توقف دانلود","Pausing download")
-        case "PAUSED":return tr("دانلود متوقف شده؛ فایل ناقص محفوظ است","Paused; partial file preserved")
-        case "DONE":return tr("مدل دانلود و تایید شد","Model downloaded and verified")
+        case "PAUSED":return tr("دریافت متوقف شده؛ فایل‌های دریافت‌شده محفوظ هستند","Paused; downloaded files preserved")
+        case "DONE":return tr("مدل آماده استفاده است","Model ready")
         case "ERROR":return tr("دانلود نیاز به بررسی دارد","Download needs attention")
         default:return tr("در حال دریافت مدل","Downloading model")
         }
@@ -862,9 +1100,11 @@ final class Studio: ObservableObject {
         choosePanel(panel){[weak self] url in self?.setAudio(url)}
     }
     func setAudio(_ url:URL){
-        guard !busy,!autoStarting,url.isFileURL else{return}
+        guard !busy,!autoStarting,!previewActive,url.isFileURL else{return}
         guard saveProject() else{showActionError(saveStatus);return}
         mediaTask?.cancel();authoritativeDuration=false;clearSegmentPlayback();player.pause();playing=false;playbackTime=0
+        reviewModeContinuous=false;reviewFilterSelection = .all;reviewQuery=""
+        enhancement = .simple
         audio=url;state = .idle;error="";progress=0;stem=nil;projectLocation=nil;manualLocationChosen=false;lastRun=nil;elapsed=0;duration=0;resetTranscript();page = .transcript;start="00:00:00"
         let identity=mediaIdentity(url);sourceSize=identity.0;sourceModified=identity.1
         let asset=AVURLAsset(url:url,options:[AVURLAssetPreferPreciseDurationAndTimingKey:true])
@@ -873,13 +1113,48 @@ final class Studio: ObservableObject {
             if let d=try? await asset.load(.duration),d.seconds.isFinite,d.seconds>0,!Task.isCancelled,self?.audio==url,self?.authoritativeDuration==false{self?.duration=d.seconds}
         }
     }
-    func pickModels(){
+    func persistFolders(){
+        if !captureMode{
+            UserDefaults.standard.set(modelDirectory.path,forKey:"modelDirectory")
+            UserDefaults.standard.set(modelDirectories,forKey:"modelDirectories")
+        }
+        refresh()
+    }
+    func addModelFolder(_ url:URL){
+        guard !modelFoldersLocked,ModelPaths.exists(url.path) else{return}
+        modelDirectories=ModelPaths.added(url.path,to:modelDirectories);persistFolders()
+    }
+    func replaceModelFolders(_ url:URL,confirmed:Bool){
+        guard confirmed,!modelFoldersLocked,ModelPaths.exists(url.path) else{return}
+        modelDirectory=URL(fileURLWithPath:ModelPaths.canonical(url.path),isDirectory:true)
+        modelDirectories=[modelDirectory.path];persistFolders()
+    }
+    func setDownloadFolder(_ path:String){
+        guard !modelFoldersLocked,modelDirectories.contains(path),ModelPaths.exists(path) else{return}
+        modelDirectory=URL(fileURLWithPath:path,isDirectory:true);persistFolders()
+    }
+    func removeModelFolder(_ path:String){
+        guard !modelFoldersLocked,modelDirectories.count>1,modelDirectories.contains(path) else{return}
+        modelDirectories.removeAll{$0==path}
+        if modelDirectory.path==path{modelDirectory=URL(fileURLWithPath:modelDirectories.first(where:ModelPaths.exists) ?? modelDirectories[0],isDirectory:true)}
+        persistFolders()
+    }
+    func pickModels(replace:Bool=false){
+        guard !modelFoldersLocked else{return}
         let panel=NSOpenPanel();panel.canChooseFiles=false;panel.canChooseDirectories=true;panel.canCreateDirectories=true;panel.directoryURL=modelDirectory
-        choosePanel(panel){[weak self] url in guard let self=self else{return};self.modelDirectory=url;if !self.captureMode{UserDefaults.standard.set(url.path,forKey:"modelDirectory")};self.refresh()}
+        panel.message=replace ? tr("پوشه جایگزین را انتخاب کنید؛ فایل‌های قبلی حذف نمی‌شوند.","Select a replacement folder; existing files will not be deleted."):tr("پوشه جدید را اضافه کنید؛ پوشه‌های قبلی باقی می‌مانند.","Add another folder without losing existing folders.")
+        choosePanel(panel){[weak self] url in
+            guard let self=self else{return}
+            if !replace{self.addModelFolder(url);return}
+            let alert=NSAlert();alert.messageText=self.tr("جایگزینی همه پوشه‌های مدل؟","Replace all model folders?")
+            alert.informativeText=self.tr("فقط دسترسی به پوشه‌های قبلی از کتابخانه حذف می‌شود. هیچ فایل مدلی پاک نمی‌شود.","Only library references are replaced. No model files are deleted.")
+            alert.addButton(withTitle:self.tr("جایگزینی","Replace folders"));alert.addButton(withTitle:self.tr("انصراف","Cancel"))
+            self.replaceModelFolders(url,confirmed:alert.runModal() == .alertFirstButtonReturn)
+        }
     }
     func openModels(){
-        try? FileManager.default.createDirectory(at:modelDirectory,withIntermediateDirectories:true)
-        NSWorkspace.shared.open(modelDirectory)
+        if ModelPaths.exists(modelDirectory.path){NSWorkspace.shared.open(modelDirectory)}
+        else{showActionError(tr("پوشه در دسترس نیست.","Folder is unavailable."))}
     }
     func pickDestination(){
         guard !busy,!autoStarting else{return}
@@ -901,27 +1176,30 @@ final class Studio: ObservableObject {
     func parseStart()->Double?{TimecodeMask.seconds(start)}
     func fail(_ message:String){error=message;state = .failed;notify(.error,.transcription,tr("پردازش ناموفق بود","Transcription failed"),message)}
     func run(resume:Bool=false){
-        guard let audio=audio,!busy else{return}
+        guard let audio=audio,!busy,!downloadBusy,!previewActive else{return}
         guard FileManager.default.fileExists(atPath:audio.path) else{fail(tr("فایل صوتی در دسترس نیست.","Media is unavailable."));return}
         refresh()
-        guard dependenciesReady,volumeReady,selectedReady else{fail(tr("مدل یا حافظه اکسترنال آماده نیست.","The model or external drive is not ready."));return}
+        guard dependenciesReady,volumeReady,selectedReady,let resolved=modelLocations[model] else{fail(tr("مدل یا حافظه اکسترنال آماده نیست.","The model or external drive is not ready."));return}
         guard let seconds=resume ? checkpoint:parseStart(),duration<=0 || seconds<duration else{fail(tr("زمان شروع معتبر نیست.","Invalid start time."));return}
         let task=Process(),pipe=Pipe()
         task.executableURL=URL(fileURLWithPath:Self.runtime)
         let runDestination=resume ? (lastRun?.deletingLastPathComponent() ?? stem?.deletingLastPathComponent() ?? destination):destination
-        task.arguments=["transcribe",audio.path,String(seconds),runDestination.path,ids[model],modelDirectory.path,speechLanguage]
+        let settings=resume ? jobEnhancement:enhancement
+        guard settings.valid else{showActionError(tr("حداقل یک گزینه بهبود صدا را انتخاب کنید.","Select at least one enhancement option."));return}
+        task.arguments=["transcribe",audio.path,String(seconds),runDestination.path,ids[model],resolved.path,speechLanguage,settings.encoded()]
         task.standardOutput=pipe;task.standardError=pipe
         guard saveProject() else{return}
         clearSegmentPlayback();player.pause();playing=false
         keepProject=resume || (projectURL != nil && lastRun==nil && completed.isEmpty && processed==0 && state != .done)
-        resumeBase=resume ? processed:0;elapsedBase=resume ? elapsed:0
+        resumeBase=resume ? processed:0;elapsedBase=resume ? elapsed:0;enhancementBase=resume ? enhancementSeconds:0
+        enhancementStage=false;enhancementFraction=0
         resumePrefix=resume ? UUID().uuidString+"-":""
         if !resume{
-            resetTranscript();jobStart=seconds;jobLanguage=speechLanguage;jobModelID=ids[model]
+            resetTranscript();jobStart=seconds;jobLanguage=speechLanguage;jobModelID=ids[model];jobEnhancement=settings
             if !keepProject{stem=nil;projectLocation=nil;manualLocationChosen=false};lastRun=nil
         }
         page = .transcript
-        clearNotice(.transcription);pending=Data();progress=sourceLength>0 ? 100*resumeBase/sourceLength:0;error="";lastLog="";elapsed=elapsedBase;state = .loading;stopRequested=false
+        clearNotice(.transcription);pending=Data();progress=sourceLength>0 ? 100*resumeBase/sourceLength:0;error="";lastLog="";runtimeFailure="";elapsed=elapsedBase;state = .loading;stopRequested=false
         proc=task;startDate=Date()
         do{
             try task.run()
@@ -936,11 +1214,11 @@ final class Studio: ObservableObject {
                 let status=task.terminationStatus
                 DispatchQueue.main.async{
                     guard let self=self else{return}
-                    self.proc=nil;self.provisional=[]
+                    self.proc=nil;self.provisional=[];self.enhancementStage=false
                     if let date=self.startDate{self.elapsed=self.elapsedBase+Date().timeIntervalSince(date)}
                     if self.stopRequested || status==130{self.state = .stopped}
                     else if status==0{self.state = .done;self.progress=100}
-                    else{self.fail(self.lastLog.isEmpty ? self.tr("پردازش ناموفق بود. فایل گزارش را بررسی کنید.","Transcription failed. Check the log file."):self.lastLog)}
+                    else{self.fail(!self.runtimeFailure.isEmpty ? self.runtimeFailure : self.tr("پردازش در موتور متوقف شد. بخش‌های تکمیل‌شده محفوظ هستند. کد خروج: ","The engine stopped. Completed sections are preserved. Exit code: ")+String(status))}
                     let saved=self.saveProject()
                     if self.state == .done{self.notify(.success,.transcription,self.tr("رونویسی تکمیل شد","Transcription complete"),self.tr("متن آماده بازبینی و خروجی است.","The transcript is ready to review and export."))}
                     else if self.state == .stopped{self.notify(.info,.transcription,self.tr("پردازش متوقف شد","Transcription stopped"),saved ? self.tr("بخش‌های تکمیل‌شده محفوظ هستند.","Completed segments are preserved."):"")}
@@ -958,6 +1236,10 @@ final class Studio: ObservableObject {
                 duration=event.duration;if resumeBase==0{jobStart=event.start};jobLanguage=event.requested;if resumeBase==0{detectedLanguage=event.requested=="auto" ? "":event.requested}
             }
             else if line.hasPrefix("READY "){if !stopRequested{state = .running}}
+            else if line=="STAGE enhancement"{enhancementStage=true;enhancementFraction=0}
+            else if line=="STAGE transcription"{enhancementStage=false}
+            else if line.hasPrefix("ENHANCEMENT_PROGRESS "),let v=Double(line.dropFirst("ENHANCEMENT_PROGRESS ".count)),v.isFinite{enhancementFraction=max(0,min(1,v))}
+            else if line.hasPrefix("ENHANCEMENT_SECONDS "),let v=Double(line.dropFirst("ENHANCEMENT_SECONDS ".count)),v.isFinite,v>=0{enhancementSeconds=enhancementBase+v}
             else if line.hasPrefix("CHUNK "){provisional=[]}
             else if line.hasPrefix("LIVE "),let seg=decode(LiveSegment.self,line,5){
                 let seg=uniqueSegment(seg)
@@ -971,7 +1253,8 @@ final class Studio: ObservableObject {
             }
             else if line.hasPrefix("PROGRESS "),let n=Double(line.dropFirst(9)){
                 progress=sourceLength>0 ? max(0,min(100,100*(resumeBase+(sourceLength-resumeBase)*n/100)/sourceLength)):max(0,min(100,n));if busy && !stopRequested{state = .running}
-            }else if !line.hasPrefix("DONE "){lastLog=line}
+            }else if line.hasPrefix("ERROR "){runtimeFailure=String(line.dropFirst(6));lastLog=line}
+            else if !line.hasPrefix("DONE "){lastLog=line}
         }
     }
     func uniqueSegment(_ seg:LiveSegment)->LiveSegment{LiveSegment(id:resumePrefix+seg.id,start:seg.start,end:seg.end,text:seg.text,language:seg.language)}
@@ -983,7 +1266,7 @@ final class Studio: ObservableObject {
         switch state{
         case .idle:return tr("آماده شروع","Ready to transcribe")
         case .loading:return tr("در حال بارگذاری مدل","Loading model")
-        case .running:return tr("در حال تبدیل صوت به متن","Transcribing")
+        case .running:return enhancementStage ? tr("در حال بهبود صدا","Enhancing audio"):tr("در حال تبدیل صوت به متن","Transcribing")
         case .stopping:return tr("در حال توقف امن","Stopping safely")
         case .done:return tr("تبدیل تکمیل شد","Transcription complete")
         case .stopped:return tr("پردازش متوقف شد","Transcription stopped")
@@ -1462,6 +1745,296 @@ struct SegmentNativeEditor:NSViewRepresentable{
         }
     }
 }
+// Native single-line field: placeholder, paragraph and caret direction must
+// agree, including when a Persian search begins with digits or Latin letters.
+final class TranscriptSearchField:NSTextField{}
+struct TranscriptSearchInput:NSViewRepresentable{
+    @Binding var value:String
+    let rtl:Bool
+    let placeholder:String
+    @Environment(\.isEnabled) var enabled
+    var nativeFont:NSFont{rtl ? (NSFont(name:"Vazirmatn-Regular",size:13) ?? .systemFont(ofSize:13)):.systemFont(ofSize:13)}
+    var paragraph:NSParagraphStyle{
+        let p=NSMutableParagraphStyle()
+        p.alignment=rtl ? .right:.left
+        p.baseWritingDirection=rtl ? .rightToLeft:.leftToRight
+        p.lineBreakMode = .byClipping
+        return p
+    }
+    var attributes:[NSAttributedString.Key:Any]{[.font:nativeFont,.foregroundColor:NSColor.labelColor,.paragraphStyle:paragraph]}
+    func makeCoordinator()->Coordinator{Coordinator(self)}
+    func makeNSView(context:Context)->TranscriptSearchField{
+        let f=TranscriptSearchField(frame:NSRect(x:0,y:0,width:160,height:24))
+        f.isBordered=false;f.isBezeled=false;f.drawsBackground=false;f.focusRingType = .none
+        f.isEditable=true;f.isSelectable=true;f.usesSingleLineMode=true;f.lineBreakMode = .byClipping
+        f.cell?.isScrollable=true
+        f.setContentHuggingPriority(.defaultLow,for:.horizontal)
+        f.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
+        f.delegate=context.coordinator
+        return f
+    }
+    func updateNSView(_ f:TranscriptSearchField,context:Context){
+        let changed=context.coordinator.configuredRTL != rtl
+        context.coordinator.parent=self
+        context.coordinator.configuredRTL=rtl
+        f.isEnabled=enabled
+        f.setAccessibilityLabel(placeholder)
+        if changed || f.font != nativeFont{
+            f.font=nativeFont;f.textColor = .labelColor
+            f.alignment=paragraph.alignment;f.baseWritingDirection=paragraph.baseWritingDirection
+            f.placeholderAttributedString=NSAttributedString(string:placeholder,attributes:[.font:nativeFont,.foregroundColor:NSColor.placeholderTextColor,.paragraphStyle:paragraph])
+        }
+        if let editor=f.currentEditor() as? NSTextView {
+            // Periodic playback redraws must not disrupt an active input method,
+            // undo history, caret, or selection.
+            guard !editor.hasMarkedText() else{return}
+            if editor.string != value{
+                let selection=editor.selectedRange()
+                editor.textStorage?.setAttributedString(NSAttributedString(string:value,attributes:attributes))
+                let length=(value as NSString).length
+                let location=min(selection.location,length)
+                editor.setSelectedRange(NSRange(location:location,length:min(selection.length,length-location)))
+                context.coordinator.applyDirection(editor)
+            }else if changed || editor.baseWritingDirection != paragraph.baseWritingDirection || editor.alignment != paragraph.alignment{
+                context.coordinator.applyDirection(editor)
+            }
+        }else if changed || f.stringValue != value{
+            f.attributedStringValue=NSAttributedString(string:value,attributes:attributes)
+        }
+    }
+    func sizeThatFits(_ proposal:ProposedViewSize,nsView:TranscriptSearchField,context:Context)->CGSize?{
+        guard let width=proposal.width,width.isFinite else{return nil}
+        return CGSize(width:max(0,width),height:24)
+    }
+    final class Coordinator:NSObject,NSTextFieldDelegate{
+        var parent:TranscriptSearchInput
+        var configuredRTL:Bool?
+        init(_ parent:TranscriptSearchInput){self.parent=parent}
+        func applyDirection(_ editor:NSTextView){
+            guard !editor.hasMarkedText() else{return}
+            let selection=editor.selectedRange()
+            editor.defaultParagraphStyle=parent.paragraph
+            editor.alignment=parent.paragraph.alignment
+            editor.baseWritingDirection=parent.paragraph.baseWritingDirection
+            let length=(editor.string as NSString).length
+            if length>0{editor.textStorage?.addAttribute(.paragraphStyle,value:parent.paragraph,range:NSRange(location:0,length:length))}
+            editor.typingAttributes=parent.attributes
+            editor.setSelectedRange(NSRange(location:min(selection.location,length),length:min(selection.length,length-min(selection.location,length))))
+            editor.isAutomaticQuoteSubstitutionEnabled=false;editor.isAutomaticDashSubstitutionEnabled=false
+            editor.isAutomaticTextReplacementEnabled=false;editor.isAutomaticSpellingCorrectionEnabled=false
+        }
+        func controlTextDidBeginEditing(_ notification:Notification){
+            if let field=notification.object as? TranscriptSearchField,let editor=field.currentEditor() as? NSTextView{applyDirection(editor)}
+        }
+        func controlTextDidChange(_ notification:Notification){
+            guard let field=notification.object as? TranscriptSearchField else{return}
+            let value=(field.currentEditor() as? NSTextView)?.string ?? field.stringValue
+            if parent.value != value{parent.value=value}
+        }
+        func control(_ control:NSControl,textView:NSTextView,doCommandBy commandSelector:Selector)->Bool{
+            if commandSelector == #selector(NSResponder.insertNewline(_:)){
+                control.window?.makeFirstResponder(nil);return true
+            }
+            return false
+        }
+    }
+}
+struct EnhancementPreviewResult:Decodable{
+    let start:Double
+    let length:Double
+    let originalText:String
+    let enhancedText:String
+    let originalSeconds:Double
+    let enhancedSeconds:Double
+    let preparationSeconds:Double
+    let originalLanguage:String
+    let enhancedLanguage:String
+}
+final class EnhancementPreviewController:ObservableObject{
+    @Published var busy=false
+    @Published var stage=""
+    @Published var error=""
+    @Published var result:EnhancementPreviewResult?
+    @Published var audition=""
+    private var directory:URL?
+    private var process:Process?
+    private var audioPlayer:AVAudioPlayer?
+    private var cancelRequested=false
+    func stopAudio(){audioPlayer?.stop();audioPlayer=nil;audition=""}
+    func dispose(){
+        guard !busy else{return}
+        stopAudio();result=nil;stage="";error=""
+        if let directory=directory{try? FileManager.default.removeItem(at:directory)}
+        directory=nil
+    }
+    func cancel(){cancelRequested=true;stage="stopping";if let p=process,p.isRunning{p.terminate()}}
+    func play(_ variant:String){
+        guard let directory=directory,result != nil,!busy,["original","enhanced"].contains(variant) else{return}
+        if audition==variant && audioPlayer?.isPlaying==true{stopAudio();return}
+        stopAudio()
+        do{let p=try AVAudioPlayer(contentsOf:directory.appendingPathComponent(variant+".wav"));audioPlayer=p
+            if p.play(){audition=variant
+                DispatchQueue.main.asyncAfter(deadline:.now()+p.duration+0.15){[weak self,weak p] in
+                    if let self=self,self.audioPlayer===p{self.stopAudio()}
+                }
+            }else{error="Cannot play sample"}
+        }catch{self.error=error.localizedDescription}
+    }
+    func start(media:URL,start:Double,length:Double,model:String,modelFolder:URL,language:String,settings:AudioEnhancement){
+        guard !busy,settings.enabled,settings.valid else{return}
+        dispose()
+        let folder=FileManager.default.temporaryDirectory.appendingPathComponent("whisper-preview-"+UUID().uuidString,isDirectory:true)
+        do{try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])}
+        catch{self.error=error.localizedDescription;return}
+        directory=folder;busy=true;stage="enhancement";cancelRequested=false
+        let p=Process(),pipe=Pipe()
+        p.executableURL=URL(fileURLWithPath:Studio.runtime)
+        p.arguments=["preview-enhancement",media.path,String(start),String(length),folder.path,model,modelFolder.path,language,settings.encoded()]
+        p.standardOutput=pipe;p.standardError=pipe;process=p
+        do{
+            try p.run()
+            DispatchQueue.global(qos:.userInitiated).async{[weak self] in
+                var pending=Data(),failure=""
+                let h=pipe.fileHandleForReading
+                while true{
+                    let data=h.availableData;if data.isEmpty{break};pending.append(data)
+                    while let nl=pending.firstIndex(of:10){
+                        let line=String(decoding:pending.prefix(upTo:nl),as:UTF8.self);pending.removeSubrange(...nl)
+                        if line.hasPrefix("PREVIEW_STAGE "){let stage=String(line.dropFirst(14));DispatchQueue.main.async{if self?.cancelRequested==false{self?.stage=stage}}}
+                        else if line.hasPrefix("ERROR "){failure=String(line.dropFirst(6))}
+                    }
+                    if pending.count>65536{pending.removeAll()}
+                }
+                p.waitUntilExit()
+                let result=(p.terminationStatus==0 ? try? JSONDecoder().decode(EnhancementPreviewResult.self,from:Data(contentsOf:folder.appendingPathComponent("preview.json"))):nil)
+                let detail=failure
+                DispatchQueue.main.async{
+                    guard let self=self else{return};self.process=nil;self.busy=false
+                    if self.cancelRequested || p.terminationStatus==130{self.dispose();self.stage="cancelled"}
+                    else if let result=result{self.result=result;self.stage="done"}
+                    else{self.dispose();self.error=detail.isEmpty ? "Sample processing failed (exit "+String(p.terminationStatus)+")":detail}
+                }
+            }
+        }catch{process=nil;busy=false;dispose();self.error=error.localizedDescription}
+    }
+}
+struct EnhancementPreviewSheet:View{
+    @ObservedObject var s:Studio
+    @ObservedObject var preview:EnhancementPreviewController
+    @Environment(\.dismiss) var dismiss
+    @State var start:String
+    @State private var length:Int=30
+    func t(_ f:String,_ e:String)->String{s.tr(f,e)}
+    func font(_ n:CGFloat,_ bold:Bool=false)->Font{s.fa ? .custom(bold ? "Vazirmatn-SemiBold":"Vazirmatn-Regular",size:n):.system(size:n,weight:bold ? .semibold:.regular)}
+    var stageTitle:String{
+        switch preview.stage{
+        case "enhancement":return t("آماده‌سازی نمونه","Preparing sample")
+        case "loading":return t("بارگذاری مدل","Loading model")
+        case "original":return t("رونویسی صدای اصلی","Recognizing original")
+        case "enhanced":return t("رونویسی صدای بهبودیافته","Recognizing enhanced")
+        case "stopping":return t("در حال توقف","Stopping")
+        case "cancelled":return t("نمونه لغو شد","Sample cancelled")
+        default:return ""
+        }
+    }
+    var body:some View{
+        VStack(alignment:.leading,spacing:15){
+            HStack{
+                VStack(alignment:.leading,spacing:4){
+                    Label(t("مقایسه نمونه صدا","Audio sample comparison"),systemImage:"waveform.path").font(font(19,true))
+                    Text(t("یک بازه یکسان با همان مدل و زبان؛ قبل از شروع پردازش اصلی.","Same interval, recognition model and language, before the full run.")).font(font(12)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button{preview.dispose();dismiss()}label:{Image(systemName:"xmark.circle.fill").font(.title2).foregroundStyle(.secondary)}.buttonStyle(.plain).disabled(preview.busy)
+            }
+            HStack(alignment:.top,spacing:16){
+                VStack(alignment:.leading,spacing:5){
+                    Text(t("زمان شروع نمونه","Sample start")).font(font(12,true))
+                    TimecodeField(value:$start,fa:s.fa,maximum:s.duration).frame(width:180)
+                }
+                VStack(alignment:.leading,spacing:5){
+                    Text(t("مدت نمونه","Sample duration")).font(font(12,true))
+                    Picker("",selection:$length){ForEach([15,30,60],id:\.self){n in Text(s.fa ? TimecodeMask.local(String(n),true)+" ثانیه":String(n)+" sec").tag(n)}}.labelsHidden().pickerStyle(.segmented).frame(width:235)
+                    Text(t("در انتهای فایل، مدت به مقدار موجود محدود می‌شود.","Clipped to the available audio at the end.")).font(font(10)).foregroundStyle(.secondary)
+                }
+                Spacer()
+            }.disabled(preview.busy)
+            Text(s.names[s.model]+" · "+s.languageName(s.speechLanguage)).font(font(12)).foregroundStyle(.secondary)
+            if preview.busy{
+                HStack{ProgressView().controlSize(.small);Text(stageTitle).font(font(13,true));Spacer();Button(t("لغو","Cancel")){preview.cancel()}.disabled(preview.stage=="stopping")}
+            }else if !preview.error.isEmpty{
+                Label(preview.error,systemImage:"exclamationmark.triangle").font(font(12)).foregroundStyle(.red).textSelection(.enabled)
+            }else if preview.stage=="cancelled"{Text(stageTitle).font(font(12)).foregroundStyle(.secondary)}
+            if let result=preview.result{
+                Text(t("بازه نمونه: ","Sample: ")+TimecodeMask.local(Studio.clock(result.start),s.fa)+" – "+TimecodeMask.local(Studio.clock(result.start+result.length),s.fa)).font(font(12)).foregroundStyle(.secondary)
+                HStack(alignment:.top,spacing:12){
+                    sampleCard(t("صدای اصلی","Original"),"original",result.originalText,result.originalLanguage,result.originalSeconds)
+                    sampleCard(t("صدای بهبودیافته","Enhanced"),"enhanced",result.enhancedText,result.enhancedLanguage,result.enhancedSeconds)
+                }
+                Text(t("زمان آماده‌سازی: ","Preparation time: ")+TimecodeMask.local(String(format:"%.2f",result.preparationSeconds),s.fa)+t(" ثانیه"," s")).font(font(11)).foregroundStyle(.secondary)
+            }else if !preview.busy{
+                VStack(spacing:8){Image(systemName:"waveform.badge.magnifyingglass").font(.system(size:36)).foregroundStyle(.secondary)
+                    Text(t("نمونه را بسازید، هر دو صدا را بشنوید و متن‌ها را مقایسه کنید.","Generate the sample, listen to both versions and compare the transcripts.")).font(font(13)).multilineTextAlignment(.center).foregroundStyle(.secondary)
+                }.frame(maxWidth:.infinity,minHeight:170)
+            }
+            Text(t("بهبود صدا همیشه دقت را بیشتر نمی‌کند. این نمونه کوتاه است و نویزگیری در بخش کامل ممکن است اندکی متفاوت باشد. فایل اصلی تغییر نمی‌کند.","Enhancement does not always improve accuracy. Noise estimates can differ slightly on full chunks. The original file is unchanged.")).font(font(11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            HStack{
+                Button(t("ساخت نمونه","Generate sample")){
+                    if let media=s.audio,let offset=TimecodeMask.seconds(start),let folder=s.modelLocations[s.model]{
+                        preview.start(media:media,start:offset,length:Double(length),model:s.ids[s.model],modelFolder:folder,language:s.speechLanguage,settings:s.enhancement)
+                    }
+                }.buttonStyle(.borderedProminent).disabled(preview.busy || !s.selectedReady || (TimecodeMask.seconds(start) ?? s.duration)>=s.duration)
+                Spacer()
+                Button(t("بازگشت","Back")){preview.dispose();dismiss()}.disabled(preview.busy)
+                if preview.result != nil{
+                    Button(t("استفاده از این تنظیمات","Use these settings")){preview.dispose();dismiss()}.buttonStyle(.borderedProminent)
+                }
+            }
+        }.padding(24).frame(width:760).environment(\.layoutDirection,s.fa ? .rightToLeft:.leftToRight)
+        .interactiveDismissDisabled(preview.busy).onDisappear{if !preview.busy{preview.dispose()}}
+        .font(font(13))
+    }
+    func sampleCard(_ title:String,_ variant:String,_ text:String,_ language:String,_ seconds:Double)->some View{
+        VStack(alignment:.leading,spacing:9){
+            HStack{Text(title).font(font(13,true));Spacer();Button{preview.play(variant)}label:{Label(preview.audition==variant ? t("توقف","Stop"):t("پخش","Play"),systemImage:preview.audition==variant ? "stop.fill":"play.fill")}.buttonStyle(.bordered)}
+            Divider()
+            ScrollView{Text(text.isEmpty ? t("گفتاری تشخیص داده نشد.","No speech recognized."):text)
+                .font(font(13)).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
+                .environment(\.layoutDirection,SegmentWritingDirection.isRTL(language,text) ? .rightToLeft:.leftToRight)
+            }.frame(height:145)
+            Text(t("زمان رونویسی: ","Recognition: ")+TimecodeMask.local(String(format:"%.2f",seconds),s.fa)+t(" ثانیه"," s")).font(font(11)).foregroundStyle(.secondary)
+        }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
+            .background(Color.primary.opacity(0.04),in:RoundedRectangle(cornerRadius:10))
+            .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(Color.primary.opacity(0.12)))
+    }
+}
+
+private struct TranscriptScrollObserver:NSViewRepresentable{
+    let onScroll:()->Void
+    final class Coordinator{
+        var action:()->Void
+        var token:Any?
+        init(_ action:@escaping()->Void){self.action=action}
+        deinit{if let token=token{NSEvent.removeMonitor(token)}}
+    }
+    func makeCoordinator()->Coordinator{Coordinator(onScroll)}
+    func makeNSView(context:Context)->NSView{
+        let view=NSView()
+        let c=context.coordinator
+        c.token=NSEvent.addLocalMonitorForEvents(matching:.scrollWheel){[weak view,weak c] event in
+            if let view=view,view.window===event.window,view.bounds.contains(view.convert(event.locationInWindow,from:nil)),
+               abs(event.scrollingDeltaY)>0, event.momentumPhase == []{
+                c?.action()
+            }
+            return event
+        }
+        return view
+    }
+    func updateNSView(_ nsView:NSView,context:Context){context.coordinator.action=onScroll}
+    static func dismantleNSView(_ nsView:NSView,coordinator:Coordinator){
+        if let token=coordinator.token{NSEvent.removeMonitor(token);coordinator.token=nil}
+    }
+}
 struct StudioView:View {
     @StateObject private var monitor=ResourceMonitor()
     @ObservedObject var s:Studio
@@ -1473,8 +2046,9 @@ struct StudioView:View {
     var raised:Color{scheme == .dark ? Color(white:0.19):Color(white:0.91)}
     var outline:Color{Color.primary.opacity(scheme == .dark ? 0.075:0.10)}
     var actionColor:Color{Color(red:0.16,green:0.45,blue:0.75)}
-    @State private var continuous=false
-    @State private var reviewFilter:ReviewFilter = .all
+    private var continuous:Bool{get{s.reviewModeContinuous} nonmutating set{s.reviewModeContinuous=newValue}}
+    private var reviewFilter:ReviewFilter{get{s.reviewFilterSelection} nonmutating set{s.reviewFilterSelection=newValue}}
+    private var search:String{get{s.reviewQuery} nonmutating set{s.reviewQuery=newValue}}
     @State private var jumpID:String?
     @State private var jumpToken=UUID()
     func jumpTo(_ id:String?){
@@ -1487,6 +2061,7 @@ struct StudioView:View {
     @State private var hoveredSegment:String?
     @State private var outputExpanded=false
     @State private var advancedExpanded=false
+    @State private var enhancementExpanded=false
     @State private var volumeOpen=false
     var numberFont:Font{uiFont(15,.medium).monospacedDigit()}
     func t(_ f:String,_ e:String)->String{s.tr(f,e)}
@@ -1507,7 +2082,6 @@ struct StudioView:View {
         if s.finishEditing(){NSApp.keyWindow?.makeFirstResponder(nil)}
     }
     @State private var followLive=true
-    @State private var search=""
     private let pageContentWidth:CGFloat=1120
     private let pageInset:CGFloat=26
     @State private var sidebarWanted:CGFloat=188
@@ -1547,7 +2121,7 @@ struct StudioView:View {
                 VStack(spacing:0){
                     Group{
                     switch s.page ?? .transcript{
-                    case .transcript: workspace(w)
+                    case .transcript: workspace(w,height:geo.size.height)
                     case .models: management
                     case .settings: preferences
                     case .about: aboutPage
@@ -1574,6 +2148,9 @@ struct StudioView:View {
         .environment(\.layoutDirection,s.fa ? .rightToLeft:.leftToRight)
         .environment(\.locale,Locale(identifier:s.fa ? "fa_IR":"en_US"))
         .frame(minWidth:780,minHeight:580)
+        .sheet(isPresented:$s.previewOpen,onDismiss:{s.closeEnhancementPreview()}){
+            EnhancementPreviewSheet(s:s,preview:s.preview,start:Studio.clock(s.parseStart() ?? 0))
+        }
     }
 
     func noticeCard(_ notice:StudioNotice)->some View{
@@ -1659,10 +2236,10 @@ struct StudioView:View {
                 Button(role:.destructive){s.stop()}label:{Label(t("توقف تبدیل","Stop transcription"),systemImage:"stop.fill").font(uiFont(15,.semibold)).frame(maxWidth:.infinity).frame(height:48).foregroundStyle(.white).background(Color(red:0.72,green:0.23,blue:0.25),in:RoundedRectangle(cornerRadius:11))}
                     .buttonStyle(.plain).disabled(s.state == .stopping).opacity(s.state == .stopping ? 0.5:1)
             }else if s.autoStarting{
-                Button{s.pauseDownload()}label:{Label(t("توقف دانلود","Pause download"),systemImage:"pause.fill").font(uiFont(15,.semibold)).frame(maxWidth:.infinity).frame(height:48).foregroundStyle(.white).background(actionColor,in:RoundedRectangle(cornerRadius:11))}.buttonStyle(.plain)
+                Button{s.pauseDownload()}label:{Label(t("توقف دریافت مدل","Pause model setup"),systemImage:"pause.fill").font(uiFont(15,.semibold)).frame(maxWidth:.infinity).frame(height:48).foregroundStyle(.white).background(actionColor,in:RoundedRectangle(cornerRadius:11))}.buttonStyle(.plain)
             }else{
                 Button{_=s.requestStart()}label:{
-                    Label(s.canResume ? t("ادامه استخراج متن","Resume transcription"):s.selectedReady ? t("شروع تبدیل","Transcribe"):t("دانلود و تبدیل","Download & transcribe"),systemImage:s.canResume || s.selectedReady ? "play.fill":"arrow.down.circle")
+                    Label(s.canResume ? t("ادامه استخراج متن","Resume transcription"):s.selectedReady ? t("شروع تبدیل","Transcribe"):!s.catalog[s.model].obtainable ? t("مدل در دسترس نیست","Model unavailable"):t("دریافت و تبدیل","Get model & transcribe"),systemImage:s.canResume || s.selectedReady ? "play.fill":"arrow.down.circle")
                         .font(uiFont(15,.semibold)).frame(maxWidth:.infinity).frame(height:48)
                         .foregroundStyle(.white).background(actionColor,in:RoundedRectangle(cornerRadius:11))
                 }.buttonStyle(.plain).disabled((!s.canResume && !s.canRequestStart) || s.dialogOpen).opacity(s.canResume || s.canRequestStart ? 1:0.45)
@@ -1670,12 +2247,13 @@ struct StudioView:View {
             }
         }
     }
-    func workspace(_ w:WorkspaceWidths)->some View{
+    @State private var compactMetricsOpen=false
+    func workspace(_ w:WorkspaceWidths,height:CGFloat)->some View{
         HStack(spacing:0){
-            VStack(spacing:14){
+            VStack(spacing:height<740 ? 7:14){
                 HStack(alignment:.center,spacing:10){
                     VStack(alignment:.leading,spacing:4){
-                        Text(s.audio?.deletingPathExtension().lastPathComponent ?? t("استودیوی رونویسی","Transcription studio")).font(uiFont(23,.semibold)).lineLimit(1)
+                        Text(s.audio?.deletingPathExtension().lastPathComponent ?? t("استودیوی رونویسی","Transcription studio")).font(uiFont(w.transcript<500 ? 17:23,.semibold)).lineLimit(1)
                         HStack(spacing:8){
                             Text(t("رونویسی، ویرایش و خروجی","Transcribe, edit and export")).font(uiFont(12)).foregroundStyle(.secondary).lineLimit(1)
                             if s.projectSaveState != .none{Circle().fill(Color.secondary.opacity(0.5)).frame(width:3,height:3);saveIndicator}
@@ -1688,10 +2266,15 @@ struct StudioView:View {
                         .help(t("نمایش تنظیمات پردازش","Toggle inspector"))
                 }
                 if !s.inspectorVisible{primaryAction}
-                timeline(w.transcript)
+                if height<740 || w.transcript<500{compactTimeline}
+                else{timeline(w.transcript)}
                 transcriptArea(w.transcript)
-                playerBar
-            }.padding(w.transcript<460 ? 10:18).frame(width:w.transcript).frame(maxHeight:.infinity).clipped()
+                    .layoutPriority(1)
+                VStack(spacing:6){
+                    if s.audio != nil || s.segmentCount>0{playbackCaption(w.transcript)}
+                    playerBar
+                }.fixedSize(horizontal:false,vertical:true)
+            }.padding(w.transcript<460 ? 10:18).frame(width:w.transcript,height:height,alignment:.top).clipped()
             if s.inspectorVisible{
                 resizeDivider(isSidebar:false,actual:w.inspector)
                 inspector.frame(width:w.inspector).frame(maxHeight:.infinity).clipped()
@@ -1729,8 +2312,35 @@ struct StudioView:View {
             }.padding(12).background(raised.opacity(0.5),in:RoundedRectangle(cornerRadius:11))
         }
     }
+    var compactTimeline:some View{
+        let fraction=max(0,min(1,s.autoStarting ? s.preparationFraction ?? s.transferFraction:s.progress/100))
+        return VStack(alignment:.leading,spacing:6){
+            HStack(spacing:7){
+                Text(s.autoStarting ? s.downloadTitle:s.stateTitle).font(uiFont(12,.semibold)).lineLimit(1)
+                Spacer(minLength:2)
+                Text(localizedDigits(String(Int(fraction*100)))+"%").font(uiFont(12,.medium)).monospacedDigit()
+                Button{compactMetricsOpen.toggle()}label:{Image(systemName:"chart.bar.xaxis").foregroundStyle(accent)}
+                    .buttonStyle(.plain).help(t("جزئیات پردازش","Processing details"))
+                    .popover(isPresented:$compactMetricsOpen){
+                        VStack(alignment:.leading,spacing:12){
+                            Label(s.names[s.model],systemImage:"cpu").font(uiFont(13,.semibold))
+                            timeMetrics(2)
+                        }.padding(16).frame(width:285)
+                    }
+            }
+            if s.autoStarting && s.preparingModel && s.preparationFraction==nil{ProgressView().controlSize(.small)}
+            else{ProgressView(value:fraction).tint(accent)}
+            if s.enhancementStage && s.busy{enhancementStageView}
+            if s.state == .failed{
+                Button{s.notify(.error,.transcription,t("پردازش ناموفق بود","Transcription failed"),s.error)}label:{
+                    Label(t("مشاهده جزئیات خطا","View error details"),systemImage:"exclamationmark.circle").font(uiFont(11))
+                }.buttonStyle(.plain).foregroundStyle(.red)
+            }
+        }.padding(9).background(surface,in:RoundedRectangle(cornerRadius:10))
+            .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(outline))
+    }
     func timeline(_ width:CGFloat)->some View{
-        let fraction=max(0,min(1,s.autoStarting ? Double(s.partialBytes[s.model])/Double(s.sizes[s.model]):s.progress/100))
+        let fraction=max(0,min(1,s.autoStarting ? s.preparationFraction ?? s.transferFraction:s.progress/100))
         let wide=width>=760
         return VStack(alignment:.leading,spacing:12){
             if wide{
@@ -1749,19 +2359,20 @@ struct StudioView:View {
                 Label(s.effectiveLanguage+" · "+s.names[s.model],systemImage:"cpu").font(uiFont(11)).foregroundStyle(.secondary).lineLimit(1)
                 timeMetrics(width<580 ? 2:4)
             }
+            if s.enhancementStage && s.busy{enhancementStageView}
             if s.state == .failed{Button{s.notify(.error,.transcription,t("پردازش ناموفق بود","Transcription failed"),s.error)}label:{Label(t("مشاهده جزئیات خطا","View error details"),systemImage:"exclamationmark.circle")}.buttonStyle(.borderless).font(uiFont(12,.medium)).foregroundStyle(.red)}
         }.padding(15).background(surface,in:RoundedRectangle(cornerRadius:15)).overlay(RoundedRectangle(cornerRadius:15).strokeBorder(outline))
     }
     func progressBlock(_ fraction:Double)->some View{
         HStack(spacing:12){
             VStack(alignment:.leading,spacing:8){
-                Text(s.autoStarting ? t("در حال دریافت مدل","Downloading model"):s.stateTitle).font(uiFont(14,.semibold)).lineLimit(2)
-                ProgressView(value:fraction).tint(accent)
+                Text(s.autoStarting ? s.downloadTitle:s.stateTitle).font(uiFont(14,.semibold)).lineLimit(2)
+                if s.autoStarting && s.preparingModel && s.preparationFraction==nil{ProgressView().controlSize(.small)}else{ProgressView(value:fraction).tint(accent)}
             }.frame(maxWidth:.infinity,alignment:.leading)
             ZStack{
                 Circle().stroke(raised,lineWidth:7)
                 Circle().trim(from:0,to:fraction).stroke(accent,style:StrokeStyle(lineWidth:7,lineCap:.round)).rotationEffect(.degrees(-90))
-                Text(localizedDigits(String(Int(fraction*100)))+"%").font(uiFont(15,.semibold)).monospacedDigit()
+                Text(s.autoStarting && s.preparingModel && s.preparationFraction==nil ? "…":localizedDigits(String(Int(fraction*100)))+"%").font(uiFont(15,.semibold)).monospacedDigit()
             }.frame(width:60,height:60).accessibilityLabel(t("پیشرفت پردازش","Transcription progress"))
         }
     }
@@ -1771,6 +2382,7 @@ struct StudioView:View {
             metric(t("باقی‌مانده صوت","Remaining audio"),s.duration>0 ? Studio.clock(s.remainingAudio):"—")
             metric(t("زمان پردازش","Elapsed"),Studio.clock(s.elapsed))
             metric(t("برآورد پایان","ETA"),s.eta.map(Studio.clock) ?? "—")
+            if s.jobEnhancement.enabled{metric(t("زمان بهبود صدا","Enhancement time"),Studio.clock(s.enhancementSeconds))}
         }
     }
 
@@ -1782,45 +2394,48 @@ struct StudioView:View {
         }.frame(maxWidth:.infinity,alignment:.leading)
     }
 
-    var matchingSegments:[LiveSegment]{
-        let all=s.completed+s.provisional
-        return all.filter{seg in
-            let excluded=s.excludedIDs.contains(seg.id)
-            guard reviewFilter == .excluded ? excluded:!excluded else{return false}
-            return (reviewFilter == .excluded || TranscriptReview.matches(reviewFilter,id:seg.id,edits:s.edits,approved:s.approvedIDs) || s.editingID==seg.id) && (search.isEmpty || s.segmentText(seg).localizedCaseInsensitiveContains(search) || s.editingID==seg.id)
-        }
+    var matchingSegments:[LiveSegment]{s.reviewMatchingSegments}
+    var reviewCounts:[ReviewFilter:Int]{s.reviewStatusCounts}
+    func selectReviewFilter(_ value:ReviewFilter){
+        if s.selectReviewStatus(value){jumpID=nil}
     }
-    func transcriptArea(_ width:CGFloat)->some View{
-        VStack(spacing:0){
-            HStack(spacing:8){
-                HStack(spacing:3){
-                    modeButton(t("بخش‌بندی‌شده","Segments"),false,"list.bullet")
-                    modeButton(t("متن یکپارچه","Continuous"),true,"doc.text")
-                }.padding(3).background(surface,in:RoundedRectangle(cornerRadius:10))
-                Spacer(minLength:2)
-                Menu{
-                    Picker(t("وضعیت بازبینی","Review status"),selection:$reviewFilter){
-                        Text(t("همه قطعات","All segments")).tag(ReviewFilter.all)
-                        Text(t("نیازمند بازبینی","Needs review")).tag(ReviewFilter.unreviewed)
-                        Text(t("ویرایش‌شده","Edited")).tag(ReviewFilter.edited)
-                        Text(t("تاییدشده","Approved")).tag(ReviewFilter.approved)
-                        Text(t("حذف‌شده","Excluded")).tag(ReviewFilter.excluded)
-                    }
-                    Divider()
-                    Toggle(t("دنبال کردن استخراج زنده","Follow transcription"),isOn:$followLive)
-                    Toggle(t("دنبال کردن پخش صوت","Follow audio playback"),isOn:$followPlayback)
-                }label:{Image(systemName:"line.3.horizontal.decrease")}.menuStyle(.borderlessButton).fixedSize()
-                if !s.completed.isEmpty{
+    func toolbarMenuLabel(_ title:String,_ symbol:String,compact:Bool,menu:Bool=true)->some View{
+        HStack(spacing:6){
+            Image(systemName:symbol).font(.system(size:12,weight:.medium))
+            if !compact{Text(title).font(uiFont(12,.medium)).lineLimit(1)}
+            if menu{Image(systemName:"chevron.down").font(.system(size:8,weight:.semibold)).foregroundStyle(.secondary)}
+        }.padding(.horizontal,9).frame(height:31)
+            .foregroundStyle(Color.primary)
+            .background(raised.opacity(0.55),in:RoundedRectangle(cornerRadius:8))
+            .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
+            .accessibilityLabel(title)
+    }
+    @ViewBuilder func toolbarNativeLabel(_ title:String,_ symbol:String,compact:Bool)->some View{
+        if compact{Image(systemName:symbol).accessibilityLabel(title)}
+        else{Label(title,systemImage:symbol).font(uiFont(12,.medium))}
+    }
+    func toolbarActions(compact:Bool)->some View{
+        HStack(spacing:7){
+            Menu{
+                Toggle(t("دنبال کردن استخراج زنده","Follow transcription"),isOn:$followLive)
+                Toggle(t("پیمایش خودکار هنگام پخش","Follow audio playback"),isOn:$followPlayback)
+                Button(s.playbackCaptionVisible ? t("پنهان کردن متن همگام","Hide playback transcript"):t("نمایش متن همگام","Show playback transcript")){s.playbackCaptionVisible.toggle()}
+            }label:{toolbarNativeLabel(t("نمایش","View"),"slider.horizontal.3",compact:compact)}
+            .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize().padding(.horizontal,5).frame(height:31).background(raised.opacity(0.55),in:RoundedRectangle(cornerRadius:8)).overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
+            if !s.completed.isEmpty{
                     Menu{
                         Button(t("اولین رکورد","First segment")){jumpTo(s.includedSegments.first?.id)}.disabled(s.includedSegments.isEmpty)
                         Button(t("آخرین ویرایش","Last edited")){jumpTo(s.lastEditTarget)}.disabled(s.lastEditTarget==nil)
                         Button(t("آخرین تایید","Last approved")){jumpTo(s.lastApprovalTarget)}.disabled(s.lastApprovalTarget==nil)
                         Button(t("اولین بازبینی‌نشده","First unreviewed")){jumpTo(s.includedSegments.first(where:{!s.approvedIDs.contains($0.id)})?.id)}.disabled(!s.includedSegments.contains(where:{!s.approvedIDs.contains($0.id)}))
                         Button(t("آخرین رکورد","Last segment")){jumpTo(s.includedSegments.last?.id)}.disabled(s.includedSegments.isEmpty)
-                    }label:{if width>=680{Label(t("پیمایش","Jump"),systemImage:"arrow.up.arrow.down")}else{Image(systemName:"arrow.up.arrow.down")}}.menuStyle(.borderlessButton).fixedSize().help(t("رفتن به رکورد","Jump to segment"))
-                    Button{s.exportEdited(false)}label:{Image(systemName:"square.and.arrow.down")}.buttonStyle(.bordered)
-                        .help(t("ذخیره متن یکپارچه","Save clean text"))
-                }
+                    }label:{toolbarNativeLabel(t("پیمایش","Jump"),"arrow.up.arrow.down",compact:compact)}.menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize().padding(.horizontal,5).frame(height:31).background(raised.opacity(0.55),in:RoundedRectangle(cornerRadius:8)).overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline)).help(t("رفتن به رکورد","Jump to segment"))
+
+                Button{s.copyTranscript()}label:{toolbarMenuLabel(t("کپی","Copy"),"doc.on.doc",compact:true,menu:false)}
+                    .buttonStyle(.plain).help(t("کپی متن ویرایش‌شده","Copy edited text"))
+                Button{s.exportEdited(false)}label:{toolbarMenuLabel(t("ذخیره متن","Save text"),"square.and.arrow.down",compact:true,menu:false)}
+                    .buttonStyle(.plain).help(t("ذخیره متن یکپارچه","Save clean text")).disabled(s.completed.isEmpty)
+            }
                 Menu{
                     Button(t("ذخیره متن یکپارچه (TXT)","Save clean text (TXT)")){s.exportEdited(false)}.disabled(s.completed.isEmpty)
                     Button(t("ذخیره زیرنویس ویرایش‌شده (SRT)","Save edited subtitles (SRT)")){s.exportEdited(true)}.disabled(s.completed.isEmpty)
@@ -1834,33 +2449,150 @@ struct StudioView:View {
                     Button(t("متن خام (TXT)","Raw transcript (TXT)")){s.openResult("txt")}.disabled(s.stem==nil)
                     Button(t("زیرنویس خام (SRT)","Raw subtitles (SRT)")){s.openResult("srt")}.disabled(s.stem==nil)
                     Button(t("باز کردن گزارش","Open log")){s.openResult("log")}.disabled(s.stem==nil)
-                }label:{Label(t("خروجی","Export"),systemImage:"square.and.arrow.up")}
-                .menuStyle(.borderlessButton).fixedSize()
-            }.padding(.horizontal,18).padding(.top,13).padding(.bottom,9)
-            if !continuous && (!s.completed.isEmpty || !s.provisional.isEmpty){
-                HStack{
-                    Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
-                    TextField(t("جستجو در متن","Search transcript"),text:$search).textFieldStyle(.plain)
-                    if !search.isEmpty{Button{search=""}label:{Image(systemName:"xmark.circle.fill")}.buttonStyle(.borderless)}
-                }.padding(8).background(.quaternary,in:RoundedRectangle(cornerRadius:8)).padding(.horizontal,18).padding(.bottom,10)
+                }label:{toolbarNativeLabel(t("خروجی","Export"),"square.and.arrow.up",compact:compact)}
+                .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize().padding(.horizontal,5).frame(height:31).background(raised.opacity(0.55),in:RoundedRectangle(cornerRadius:8)).overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
+
+        }
+    }
+    var compactReviewActions:some View{
+        Menu{
+            Menu(t("نمایش","View")){
+                Toggle(t("دنبال کردن استخراج زنده","Follow transcription"),isOn:$followLive)
+                Toggle(t("پیمایش خودکار هنگام پخش","Follow audio playback"),isOn:$followPlayback)
+                Button(s.playbackCaptionVisible ? t("پنهان کردن متن همگام","Hide playback transcript"):t("نمایش متن همگام","Show playback transcript")){s.playbackCaptionVisible.toggle()}
             }
-            if !s.completed.isEmpty{
-                HStack(spacing:10){
-                    Label(localizedDigits(String(s.approvedIDs.subtracting(s.excludedIDs).count))+" / "+localizedDigits(String(s.includedSegments.count))+" "+t("تاییدشده","approved"),systemImage:"checkmark.circle")
-                        .foregroundStyle(s.approvedIDs.isEmpty ? Color.secondary:Color.green)
-                    Label(localizedDigits(String(s.edits.keys.filter{!s.excludedIDs.contains($0)}.count))+" "+t("ویرایش‌شده","edited"),systemImage:"pencil").foregroundStyle(.secondary)
-                    if !s.excludedIDs.isEmpty{
-                        Button{reviewFilter = reviewFilter == .excluded ? .all:.excluded;continuous=false;search="";followLive=false;followPlayback=false}label:{
-                            Label(localizedDigits(String(s.excludedIDs.count))+" "+t("حذف‌شده","excluded"),systemImage:"trash")
-                        }.buttonStyle(.plain).foregroundStyle(reviewFilter == .excluded ? accent:Color.secondary).help(t("نمایش و بازگردانی قطعات حذف‌شده","Show and restore excluded segments"))
+            Menu(t("پیمایش","Jump")){
+                        Button(t("اولین رکورد","First segment")){jumpTo(s.includedSegments.first?.id)}.disabled(s.includedSegments.isEmpty)
+                        Button(t("آخرین ویرایش","Last edited")){jumpTo(s.lastEditTarget)}.disabled(s.lastEditTarget==nil)
+                        Button(t("آخرین تایید","Last approved")){jumpTo(s.lastApprovalTarget)}.disabled(s.lastApprovalTarget==nil)
+                        Button(t("اولین بازبینی‌نشده","First unreviewed")){jumpTo(s.includedSegments.first(where:{!s.approvedIDs.contains($0.id)})?.id)}.disabled(!s.includedSegments.contains(where:{!s.approvedIDs.contains($0.id)}))
+                        Button(t("آخرین رکورد","Last segment")){jumpTo(s.includedSegments.last?.id)}.disabled(s.includedSegments.isEmpty)
+
+            }.disabled(s.completed.isEmpty)
+            Divider()
+                    Button(t("ذخیره متن یکپارچه (TXT)","Save clean text (TXT)")){s.exportEdited(false)}.disabled(s.completed.isEmpty)
+                    Button(t("ذخیره زیرنویس ویرایش‌شده (SRT)","Save edited subtitles (SRT)")){s.exportEdited(true)}.disabled(s.completed.isEmpty)
+                    Button(t("ذخیره متن با نام دیگر…","Save text as…")){s.exportEdited(false,saveAs:true)}.disabled(s.completed.isEmpty)
+                    Button(t("ذخیره زیرنویس با نام دیگر…","Save subtitles as…")){s.exportEdited(true,saveAs:true)}.disabled(s.completed.isEmpty)
+                    Divider()
+                    Button(t("ذخیره پروژه","Save project")){s.saveProjectManually()}.disabled(s.audio==nil)
+                    Button(t("ذخیره پروژه با نام دیگر…","Save project as…")){s.saveProjectManually(saveAs:true)}.disabled(s.audio==nil || s.busy)
+                    Divider()
+                    Button(t("کپی متن ویرایش‌شده","Copy edited text")){s.copyTranscript()}.disabled(s.completed.isEmpty)
+                    Button(t("متن خام (TXT)","Raw transcript (TXT)")){s.openResult("txt")}.disabled(s.stem==nil)
+                    Button(t("زیرنویس خام (SRT)","Raw subtitles (SRT)")){s.openResult("srt")}.disabled(s.stem==nil)
+                    Button(t("باز کردن گزارش","Open log")){s.openResult("log")}.disabled(s.stem==nil)
+
+        }label:{toolbarNativeLabel(t("ابزارها","Tools"),"ellipsis.circle",compact:true)}
+        .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize()
+        .padding(.horizontal,5).frame(height:31)
+        .background(raised.opacity(0.55),in:RoundedRectangle(cornerRadius:8))
+        .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
+        .help(t("ابزارهای متن، پیمایش و خروجی","Transcript tools, navigation and export"))
+    }
+    func reviewChip(_ value:ReviewFilter,_ title:String,_ symbol:String,_ tint:Color,count:Int)->some View{
+        let selected=reviewFilter==value
+        return Button{selectReviewFilter(value)}label:{
+            HStack(spacing:5){
+                Image(systemName:symbol).font(.system(size:11,weight:.medium)).foregroundStyle(selected ? tint:Color.secondary)
+                Text(title).font(uiFont(12,.medium)).lineLimit(1).minimumScaleFactor(0.7)
+                Text(localizedDigits(String(count))).font(uiFont(11,.semibold).monospacedDigit())
+                    .padding(.horizontal,6).padding(.vertical,2)
+                    .background(selected ? tint.opacity(0.15):Color.primary.opacity(0.06),in:Capsule())
+            }.foregroundStyle(selected ? tint:Color.secondary)
+                .padding(.horizontal,6).frame(maxWidth:.infinity).frame(height:30)
+                .background(selected ? tint.opacity(0.10):surface,in:RoundedRectangle(cornerRadius:8))
+                .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(selected ? tint.opacity(0.6):outline))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+            .accessibilityAddTraits(selected ? .isSelected:[])
+            .accessibilityLabel((value == .unreviewed ? t("نیازمند بازبینی","Needs review"):title)+" "+localizedDigits(String(count)))
+            .help(value == .unreviewed ? t("رکوردهای تاییدنشده","Segments not yet approved"):title)
+    }
+    func reviewChips(_ width:CGFloat)->some View{
+        let counts=reviewCounts
+        let columns=width>=680 ? 5:3
+        return LazyVGrid(columns:Array(repeating:GridItem(.flexible(minimum:0),spacing:6),count:columns),alignment:.leading,spacing:6){
+            reviewChip(.all,t("همه","All"),"list.bullet",accent,count:counts[.all] ?? 0)
+            reviewChip(.unreviewed,width<520 ? t("بازبینی","Review"):t("نیازمند بازبینی","Needs review"),"circle.dashed",accent,count:counts[.unreviewed] ?? 0)
+            reviewChip(.approved,t("تاییدشده","Approved"),"checkmark.seal",.green,count:counts[.approved] ?? 0)
+            reviewChip(.edited,t("ویرایش‌شده","Edited"),"pencil",.orange,count:counts[.edited] ?? 0)
+            reviewChip(.excluded,t("حذف‌شده","Excluded"),"trash",.red,count:counts[.excluded] ?? 0)
+        }
+    }
+    var modeSelector:some View{
+        HStack(spacing:3){
+            modeButton(t("بخش‌بندی‌شده","Segments"),false,"list.bullet")
+            modeButton(t("متن یکپارچه","Continuous"),true,"doc.text")
+        }.padding(3).background(base,in:RoundedRectangle(cornerRadius:10))
+            .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(outline))
+    }
+    var transcriptSearch:some View{
+        HStack(spacing:9){
+            Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+            TranscriptSearchInput(value:$s.reviewQuery,rtl:s.fa,placeholder:t("جستجو در متن","Search transcript")).frame(maxWidth:.infinity).frame(height:24)
+            if !search.isEmpty || reviewFilter != .all{
+                Text(localizedDigits(String(matchingSegments.count))).font(uiFont(11,.medium)).foregroundStyle(.secondary)
+            }
+            if !search.isEmpty{
+                Button{search=""}label:{Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)}.buttonStyle(.plain)
+                    .accessibilityLabel(t("پاک کردن جستجو","Clear search"))
+            }
+        }.padding(.horizontal,10).frame(height:33)
+            .background(base,in:RoundedRectangle(cornerRadius:8))
+            .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
+    }
+    func transcriptToolbar(_ width:CGFloat)->some View{
+        VStack(alignment:.leading,spacing:width<500 ? 6:9){
+            if width<500{
+                HStack(spacing:6){modeSelector;Spacer(minLength:0);compactReviewActions}
+            }else if width>=650{
+                HStack(spacing:8){modeSelector;Spacer(minLength:4);toolbarActions(compact:width<800)}
+            }else{
+                HStack{modeSelector;Spacer(minLength:0)}
+                HStack{toolbarActions(compact:width<530);Spacer(minLength:0)}
+            }
+            if s.segmentCount>0{
+                reviewChips(width)
+                HStack(spacing:7){
+                    transcriptSearch
+                    if width<500 && (reviewFilter != .all || !search.isEmpty){
+                        Button{if s.editingID != nil && !s.finishEditing(){return};reviewFilter = .all;search=""}label:{
+                            Image(systemName:"xmark.circle").foregroundStyle(accent).frame(width:30,height:33)
+                                .background(base,in:RoundedRectangle(cornerRadius:8))
+                                .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
+                        }.buttonStyle(.plain).help(t("پاک کردن فیلترها","Clear filters"))
+                            .accessibilityLabel(t("پاک کردن فیلترها","Clear filters"))
                     }
-                    Spacer(minLength:0)
-                    Button{followPlayback.toggle()}label:{Label(t("همگام با صوت","Sync audio"),systemImage:followPlayback ? "link.circle.fill":"link.circle")}
-                        .buttonStyle(.plain).foregroundStyle(followPlayback ? accent:Color.secondary)
-                        .help(t("پیمایش خودکار هنگام پخش","Auto-scroll during playback"))
-                }.font(uiFont(11,.medium)).padding(.horizontal,18).padding(.bottom,9)
-                if followPlayback && (s.playing || s.readingSegmentID != nil){ playbackCaption }
+                    Button{followPlayback.toggle()}label:{
+                        HStack(spacing:5){
+                            Image(systemName:followPlayback ? "link.circle.fill":"link.circle")
+                            if width>=490{Text(t("دنبال کردن پخش","Follow playback")).font(uiFont(11,.medium)).lineLimit(1)}
+                        }.padding(.horizontal,9).frame(height:33)
+                            .foregroundStyle(followPlayback ? accent:Color.secondary)
+                            .background(followPlayback ? accent.opacity(0.10):base,in:RoundedRectangle(cornerRadius:8))
+                            .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(followPlayback ? accent.opacity(0.3):outline))
+                    }.buttonStyle(.plain).help(t("پیمایش خودکار فهرست هنگام پخش (مستقل از متن بالای پلیر)","Auto-scroll list during playback (independent of playback transcript)"))
+                        .accessibilityLabel(t("دنبال کردن پخش","Follow playback"))
+                        .accessibilityAddTraits(followPlayback ? .isSelected:[])
+                }
+                if width>=500 && (reviewFilter != .all || !search.isEmpty){
+                    HStack{
+                        Text(localizedDigits(String(matchingSegments.count))+t(" نتیجه"," results")).font(uiFont(11)).foregroundStyle(.secondary)
+                        Spacer()
+                        Button{if s.editingID != nil && !s.finishEditing(){return};reviewFilter = .all;search=""}label:{
+                            Label(t("پاک کردن فیلترها","Clear filters"),systemImage:"xmark.circle").font(uiFont(11,.medium))
+                        }.buttonStyle(.plain).foregroundStyle(accent)
+                    }
+                }
             }
+        }.padding(width<500 ? 8:11)
+            .background(surface,in:RoundedRectangle(cornerRadius:13))
+            .overlay(RoundedRectangle(cornerRadius:13).strokeBorder(outline))
+    }
+    func transcriptArea(_ width:CGFloat)->some View{
+        VStack(spacing:7){
+            transcriptToolbar(width)
             if s.segmentCount==0{
                 VStack(spacing:12){
                     Spacer()
@@ -1875,7 +2607,7 @@ struct StudioView:View {
                 }.frame(maxWidth:.infinity,maxHeight:.infinity).padding(20)
             }else if continuous{
                 ScrollView{
-                    Text(TranscriptExport.clean(s.includedSegments,s.edits))
+                    Text(TranscriptExport.clean(matchingSegments,s.edits).isEmpty ? t("متنی مطابق فیلتر یا جستجو پیدا نشد.","No matching transcript.") : TranscriptExport.clean(matchingSegments,s.edits))
                         .font(["fa","ar","he","ur","ps","sd","yi"].contains(s.detectedLanguage.isEmpty ? s.jobLanguage:s.detectedLanguage) ? .custom("Vazirmatn-Regular",size:16):.system(size:16)).lineSpacing(9).textSelection(.enabled)
                         .frame(maxWidth:.infinity,alignment:.leading).padding(20)
                         .environment(\.layoutDirection,["fa","ar","he","ur","ps","sd","yi"].contains(s.detectedLanguage.isEmpty ? s.jobLanguage:s.detectedLanguage) ? .rightToLeft:.leftToRight)
@@ -1885,14 +2617,19 @@ struct StudioView:View {
                     ScrollView{
                         LazyVStack(alignment:.leading,spacing:6){
                             if matchingSegments.isEmpty{
-                                Text(t("رکوردی در این فیلتر نیست.","No segments match this filter.")).font(uiFont(13)).foregroundStyle(.secondary).padding(20)
+                                VStack(spacing:9){
+                                    Image(systemName:"line.3.horizontal.decrease.circle").font(.system(size:25)).foregroundStyle(.secondary)
+                                    Text(t("رکوردی مطابق انتخاب شما نیست.","No matching segments.")).font(uiFont(13,.medium))
+                                    Button(t("نمایش همه رکوردها","Show all segments")){reviewFilter = .all;search=""}.buttonStyle(.bordered)
+                                }.frame(maxWidth:.infinity).padding(25)
                             }
                             ForEach(matchingSegments){seg in
                                 segmentRow(seg,width:width-36)
                             }
                             Color.clear.frame(height:1).id("end")
                         }.padding(.vertical,6)
-                    }.onAppear{if let id=jumpID{DispatchQueue.main.async{proxy.scrollTo(id,anchor:.center)}}}
+                    }.background(TranscriptScrollObserver{if s.playing{followPlayback=false};if s.busy{followLive=false}})
+                    .onAppear{if let id=jumpID{DispatchQueue.main.async{proxy.scrollTo(id,anchor:.center)}}}
                     .onChange(of:jumpToken){_,_ in if let id=jumpID{DispatchQueue.main.async{withAnimation(.easeInOut(duration:0.22)){proxy.scrollTo(id,anchor:.center)}}}}
                     .onChange(of:s.audio){_,_ in jumpID=nil}
                     .onChange(of:s.segmentCount){_,_ in if followLive && s.busy && !s.playing && reviewFilter == .all && search.isEmpty && s.editingID==nil{proxy.scrollTo("end",anchor:.bottom)}}
@@ -1915,26 +2652,53 @@ struct StudioView:View {
             _=provider.loadObject(ofClass:URL.self){url,_ in if let url=url{DispatchQueue.main.async{s.setAudio(url)}}};return true
         }
     }
-    var playbackCaption:some View{
-        VStack(alignment:.leading,spacing:7){
-            HStack{
-                Label(t("متن همگام با پخش","Playback transcript"),systemImage:"waveform").font(uiFont(11,.medium)).foregroundStyle(accent)
-                Spacer()
+    func playbackCaption(_ width:CGFloat)->some View{
+        VStack(alignment:.leading,spacing:0){
+            HStack(spacing:8){
+                Button{
+                    withAnimation(.easeInOut(duration:0.18)){s.playbackCaptionVisible.toggle()}
+                }label:{
+                    HStack(spacing:7){
+                        Image(systemName:"waveform").foregroundStyle(accent)
+                        Text(t("متن همگام با پخش","Playback transcript")).font(uiFont(12,.semibold)).foregroundStyle(.primary)
+                        Image(systemName:s.playbackCaptionVisible ? "chevron.up":"chevron.down").font(.system(size:10,weight:.semibold)).foregroundStyle(.secondary)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .help(s.playbackCaptionVisible ? t("پنهان کردن متن","Hide transcript"):t("نمایش متن","Show transcript"))
+                    .accessibilityLabel(s.playbackCaptionVisible ? t("پنهان کردن متن همگام","Hide playback transcript"):t("نمایش متن همگام","Show playback transcript"))
+                Spacer(minLength:4)
+                if s.playbackCaptionVisible,let seg=s.readingSegment{
+                    Button{jumpTo(seg.id)}label:{Image(systemName:"scope").font(.system(size:13)).foregroundStyle(accent)}
+                        .buttonStyle(.plain).help(t("نمایش رکورد در فهرست","Reveal segment in list"))
+                }
                 Text(localizedDigits(Studio.clock(s.playbackTime))).font(uiFont(11).monospacedDigit()).foregroundStyle(.secondary)
+            }.padding(.horizontal,11).frame(height:34)
+            if s.playbackCaptionVisible{
+                Divider().overlay(outline)
+                if let seg=s.readingSegment{
+                    let rtl=SegmentWritingDirection.isRTL(seg.language,s.segmentText(seg))
+                    ScrollViewReader{proxy in
+                        ScrollView{
+                            Text(s.segmentText(seg))
+                                .font(rtl ? .custom("Vazirmatn-Regular",size:15):.system(size:15))
+                                .lineSpacing(5).textSelection(.enabled)
+                                .frame(maxWidth:.infinity,alignment:.leading)
+                                .environment(\.layoutDirection,rtl ? .rightToLeft:.leftToRight)
+                                .padding(.horizontal,11).padding(.vertical,9).id(seg.id)
+                        }.frame(height:width<500 ? 50:70)
+                            .onChange(of:seg.id){_,id in proxy.scrollTo(id,anchor:.top)}
+                    }
+                }else{
+                    Text(t("در این لحظه متن ثبت‌شده‌ای برای پخش وجود ندارد.","No committed transcript at this position."))
+                        .font(uiFont(12)).foregroundStyle(.secondary)
+                        .frame(maxWidth:.infinity,alignment:.leading).padding(11)
+                }
             }
-            if let seg=s.readingSegment{
-                Text(s.segmentText(seg)).font(["fa","ar","he","ur","ps","sd","yi"].contains(seg.language) ? .custom("Vazirmatn-Regular",size:16):.system(size:16))
-                    .lineSpacing(5).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
-                    .environment(\.layoutDirection,["fa","ar","he","ur","ps","sd","yi"].contains(seg.language) ? .rightToLeft:.leftToRight)
-            }else{
-                Text(t("در این بازه متن ثبت‌شده‌ای وجود ندارد.","No committed transcript at this position.")).font(uiFont(12)).foregroundStyle(.secondary)
-            }
-        }.padding(12).background(accent.opacity(0.08),in:RoundedRectangle(cornerRadius:10))
-            .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(accent.opacity(0.25)))
-            .padding(.horizontal,8).padding(.bottom,8)
+        }.background(surface,in:RoundedRectangle(cornerRadius:11))
+            .overlay(RoundedRectangle(cornerRadius:11).strokeBorder(s.playbackCaptionVisible ? accent.opacity(0.25):outline))
     }
     func modeButton(_ title:String,_ value:Bool,_ symbol:String)->some View{
-        Button{if value && s.editingID != nil && !s.finishEditing(){return};continuous=value}label:{
+        Button{_=s.selectReviewMode(value)}label:{
             Label(title,systemImage:symbol).font(uiFont(12,.medium)).lineLimit(1).minimumScaleFactor(0.75)
                 .padding(.horizontal,9).padding(.vertical,7)
                 .foregroundStyle(continuous==value ? Color.white:Color.secondary)
@@ -2125,7 +2889,7 @@ struct StudioView:View {
         ChoiceRow(title:t("زبان گفتار","Speech language"),icon:"character.bubble",value:s.languageName(s.speechLanguage),items:languageItems,selection:s.speechLanguage,fa:s.fa,enabled:!s.busy && !s.autoStarting,searchable:true){s.speechLanguage=$0}
     }
     func modelChoice()->some View{
-        ChoiceRow(title:t("مدل تشخیص گفتار","Recognition model"),icon:"cpu",value:s.names[s.model],items:(0..<3).map{i in ChoiceItem(id:String(i),title:s.names[i],subtitle:prettyBytes(s.sizes[i])+" · "+(s.modelReady[i] ? t("آماده","Ready"):t("نیاز به دانلود","Download required")),icon:["bolt","gauge.with.dots.needle.67percent","waveform.path.ecg"][i])},selection:String(s.model),fa:s.fa,enabled:!s.busy && !s.autoStarting,searchable:false){if let i=Int($0){s.model=i}}
+        ChoiceRow(title:t("مدل تشخیص گفتار","Recognition model"),icon:"cpu",value:s.names[s.model],items:s.catalog.indices.map{i in ChoiceItem(id:String(i),title:s.names[i],subtitle:prettyBytes(s.sizes[i])+" · "+s.modelAvailability(i),icon:i<3 ? ["bolt","gauge.with.dots.needle.67percent","waveform.path.ecg"][i]:"waveform")},selection:String(s.model),fa:s.fa,enabled:!s.busy && !s.autoStarting && !s.downloadBusy,searchable:false){if let i=Int($0){s.model=i}}
     }
     func interfaceChoice()->some View{
         ChoiceRow(title:t("زبان رابط کاربری","Interface language"),icon:"globe",value:s.fa ? "فارسی":"English",items:[ChoiceItem(id:"fa",title:"فارسی",subtitle:"Persian · RTL"),ChoiceItem(id:"en",title:"English",subtitle:"English · LTR")],selection:s.fa ? "fa":"en",fa:s.fa,enabled:true,searchable:false){s.fa=$0=="fa"}
@@ -2176,6 +2940,52 @@ struct StudioView:View {
             }
         }.background(raised,in:RoundedRectangle(cornerRadius:11))
     }
+    var enhancementPanel:some View{
+        VStack(alignment:.leading,spacing:9){
+            HStack(spacing:8){
+                Image(systemName:"waveform.path").foregroundStyle(s.enhancement.enabled ? accent:Color.secondary).frame(width:22)
+                VStack(alignment:.leading,spacing:3){
+                    Text(t("بهبود صدا","Audio enhancement")).font(uiFont(13,.medium))
+                    Text(s.enhancement.enabled ? t("فعال · ","On · ")+s.enhancementProfileName(s.enhancement.profile):t("خاموش · صدای اصلی","Off · Original audio")).font(uiFont(11)).foregroundStyle(.secondary)
+                }
+                Spacer(minLength:0)
+                Toggle("",isOn:$s.enhancement.enabled).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    .accessibilityLabel(t("بهبود پیش از رونویسی","Enhance before transcription"))
+            }
+            if s.enhancement.enabled{
+                Divider()
+                Text(t("شدت نویزگیری","Noise reduction strength")).font(uiFont(11)).foregroundStyle(.secondary)
+                Picker("",selection:$s.enhancement.profile){ForEach(EnhancementProfile.allCases){profile in Text(s.enhancementProfileName(profile)).tag(profile)}}.labelsHidden().pickerStyle(.segmented).disabled(!s.enhancement.denoise)
+                Button{withAnimation(.easeInOut(duration:0.15)){enhancementExpanded.toggle()}}label:{
+                    HStack{
+                        Label(t("تنظیمات تکمیلی","More settings"),systemImage:"slider.horizontal.3")
+                        Spacer()
+                        Image(systemName:enhancementExpanded ? "chevron.up":"chevron.down").font(.system(size:10,weight:.medium))
+                    }.font(uiFont(11,.medium)).foregroundStyle(accent).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                if enhancementExpanded{
+                    Toggle(t("کاهش نویز","Reduce noise"),isOn:$s.enhancement.denoise)
+                    Toggle(t("وضوح گفتار","Speech clarity"),isOn:$s.enhancement.clarity)
+                    Toggle(t("تنظیم بلندی صدا","Normalize volume"),isOn:$s.enhancement.normalize)
+                    Toggle(t("حذف کلیک و ضربه کوتاه","Remove clicks"),isOn:$s.enhancement.declick)
+                }
+                if !s.enhancement.valid{Text(t("حداقل یک گزینه انتخاب کنید.","Select at least one option.")).font(uiFont(11)).foregroundStyle(.orange)}
+                Button{s.openEnhancementPreview()}label:{Label(t("مقایسه نمونه صدا","Compare sample"),systemImage:"waveform.badge.magnifyingglass").frame(maxWidth:.infinity)}.buttonStyle(.bordered).disabled(!s.canPreviewEnhancement)
+                if !s.selectedReady{Text(t("ابتدا مدل را در کتابخانه آماده کنید.","Prepare the model in the library first.")).font(uiFont(11)).foregroundStyle(.secondary)}
+                Text(t("پردازش محلی · زمان بیشتر · بهبود دقت تضمین‌شده نیست.","On-device · extra time · accuracy may vary.")).font(uiFont(10)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            }
+        }.padding(12).background(raised,in:RoundedRectangle(cornerRadius:11)).disabled(s.enhancementLocked)
+    }
+    var enhancementStageView:some View{
+        VStack(alignment:.leading,spacing:4){
+            HStack{
+                Label(t("بهبود صدا","Audio enhancement"),systemImage:"waveform.path").font(uiFont(11,.medium))
+                Spacer()
+                Text(localizedDigits(String(Int(s.enhancementFraction*100)))+"%").font(uiFont(11)).monospacedDigit()
+            }.foregroundStyle(accent)
+            ProgressView(value:s.enhancementFraction).tint(accent)
+        }
+    }
     var inspector:some View{
         VStack(spacing:14){
             HStack{
@@ -2188,9 +2998,10 @@ struct StudioView:View {
                     importSection
                     speechChoice()
                     modelChoice()
-                    Label(s.selectedReady ? t("مدل آماده پردازش است","Model ready"):t("مدل نیاز به دانلود دارد","Model download required"),systemImage:s.selectedReady ? "checkmark.circle.fill":"arrow.down.circle")
+                    Label(s.selectedReady ? t("مدل آماده پردازش است","Model ready"):s.modelAvailability(s.model),systemImage:s.selectedReady ? "checkmark.circle.fill":"arrow.down.circle")
                         .font(uiFont(11)).foregroundStyle(s.selectedReady ? Color.green:Color.orange)
                     Button{s.page = .models}label:{Label(t("مدیریت مدل‌ها","Manage models"),systemImage:"arrow.up.right")}.buttonStyle(.plain).foregroundStyle(accent).font(uiFont(12))
+                    enhancementPanel
                     expandableCard(t("خروجی","Output"),"doc.text","TXT · SRT · LOG",expanded:$outputExpanded){
                         Text(s.displayOutputPath).font(.system(size:11)).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle).environment(\.layoutDirection,.leftToRight)
                         inspectorAction(t("تغییر پوشه خروجی","Change output folder"),"folder",enabled:!s.busy && !s.autoStarting){s.pickDestination()}
@@ -2205,6 +3016,8 @@ struct StudioView:View {
                         VStack(alignment:.leading,spacing:6){
                             Label(t("ادامه پروژه","Resume project"),systemImage:"clock.arrow.circlepath").font(uiFont(12,.medium))
                             Text(t("آخرین نقطه ذخیره‌شده: ","Saved checkpoint: ")+localizedDigits(Studio.clock(s.checkpoint))).font(uiFont(12)).foregroundStyle(.secondary)
+                            Text(s.jobEnhancement.enabled ? t("ادامه با بهبود صدا · ","Resume with enhancement · ")+s.enhancementProfileName(s.jobEnhancement.profile):t("ادامه با صدای اصلی","Resume with original audio")).font(uiFont(11)).foregroundStyle(.secondary)
+                            if s.enhancement != s.jobEnhancement{Text(t("تنظیمات جدید فقط برای شروع جدید هستند.","New settings apply only to a new run.")).font(uiFont(11)).foregroundStyle(.orange)}
                         }.padding(12).frame(maxWidth:.infinity,alignment:.leading).background(raised,in:RoundedRectangle(cornerRadius:10))
                     }
                     if !s.dependenciesReady || !s.volumeReady{
@@ -2376,30 +3189,54 @@ struct StudioView:View {
     var management:some View{
         ScrollView{
             VStack(alignment:.leading,spacing:22){
-                pageHeader(t("کتابخانه مدل‌ها","Model library"),t("مدل مناسب را انتخاب کنید؛ دانلود و بررسی صحت در همین برنامه انجام می‌شود.","Choose a model. Download and verification happen in the app."),"cpu")
+                pageHeader(t("کتابخانه مدل‌ها","Model library"),t("مدل را انتخاب کنید؛ دریافت، آماده‌سازی و بررسی صحت به‌صورت خودکار انجام می‌شوند.","Choose a model. Download, preparation and integrity checks are automatic."),"cpu")
                 HStack(spacing:12){
-                    Label(t("مدل‌های آماده: ","Installed: ")+localizedDigits(String(s.modelReady.filter{$0}.count))+" / "+localizedDigits("3"),systemImage:"checkmark.circle")
+                    Label(t("مدل‌های آماده: ","Installed: ")+localizedDigits(String(s.modelReady.filter{$0}.count))+" / "+localizedDigits(String(s.catalog.count)),systemImage:"checkmark.circle")
                     Spacer()
                     Text(t("پردازش محلی با Metal","Local Metal inference")).foregroundStyle(.secondary)
                 }.font(uiFont(12)).foregroundStyle(scheme == .dark ? Color.white:Color.primary).padding(12).background(scheme == .dark ? Color(white:0.16):Color(white:0.94),in:RoundedRectangle(cornerRadius:10))
-                ForEach(0..<3,id:\.self){i in modelRow(i)}
+                modelFoldersPanel
+                groupTitle(t("مدل‌های عمومی","General models"),"globe")
+                ForEach(s.catalog.indices.filter{s.catalog[$0].group=="general"},id:\.self){i in modelRow(i)}
+                if s.catalog.contains(where:{$0.group=="persian"}){
+                    groupTitle(t("مدل‌های فارسی آزمایشی","Experimental Persian models"),"character.bubble")
+                    ForEach(s.catalog.indices.filter{s.catalog[$0].group=="persian"},id:\.self){i in modelRow(i)}
+                }
                 if !s.downloadState.isEmpty{Text(s.downloadTitle).font(uiFont(13,.medium)).foregroundStyle(s.downloadState=="ERROR" ? Color.red:Color.secondary)}
                 if s.downloadState=="ERROR"{Button{s.notify(.error,.download,t("دریافت مدل ناموفق بود","Model download failed"),s.downloadError)}label:{Label(t("مشاهده جزئیات خطا","View error details"),systemImage:"exclamationmark.circle")}.buttonStyle(.borderless).font(uiFont(12,.medium)).foregroundStyle(.red)}
-                Panel{
-                    VStack(alignment:.leading,spacing:12){
-                        groupTitle(t("مدل‌های موجود و محل ذخیره","Existing models & storage"),"externaldrive")
-                        Text(t("اگر قبلا مدل را دریافت کرده‌اید، پوشه حاوی فایل‌های GGML را انتخاب کنید. هیچ دانلود تکراری لازم نیست.","Already have compatible GGML files? Choose their folder instead of downloading again.")).font(uiFont(13)).foregroundStyle(.secondary)
-                        Text(s.displayModelPath).font(.system(size:11)).foregroundStyle(.secondary).textSelection(.enabled).environment(\.layoutDirection,.leftToRight)
-                        HStack{
-                            Button(t("انتخاب پوشه مدل‌ها","Choose model folder")){s.pickModels()}.disabled(s.busy || s.downloadBusy)
-                            Button(t("باز کردن پوشه","Open folder")){s.openModels()}
-                            Spacer()
-                            Link(t("دریافت دستی","Manual download"),destination:URL(string:"https://huggingface.co/ggerganov/whisper.cpp/tree/main")!)
-                        }.buttonStyle(.bordered)
-                    }
-                }
             }.padding(pageInset).frame(maxWidth:pageContentWidth,alignment:.leading).frame(maxWidth:.infinity,alignment:.top)
         }.background(base)
+    }
+    var modelFoldersPanel:some View{
+        Panel{
+            VStack(alignment:.leading,spacing:12){
+                groupTitle(t("پوشه‌های مدل‌ها","Model folders"),"externaldrive")
+                Text(t("چند پوشه را همزمان ثبت کنید. برنامه فایل‌ها را در هر پوشه و زیرپوشه‌های مستقیم آن پیدا می‌کند. حذف یا جایگزینی فقط ارجاع کتابخانه را تغییر می‌دهد.","Register multiple folders. The app searches each folder and its direct subfolders. Removing or replacing folders changes references only.")).font(uiFont(12)).foregroundStyle(.secondary)
+                ForEach(s.modelDirectories,id:\.self){path in
+                    HStack(alignment:.center,spacing:10){
+                        Image(systemName:ModelPaths.exists(path) ? "folder.fill":"exclamationmark.triangle").foregroundStyle(ModelPaths.exists(path) ? Color.secondary:Color.orange)
+                        VStack(alignment:.leading,spacing:3){
+                            Text(URL(fileURLWithPath:path).lastPathComponent).font(uiFont(13,.medium))
+                            Text(s.captureMode ? "~/Models/"+URL(fileURLWithPath:path).lastPathComponent:path).font(.system(size:10)).foregroundStyle(.secondary).textSelection(.enabled).environment(\.layoutDirection,.leftToRight)
+                            if s.modelDirectory.path==path{Text(t("مسیر پیش‌فرض دانلود","Default download folder")).font(uiFont(11)).foregroundStyle(accent)}
+                            else if !ModelPaths.exists(path){Text(t("در دسترس نیست","Unavailable")).font(uiFont(11)).foregroundStyle(.orange)}
+                        }
+                        Spacer()
+                        if s.modelDirectory.path != path{Button(t("مسیر دانلود","Download here")){s.setDownloadFolder(path)}.disabled(s.modelFoldersLocked || !ModelPaths.exists(path))}
+                        Button{NSWorkspace.shared.open(URL(fileURLWithPath:path,isDirectory:true))}label:{Image(systemName:"arrow.up.right.square")}.help(t("باز کردن پوشه","Open folder")).disabled(!ModelPaths.exists(path))
+                        Button{s.removeModelFolder(path)}label:{Image(systemName:"minus.circle")}.help(t("حذف از کتابخانه، بدون حذف فایل","Remove reference, keep files")).disabled(s.modelFoldersLocked || s.modelDirectories.count<=1)
+                    }.buttonStyle(.bordered)
+                    Divider()
+                }
+                HStack{
+                    Button{ s.pickModels() }label:{Label(t("افزودن پوشه","Add folder"),systemImage:"plus")}
+                        .buttonStyle(.borderedProminent).disabled(s.modelFoldersLocked)
+                    Button(t("جایگزینی همه پوشه‌ها","Replace all folders")){s.pickModels(replace:true)}.buttonStyle(.bordered).disabled(s.modelFoldersLocked)
+                    Spacer()
+                    Button{ s.refresh() }label:{Label(t("بررسی مجدد","Refresh"),systemImage:"arrow.clockwise")}.buttonStyle(.bordered)
+                }
+            }
+        }
     }
     func modelRow(_ i:Int)->some View{
         let headlines=[t("سبک و سریع","Lightweight"),t("تعادل سرعت و دقت","Balanced"),t("بیشترین دقت","Highest accuracy")]
@@ -2407,38 +3244,51 @@ struct StudioView:View {
         return Panel{
             VStack(alignment:.leading,spacing:14){
                 HStack(alignment:.top,spacing:12){
-                    Image(systemName:["bolt.fill","gauge.with.dots.needle.67percent","waveform.path.ecg"][i]).font(.system(size:22,weight:.medium)).foregroundStyle(accent).frame(width:46,height:46).background(accent.opacity(0.10),in:RoundedRectangle(cornerRadius:11))
+                    Image(systemName:i<3 ? ["bolt.fill","gauge.with.dots.needle.67percent","waveform.path.ecg"][i]:"waveform").font(.system(size:22,weight:.medium)).foregroundStyle(accent).frame(width:46,height:46).background(accent.opacity(0.10),in:RoundedRectangle(cornerRadius:11))
                     VStack(alignment:.leading,spacing:5){
                         HStack(spacing:7){
                             Text(s.names[i]).font(.system(size:17,weight:.semibold))
-                            if i==1{Text(t("پیشنهادی","Recommended")).font(uiFont(11,.medium)).foregroundStyle(accent)}
+                            if i==1 || s.ids[i]=="persian-v4-q5"{Text(s.ids[i]=="persian-v4-q5" ? t("پیشنهادی برای آزمایش فارسی","Try first for Persian"):t("پیشنهادی","Recommended")).font(uiFont(11,.medium)).foregroundStyle(accent)}
                         }
-                        Text(headlines[i]+" · "+prettyBytes(s.sizes[i])).font(uiFont(12,.medium)).foregroundStyle(.secondary)
-                        Text(descriptions[i]).font(uiFont(12)).foregroundStyle(.secondary)
+                        Text((i<3 ? headlines[i]:t("مدل تخصصی فارسی · آزمایشی","Experimental Persian model"))+" · "+prettyBytes(s.sizes[i])).font(uiFont(12,.medium)).foregroundStyle(.secondary)
+                        Text(i<3 ? descriptions[i]:s.catalog[i].source+" · "+s.catalog[i].license).font(uiFont(12)).foregroundStyle(.secondary)
+                        if let location=s.modelLocations[i]{Text(s.captureMode ? "~/Models/"+location.lastPathComponent:location.path).font(.system(size:10)).foregroundStyle(.secondary).textSelection(.enabled).environment(\.layoutDirection,.leftToRight)}
                     }
                     Spacer(minLength:0)
                     if s.modelReady[i]{Label(t("آماده","Installed"),systemImage:"checkmark.circle.fill").font(uiFont(12)).foregroundStyle(.green)}
                 }
-                if !s.modelReady[i] && (s.partialBytes[i]>0 || s.downloading==i){
-                    ProgressView(value:Double(s.partialBytes[i]),total:Double(s.sizes[i]))
-                    HStack{
-                        Text(prettyBytes(s.partialBytes[i])+" / "+prettyBytes(s.sizes[i]))
-                        Spacer()
-                        Text(localizedDigits(String(format:"%.1f%%",100*Double(s.partialBytes[i])/Double(s.sizes[i]))))
-                    }.font(uiFont(12)).foregroundStyle(.secondary)
+                if !s.modelReady[i]{
+                    if s.catalog[i].downloadURL==nil,s.catalog[i].preparation != nil{
+                        Text(t("دریافت اولیه حداکثر ","First download up to ")+prettyBytes(s.catalog[i].downloadSize)+t("؛ فایل‌های موجود دوباره دریافت نمی‌شوند. آماده‌سازی خودکار است.","; existing files are reused. Setup is automatic.")).font(uiFont(11)).foregroundStyle(.secondary)
+                    }
+                    if s.downloading==i && s.preparingModel{
+                        if let progress=s.preparationFraction,s.downloadState=="PREPARING"{ProgressView(value:progress)}
+                        else{ProgressView().controlSize(.small)}
+                        Text(s.downloadTitle).font(uiFont(12)).foregroundStyle(.secondary)
+                    }else if s.partialBytes[i]>0 || s.downloading==i{
+                        let total=s.downloading==i ? max(1,s.transferTotal):s.catalog[i].downloadSize
+                        let got=min(total,s.downloading==i ? s.transferReceived:s.partialBytes[i])
+                        ProgressView(value:Double(got),total:Double(total))
+                        HStack{
+                            Text(prettyBytes(got)+" / "+prettyBytes(total));Spacer()
+                            Text(localizedDigits(String(format:"%.1f%%",100*Double(got)/Double(total))))
+                        }.font(uiFont(12)).foregroundStyle(.secondary)
+                    }
                 }
                 HStack(spacing:10){
                     if s.modelReady[i]{
                         Button{s.model=i}label:{Label(s.model==i ? t("مدل انتخاب‌شده","Selected model"):t("استفاده از مدل","Use model"),systemImage:s.model==i ? "checkmark":"arrow.right.circle")}
-                            .buttonStyle(.bordered).disabled(s.busy || s.autoStarting || s.model==i)
+                            .buttonStyle(.bordered).disabled(s.busy || s.autoStarting || s.downloadBusy || s.model==i)
                     }else if s.externalPartial[i]{
                         Label(t("دانلود توسط ابزار دیگر؛ فایل ناقص محفوظ است","External download; partial file preserved"),systemImage:"arrow.down.circle").font(uiFont(12)).foregroundStyle(.secondary)
                     }else if s.downloading==i{
                         Button(t("توقف موقت","Pause")){s.pauseDownload()}.disabled(s.downloadState=="PAUSING").buttonStyle(.bordered)
                         Text(s.downloadTitle).font(uiFont(12)).foregroundStyle(.secondary)
+                    }else if !s.catalog[i].obtainable{
+                        Text(t("مدل در دسترس نیست","Model unavailable")).font(uiFont(11)).foregroundStyle(.secondary)
                     }else{
-                        Button{s.model=i;s.beginDownload(i)}label:{Label(s.partialBytes[i]>0 ? t("ادامه دانلود","Resume download"):t("دانلود مدل","Download model"),systemImage:"arrow.down.circle")}
-                            .buttonStyle(.borderedProminent).disabled(s.busy || s.downloadBusy || !Studio.runtimeReady || !s.volumeReady)
+                        Button{s.model=i;s.beginDownload(i)}label:{Label(s.partialBytes[i]>0 ? t("ادامه دریافت","Resume setup"):s.catalog[i].downloadURL==nil ? t("دریافت مدل","Get model"):t("دانلود مدل","Download model"),systemImage:"arrow.down.circle")}
+                            .buttonStyle(.borderedProminent).disabled(s.busy || s.downloadBusy || !Studio.runtimeReady || !s.canDownload(i))
                     }
                     Spacer()
                     if s.model==i && !s.modelReady[i]{Text(t("مدل انتخاب‌شده","Selected model")).font(uiFont(11)).foregroundStyle(.secondary)}
@@ -2466,7 +3316,7 @@ struct StudioView:View {
                         Divider()
                         folderRow(t("پوشه خروجی","Output folder"),s.displayOutputPath,!s.busy && !s.autoStarting){s.pickDestination()}
                         Divider()
-                        folderRow(t("پوشه مدل‌ها","Model folder"),s.displayModelPath,!s.busy && !s.downloadBusy){s.pickModels()}
+                        Button{ s.page = .models }label:{Label(t("مدیریت پوشه‌های مدل‌ها","Manage model folders"),systemImage:"folder")}.buttonStyle(.bordered)
                     }
                 }
                 Panel{
@@ -2654,7 +3504,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         let loaded=["Regular","Medium","SemiBold"].allSatisfy{NSFont(name:"Vazirmatn-"+$0,size:14) != nil}
         try? (loaded ? "Vazirmatn: all 3 weights loaded" : "Vazirmatn: registration incomplete").write(toFile:Studio.root+"/font-status.txt",atomically:true,encoding:.utf8)
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:1380,height:860),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
-        window.title="Whisper Local";window.minSize=NSSize(width:800,height:620)
+        window.title="Whisper Local "+Studio.appVersion;window.minSize=NSSize(width:800,height:620)
         window.isReleasedWhenClosed=false;window.delegate=self
         let host=StudioHostingView(rootView:StudioView(s:studio))
         window.contentView=host
@@ -2700,6 +3550,21 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
                 }
                 return
             }
+            if CommandLine.arguments.contains("--test-enhancement-preview"){
+                testEnhancementPreview(folder);return
+            }
+            if CommandLine.arguments.contains("--test-search-rtl"){
+                testSearchRTL(folder);return
+            }
+            if CommandLine.arguments.contains("--test-review-toolbar-ui"){
+                testReviewToolbar(folder);return
+            }
+            if CommandLine.arguments.contains("--test-model-setup-ui"){
+                testModelSetup(folder);return
+            }
+            if CommandLine.arguments.contains("--test-lab-folders-ui"){
+                testLabFolders(folder);return
+            }
             if CommandLine.arguments.contains("--test-start-focus"){
                 testStartupFocus(folder);return
             }
@@ -2733,10 +3598,83 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
                 studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[m+1]))
                 if CommandLine.arguments.contains("--test-resume-integration"){
                     studio.start="00:00:02";studio.speechLanguage="en"
+                    if CommandLine.arguments.contains("--test-enhanced-resume"){studio.enhancement.enabled=true}
                     studio.run();testResume(folder,phase:0,remaining:180,old:nil,first:[],editedID:nil)
                 }else{studio.run();waitToCapture(folder,remaining:90)}
             }else{
                 waitToCapture(folder,remaining:0)
+            }
+        }
+    }
+    func testModelSetup(_ folder:URL){
+        let args=CommandLine.arguments
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("model-setup-ui.txt"),atomically:true,encoding:.utf8);NSApp.terminate(nil)}
+        guard let i=args.firstIndex(of:"--test-model-setup-ui"),args.count>i+2,
+              let model=studio.ids.firstIndex(of:"taraneh-wbase-fp16") else{report("FAIL fixture");return}
+        let source=URL(fileURLWithPath:args[i+1],isDirectory:true)
+        let media=URL(fileURLWithPath:args[i+2])
+        let target=folder.appendingPathComponent("models",isDirectory:true)
+        try? FileManager.default.createDirectory(at:target,withIntermediateDirectories:true)
+        studio.replaceModelFolders(target,confirmed:true)
+        studio.addModelFolder(source)
+        studio.destination=folder.appendingPathComponent("outputs",isDirectory:true)
+        studio.model=model;studio.speechLanguage="en";studio.setAudio(media)
+        guard !studio.selectedReady,studio.canDownload(model),studio.catalog[model].preparation != nil else{report("FAIL setup eligibility");return}
+        studio.page = .models
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.7){
+            self.capture(folder.appendingPathComponent("before-setup-fa.png"))
+            self.studio.page = .transcript
+            guard self.studio.requestStart(),self.studio.autoStarting else{report("FAIL one-click request");return}
+            self.watchModelSetup(folder,remaining:180,seen:false)
+        }
+    }
+    func watchModelSetup(_ folder:URL,remaining:Int,seen:Bool){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("model-setup-ui.txt"),atomically:true,encoding:.utf8);NSApp.terminate(nil)}
+        let active=seen || studio.autoStarting || studio.downloadBusy
+        if studio.downloadState=="ERROR" || studio.state == .failed{
+            report("FAIL "+studio.downloadError+" "+studio.error);return
+        }
+        if studio.state == .done && studio.selectedReady && !studio.completed.isEmpty && studio.projectURL != nil{
+            capture(folder.appendingPathComponent("after-setup-fa.png"))
+            report("PASS: missing model prepared by app, SHA-256 verified, automatically transcribed and saved; no manual dependencies");return
+        }
+        if remaining<=0{if studio.downloadBusy{studio.pauseDownload()};if studio.busy{studio.stop()};report("FAIL timeout");return}
+        if studio.autoStarting && !FileManager.default.fileExists(atPath:folder.appendingPathComponent("during-setup-fa.png").path){
+            capture(folder.appendingPathComponent("during-setup-fa.png"))
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.6){self.watchModelSetup(folder,remaining:remaining-1,seen:active)}
+    }
+    func testLabFolders(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("lab-folders-test.txt"),atomically:true,encoding:.utf8);NSApp.terminate(nil)}
+        let original=studio.modelDirectories
+        let paths=original.filter(ModelPaths.exists)
+        guard paths.count>=2,studio.catalog.count>=9,studio.modelReady.allSatisfy({$0}) else{report("FAIL initial catalog or folders");return}
+        let a=URL(fileURLWithPath:paths[0],isDirectory:true)
+        let b=URL(fileURLWithPath:paths[1],isDirectory:true)
+        studio.replaceModelFolders(a,confirmed:false)
+        guard studio.modelDirectories==original else{report("FAIL canceled replace");return}
+        studio.replaceModelFolders(a,confirmed:true)
+        guard studio.modelDirectories.count==1,studio.modelReady.filter({$0}).count<studio.catalog.count else{report("FAIL explicit replace");return}
+        studio.addModelFolder(b)
+        for path in paths.dropFirst(2){studio.addModelFolder(URL(fileURLWithPath:path,isDirectory:true))}
+        guard studio.modelReady.allSatisfy({$0}) else{report("FAIL append folders");return}
+        let ready=studio.modelReady
+        studio.addModelFolder(b)
+        guard studio.modelDirectories.count==paths.count,studio.modelReady==ready else{report("FAIL duplicate folder");return}
+        studio.setDownloadFolder(b.path)
+        guard studio.modelDirectory.path==b.path,studio.modelReady==ready else{report("FAIL independent default folder");return}
+        studio.removeModelFolder(b.path)
+        guard !studio.modelDirectories.contains(b.path),ModelPaths.exists(b.path) else{report("FAIL remove reference");return}
+        studio.addModelFolder(b)
+        guard studio.modelReady.allSatisfy({$0}) else{report("FAIL re-add");return}
+        studio.setDownloadFolder(a.path)
+        studio.page = .models
+        DispatchQueue.main.asyncAfter(deadline:.now()+1.2){
+            self.capture(folder.appendingPathComponent("lab-models-fa.png"))
+            self.studio.fa=false
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.7){
+                self.capture(folder.appendingPathComponent("lab-models-en.png"))
+                report("PASS: nine registered models, cancel/replace/add/deduplicate/default/remove/re-add; original files retained")
             }
         }
     }
@@ -2975,6 +3913,136 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             }
         }
     }
+    func testEnhancementPreview(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("enhancement-preview-test.txt"),atomically:true,encoding:.utf8);studio.preview.dispose();studio.previewOpen=false;NSApp.terminate(nil)}
+        guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
+        studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[i+1]))
+        studio.model=0;studio.speechLanguage="en";studio.enhancement.enabled=true;studio.refresh()
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.8){
+            guard self.studio.canPreviewEnhancement,let media=self.studio.audio,let modelFolder=self.studio.modelLocations[0] else{report("FAIL preview eligibility");return}
+            self.capture(folder.appendingPathComponent("enhancement-settings.png"))
+            self.studio.openEnhancementPreview()
+            self.studio.preview.start(media:media,start:2,length:5,model:self.studio.ids[0],modelFolder:modelFolder,language:"en",settings:self.studio.enhancement)
+            func poll(_ remaining:Int){
+                let p=self.studio.preview
+                if p.busy && remaining>0{DispatchQueue.main.asyncAfter(deadline:.now()+0.5){poll(remaining-1)};return}
+                if p.busy{p.cancel();DispatchQueue.main.asyncAfter(deadline:.now()+0.5){poll(0)};return}
+                guard let result=p.result,abs(result.start-2)<0.001,abs(result.length-5)<0.001,result.preparationSeconds>0,!result.originalText.isEmpty,!result.enhancedText.isEmpty,self.studio.completed.isEmpty,self.studio.projectURL==nil else{report("FAIL preview "+p.error);return}
+                p.play("original");guard p.audition=="original" else{report("FAIL original playback");return}
+                p.play("enhanced");guard p.audition=="enhanced" else{report("FAIL enhanced playback");return}
+                p.stopAudio()
+                if let view=self.window.attachedSheet?.contentView?.superview{
+                    view.layoutSubtreeIfNeeded();view.displayIfNeeded()
+                    if let bitmap=view.bitmapImageRepForCachingDisplay(in:view.bounds){
+                        view.cacheDisplay(in:view.bounds,to:bitmap)
+                        if let data=bitmap.representation(using:.png,properties:[:]){try? data.write(to:folder.appendingPathComponent("enhancement-comparison.png"))}
+                    }
+                }
+                p.start(media:media,start:2,length:30,model:self.studio.ids[0],modelFolder:modelFolder,language:"en",settings:self.studio.enhancement)
+                p.cancel()
+                func cancelled(_ n:Int){
+                    if p.busy && n>0{DispatchQueue.main.asyncAfter(deadline:.now()+0.3){cancelled(n-1)};return}
+                    guard !p.busy,p.result==nil,p.stage=="cancelled" else{report("FAIL preview cancellation");return}
+                    report("PASS: real A/B preview with identical sample/model/language, both transcripts and audio playback, cancellation, no project created")
+                }
+                cancelled(60)
+            }
+            poll(180)
+        }
+    }
+    func testSearchRTL(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("search-rtl-test.txt"),atomically:true,encoding:.utf8);NSApp.terminate(nil)}
+        func find(_ v:NSView)->TranscriptSearchField?{
+            if let field=v as? TranscriptSearchField{return field}
+            for child in v.subviews{if let f=find(child){return f}}
+            return nil
+        }
+        guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
+        studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[i+1]))
+        studio.stem=folder.appendingPathComponent("search-test")
+        studio.completed=[LiveSegment(id:"fa",start:0,end:2,text:"جدول درستی مدار 101",language:"fa"),LiveSegment(id:"en",start:2,end:4,text:"Logic table",language:"en")]
+        studio.jobLanguage="fa";studio.fa=true;studio.page = .transcript
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.9){
+            guard let root=self.window.contentView,let field=find(root),field.alignment == .right,field.baseWritingDirection == .rightToLeft,
+                  let placeholder=field.placeholderAttributedString,let style=placeholder.attribute(.paragraphStyle,at:0,effectiveRange:nil) as? NSParagraphStyle,
+                  style.alignment == .right,style.baseWritingDirection == .rightToLeft else{report("FAIL Persian placeholder or alignment");return}
+            self.capture(folder.appendingPathComponent("search-empty-fa.png"))
+            guard self.window.makeFirstResponder(field),let editor=field.currentEditor() as? NSTextView else{report("FAIL focus");return}
+            editor.insertText("101 جدول",replacementRange:NSRange(location:0,length:0))
+            guard editor.baseWritingDirection == .rightToLeft,editor.alignment == .right else{report("FAIL Persian field editor direction");return}
+            editor.insertText("جدول",replacementRange:NSRange(location:0,length:(editor.string as NSString).length))
+            guard self.studio.reviewQuery=="جدول",self.studio.reviewMatchingSegments.map(\.id)==["fa"] else{report("FAIL Persian search binding");return}
+            self.capture(folder.appendingPathComponent("search-typed-fa.png"))
+            self.studio.reviewQuery=""
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.3){
+                guard editor.string.isEmpty else{report("FAIL external clear");return}
+                self.window.makeFirstResponder(nil)
+                self.studio.fa=false
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.55){
+                    guard let root=self.window.contentView,let en=find(root),en.alignment == .left,en.baseWritingDirection == .leftToRight,
+                          self.window.makeFirstResponder(en),let e=en.currentEditor() as? NSTextView else{report("FAIL English field");return}
+                    e.insertText("Logic",replacementRange:NSRange(location:0,length:0))
+                    guard e.alignment == .left,e.baseWritingDirection == .leftToRight,self.studio.reviewQuery=="Logic",self.studio.reviewMatchingSegments.map(\.id)==["en"] else{report("FAIL English search binding or direction");return}
+                    self.capture(folder.appendingPathComponent("search-typed-en.png"))
+                    report("PASS: RTL Persian placeholder, focused editor and query binding; external clear; LTR English editor and search")
+                }
+            }
+        }
+    }
+    func testReviewToolbar(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("review-toolbar-test.txt"),atomically:true,encoding:.utf8);NSApp.terminate(nil)}
+        guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
+        studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[i+1]))
+        studio.stem=folder.appendingPathComponent("toolbar-demo")
+        studio.jobLanguage="fa"
+        let a=LiveSegment(id:"toolbar-a",start:0,end:2,text:"در این جلسه با مفاهیم پایه مدارهای منطقی آشنا می‌شویم.",language:"fa")
+        let b=LiveSegment(id:"toolbar-b",start:2,end:4,text:"گیت‌های منطقی ورودی‌های دودویی را پردازش می‌کنند.",language:"fa")
+        let c=LiveSegment(id:"toolbar-c",start:4,end:6,text:"برای تحلیل مدار از جدول درستی استفاده می‌کنیم.",language:"fa")
+        let d=LiveSegment(id:"toolbar-d",start:6,end:8,text:"این یک نمونه برای بررسی قابلیت بازگردانی است.",language:"fa")
+        let e=LiveSegment(id:"toolbar-e",start:8,end:10,text:"در ادامه به سراغ طراحی مدار ترکیبی می‌رویم.",language:"fa")
+        studio.completed=[a,b,c,d,e];studio.processed=10
+        studio.toggleApproval(a);studio.edit(b,"گیت‌های منطقی ورودی‌ها را پردازش می‌کنند.");studio.toggleApproval(b)
+        studio.edit(c,"برای تحلیل مدار از جدول درستی کمک می‌گیریم.");studio.toggleExclusion(d)
+        let counts=studio.reviewStatusCounts
+        guard counts[.all]==4,counts[.approved]==2,counts[.edited]==2,counts[.unreviewed]==2,counts[.excluded]==1 else{report("FAIL counts");return}
+        guard studio.selectReviewStatus(.approved),studio.reviewMatchingSegments.map(\.id)==[a.id,b.id],
+              studio.selectReviewStatus(.approved),studio.reviewFilterSelection == .all,
+              studio.selectReviewStatus(.edited),studio.reviewMatchingSegments.map(\.id)==[b.id,c.id],
+              studio.selectReviewMode(true),studio.reviewMatchingSegments.map(\.id)==[b.id,c.id] else{report("FAIL filter or continuous mode");return}
+        studio.reviewQuery="جدول"
+        guard studio.reviewMatchingSegments.map(\.id)==[c.id],
+              studio.selectReviewStatus(.excluded),!studio.reviewModeContinuous,studio.reviewMatchingSegments.isEmpty else{report("FAIL search or exclusion mode");return}
+        studio.reviewQuery=""
+        guard studio.reviewMatchingSegments.map(\.id)==[d.id] else{report("FAIL excluded");return}
+        studio.toggleExclusion(d)
+        guard studio.reviewMatchingSegments.isEmpty,studio.reviewStatusCounts[.all]==5 else{report("FAIL restore");return}
+        studio.toggleExclusion(d);_=studio.selectReviewStatus(.all)
+        studio.playbackCaptionVisible=true;studio.page = .transcript;studio.fa=true
+        DispatchQueue.main.asyncAfter(deadline:.now()+1.1){
+            self.studio.seek(2.5)
+            guard self.studio.readingSegmentID==b.id else{report("FAIL playback sync");return}
+            self.capture(folder.appendingPathComponent("toolbar-expanded-fa.png"))
+            self.studio.playbackCaptionVisible=false
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.45){
+                guard self.studio.readingSegmentID==b.id else{report("FAIL hide changed playback");return}
+                self.capture(folder.appendingPathComponent("toolbar-collapsed-fa.png"))
+                self.studio.playbackCaptionVisible=true;_=self.studio.selectReviewStatus(.approved)
+                self.window.setContentSize(NSSize(width:800,height:620))
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.7){
+                    self.capture(folder.appendingPathComponent("toolbar-narrow-fa.png"))
+                    self.window.setContentSize(NSSize(width:1380,height:860));self.studio.fa=false
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.7){
+                        self.capture(folder.appendingPathComponent("toolbar-expanded-en.png"))
+                        self.studio.reviewQuery="not found"
+                        DispatchQueue.main.asyncAfter(deadline:.now()+0.4){
+                            self.capture(folder.appendingPathComponent("toolbar-empty-en.png"))
+                            report("PASS: counts, approved/edited/excluded filters, toggle, continuous search, reversible exclusion, synced caption, independent hide, FA/EN and compact captures")
+                        }
+                    }
+                }
+            }
+        }
+    }
     func testReview(_ folder:URL){
         func report(_ message:String){
             try? message.write(to:folder.appendingPathComponent("review-test.txt"),atomically:true,encoding:.utf8)
@@ -3106,6 +4174,10 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             studio.edit(seg,"[edited] "+seg.text)
             let segments=studio.completed
             guard studio.saveProject(),studio.loadProject(url),studio.canResume,studio.edits[seg.id]=="[edited] "+seg.text else{report("FAIL save/reopen");NSApp.terminate(nil);return}
+            if CommandLine.arguments.contains("--test-enhanced-resume"){
+                guard studio.jobEnhancement.enabled,studio.enhancement==studio.jobEnhancement,studio.enhancementSeconds>0 else{report("FAIL enhancement metadata");NSApp.terminate(nil);return}
+                studio.enhancement = .simple
+            }
             report("PASS stopped at 62 seconds, saved and reopened with edits; resuming")
             capture(folder.appendingPathComponent("resume-checkpoint.png"))
             guard studio.resumeTranscription() else{report("FAIL resume start");return}
@@ -3116,6 +4188,12 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
                 Set(studio.completed.map(\.id)).count==studio.completed.count,
                 studio.completed.dropFirst(first.count).allSatisfy({$0.start>=62-0.01}),
                 editedID.flatMap({studio.edits[$0]}) != nil else{report("FAIL resumed output: "+String(studio.processed));NSApp.terminate(nil);return}
+            if CommandLine.arguments.contains("--test-enhanced-resume"){
+                guard studio.jobEnhancement.enabled,studio.enhancement==studio.jobEnhancement,let old=old,
+                      let saved=try? JSONDecoder().decode(TranscriptProject.self,from:Data(contentsOf:old)),saved.schema==2,saved.enhancement?.enabled==true,saved.enhancementSeconds ?? 0 > 0 else{report("FAIL enhanced resume pipeline");NSApp.terminate(nil);return}
+                report("PASS: enhanced actual stop/reopen/resume, identical persisted pipeline, original edits and timestamps retained")
+                capture(folder.appendingPathComponent("enhanced-resume-complete.png"));NSApp.terminate(nil);return
+            }
             report("PASS resume: old segments and edits retained, unique IDs, full duration; testing restart")
             capture(folder.appendingPathComponent("resume-complete.png"))
             studio.restartFromBeginning()
@@ -3212,10 +4290,10 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         if let data=bitmap.representation(using:.png,properties:[:]){try? data.write(to:url)}
     }
     func windowShouldClose(_ sender:NSWindow)->Bool{
-        if studio.busy || studio.downloadBusy{let a=NSAlert();a.messageText=studio.tr("ابتدا پردازش یا دانلود را متوقف کنید.","Pause the download or stop transcription first.");a.runModal();return false};return studio.saveProject()
+        if studio.busy || studio.downloadBusy || studio.previewActive{let a=NSAlert();a.messageText=studio.tr("ابتدا پردازش یا دانلود را متوقف کنید.","Pause the download or stop transcription first.");a.runModal();return false};return studio.saveProject()
     }
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply{
-        if studio.busy || studio.downloadBusy{return .terminateCancel};return studio.saveProject() ? .terminateNow:.terminateCancel
+        if studio.busy || studio.downloadBusy || studio.previewActive{return .terminateCancel};return studio.saveProject() ? .terminateNow:.terminateCancel
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool{true}
 }
@@ -3247,6 +4325,33 @@ if CommandLine.arguments.contains("--test-monitor"){
     precondition(ResourceMonitor.ticks() != nil)
     print("7 resource monitoring tests passed");exit(0)
 }
+
+if CommandLine.arguments.contains("--test-model-folders"){
+    let fm=FileManager.default
+    let base=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+    defer{try? fm.removeItem(at:base)}
+    let a=base.appendingPathComponent("a"),b=base.appendingPathComponent("b"),nested=b.appendingPathComponent("child")
+    try! fm.createDirectory(at:a,withIntermediateDirectories:true)
+    try! fm.createDirectory(at:nested,withIntermediateDirectories:true)
+    let e=CatalogEntry(id:"test",name:"model.bin",title:"test",size:4,sha:String(repeating:"0",count:64),downloadURL:nil,group:"persian",license:"test",source:"test")
+    let e2=CatalogEntry(id:"test2",name:"model2.bin",title:"test2",size:5,sha:String(repeating:"0",count:64),downloadURL:nil,group:"persian",license:"test",source:"test")
+    try! Data(repeating:1,count:4).write(to:a.appendingPathComponent(e.name))
+    try! Data(repeating:1,count:5).write(to:nested.appendingPathComponent(e2.name))
+    try! Data(repeating:1,count:2).write(to:b.appendingPathComponent(e.name))
+    let roots=ModelPaths.added(b.path,to:[a.path])
+    precondition(roots.count==2)
+    precondition(ModelPaths.added(a.path,to:roots).count==2)
+    precondition(ModelPaths.resolve(e,in:ModelPaths.candidates(roots))?.path==a.path)
+    precondition(ModelPaths.resolve(e2,in:ModelPaths.candidates(roots))?.path==nested.path)
+    precondition(ModelPaths.resolve(e,in:ModelPaths.candidates([b.path]))==nil)
+    precondition(fm.fileExists(atPath:a.appendingPathComponent(e.name).path))
+    precondition(ModelPaths.candidates([base.appendingPathComponent("offline").path]).isEmpty)
+    try! Data(repeating:2,count:3).write(to:nested.appendingPathComponent(e.name+".download.part"))
+    precondition(ModelPaths.partial(e,in:ModelPaths.candidates(roots),suffix:".download.part")?.1==3)
+    print("PASS 8 multi-folder model tests; no files deleted")
+    try? fm.removeItem(at:base)
+    exit(0)
+}
 if CommandLine.arguments.contains("--test-editor-direction"){
     precondition(SegmentWritingDirection.isRTL("fa",""))
     precondition(SegmentWritingDirection.isRTL("auto","۱۲۳ متن فارسی"))
@@ -3270,7 +4375,20 @@ if CommandLine.arguments.contains("--test-project-validation"){
     precondition((try? ProjectValidation.canonicalDuration(project(1,-1)))==nil)
     precondition((try? ProjectValidation.canonicalDuration(project(1,nil,1,false,4413)))==nil)
     precondition((try? ProjectValidation.canonicalDuration(project(.infinity)))==nil)
-    print("10 project compatibility and invalid-data tests passed");exit(0)
+    let legacy=project(1)
+    let decoded=try! JSONDecoder().decode(TranscriptProject.self,from:JSONEncoder().encode(legacy))
+    precondition(decoded.enhancement==nil)
+    var enhanced=project(1,nil,2)
+    var config=AudioEnhancement();config.enabled=true;config.profile = .gentle
+    enhanced.enhancement=config
+    precondition((try? ProjectValidation.canonicalDuration(enhanced)) != nil)
+    precondition((try! JSONDecoder().decode(TranscriptProject.self,from:JSONEncoder().encode(enhanced))).enhancement==config)
+    config.engine="unknown";enhanced.enhancement=config
+    precondition((try? ProjectValidation.canonicalDuration(enhanced))==nil)
+    config.engine="native-dsp-v1";config.denoise=false;config.clarity=false;config.normalize=false;config.declick=false;enhanced.enhancement=config
+    precondition((try? ProjectValidation.canonicalDuration(enhanced))==nil)
+    precondition((try? ProjectValidation.canonicalDuration(project(1,nil,3)))==nil)
+    print("16 project compatibility and invalid-data tests passed");exit(0)
 }
 if CommandLine.arguments.contains("--test-review"){
     let a=LiveSegment(id:"a",start:1,end:2,text:"A",language:"en")
