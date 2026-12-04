@@ -6,7 +6,7 @@
 
 Whisper Local converts audio and video speech to timestamped text on your Mac without a cloud transcription service. It has a bilingual, native SwiftUI interface with Persian RTL and English LTR layouts, and uses the Metal-accelerated whisper.cpp engine.
 
-## Version 2.7.0 — Persian models and optional audio enhancement
+## Version 2.8.0 — DeepFilterNet 3 and redesigned audio enhancement
 
 Whisper Local is publicly distributed through GitHub Releases. Feedback and bug reports are welcome through [Issues](https://github.com/iMoein/whisper-local/issues).
 
@@ -92,7 +92,11 @@ Choose a model and let the app handle download, verification and preparation. So
 
 ## Optional audio enhancement
 
-Enable Audio enhancement in transcription settings. Choose gentle, balanced or strong noise reduction; optional clarity, volume normalization and click suppression are under More settings. Simple is the default. The native DSP pipeline is not DeepFilterNet and needs no external tools. Compare sample lets you choose 15, 30 or 60 seconds, listen to both versions and compare transcripts with the same model and language. The two samples share a single PCM decode. Full processing uses bounded chunks with padding and trimming to retain the original timeline. Enhanced projects use schema 2 to prevent older apps silently resuming without the saved pipeline; older projects still open normally. All audio stays on-device. Enhancement may degrade recognition; no general accuracy improvement is claimed.
+Enable Audio enhancement in transcription settings and select an engine: **Native DSP** (traditional filters, default when enabled), **DeepFilterNet 3** (neural denoising with the official bundled 0.5.6 ARM64 CPU worker), or **Hybrid** (both denoisers; experimental). Choose gentle, balanced or strong noise reduction; neural attenuation limits are 12, 24 and 48 dB. Optional speech clarity, volume normalization and click suppression remain available. Enhancement is off by default. The redesigned full-width engine selector and strength control match the native interface.
+
+Compare sample lets you choose 15, 30 or 60 seconds, listen to the original and enhanced audio, and compare transcripts using the same model and language. The redesigned dialog displays the sample range, engine, speech model, language and timing. DeepFilterNet processes bounded 48 kHz mono chunks with context and delay compensation before resampling to Whisper's 16 kHz; the source remains unchanged. Projects retain their engine settings and committed checkpoints. Neural/hybrid projects require 2.8.0 or newer; earlier native DSP projects remain compatible. All processing is local, with no external runtime installation. Hybrid may over-filter speech; enhancement does not guarantee better recognition. Persian WER/CER and multi-hour benchmarking remain open. See [engine provenance and verification](docs/deepfilter-lab.md).
+
+![Comparison dialog before processing](docs/screenshots/whisper-enhancement-empty-fa-dark.png)
 
 [Manual model download links and original weights](https://whisper.imoein.com/en/#models)
 
@@ -116,13 +120,13 @@ brew install cmake
 bash Scripts/build.sh
 ```
 
-The build script compiles the bundled native runtime, fetches whisper.cpp 1.7.6 and Vazirmatn 33.003 from their upstream repositories, builds the native worker with Metal and creates the app, DMG, ZIP and SHA-256 checksums in `build/`.
+The build script compiles the bundled native runtime, fetches whisper.cpp 1.7.6, the official DeepFilterNet 0.5.6 executable (pinned SHA-256), and Vazirmatn 33.003 from their upstream repositories, builds the native worker with Metal and creates the app, DMG, ZIP and SHA-256 checksums in `build/`.
 
 ## Privacy & licensing
 
 No transcription API, account or telemetry is used by the app. Downloads fetch model files from Hugging Face; external links open only when requested. Audio, transcripts and logs remain local. Review files before sharing them.
 
-Project code: [Apache License 2.0](LICENSE). Third-party licenses remain unchanged: whisper.cpp (MIT), Vazirmatn (SIL OFL 1.1). See [NOTICE](NOTICE).
+Project code: [Apache License 2.0](LICENSE). Third-party licenses remain unchanged: whisper.cpp and DeepFilterNet (MIT), Vazirmatn (SIL OFL 1.1). See [NOTICE](NOTICE).
 
 The [Persian README](README.fa.md) contains the same installation, feature and limitation information.
 

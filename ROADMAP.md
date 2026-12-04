@@ -11,7 +11,7 @@ Priorities may change based on testing and hardware. No release dates are commit
 | Shipped in [2.7.0](https://github.com/iMoein/whisper-local/releases/tag/v2.7.0) | Optional native DSP enhancement and A/B preview | [#3](https://github.com/iMoein/whisper-local/issues/3) |
 | P1 | Clean-Mac compatibility and distribution hardening | [#5](https://github.com/iMoein/whisper-local/issues/5) |
 | P1 | Persian model benchmarks, additional variants and BuzzASR compatibility | [#6](https://github.com/iMoein/whisper-local/issues/6) |
-| P1 | Neural enhancement evaluation and recognition-quality validation | [#7](https://github.com/iMoein/whisper-local/issues/7) |
+| Shipped in 2.8.0; evaluation ongoing | Neural enhancement and recognition-quality validation | [#7](https://github.com/iMoein/whisper-local/issues/7) |
 | P2 | Native Windows edition and shared core | [#4](https://github.com/iMoein/whisper-local/issues/4) |
 
 ## Audio processing
@@ -20,7 +20,8 @@ Priorities may change based on testing and hardware. No release dates are commit
 - [x] Enhanced: decode a bounded chunk with padding → native DSP → trim → Whisper → commit; preserve source and project pipeline.
 - [x] A/B sample: shared PCM decode, original and enhanced audio/transcripts with the same model and language.
 - [x] Separate processing stage, cancellation and safe resume.
-- [ ] Neural speech enhancement, rigorous WER/CER, listening quality, memory/speed and multi-hour tests (#7).
+- [x] Optional DeepFilterNet 3 and experimental Hybrid enhancement (2.8.0).
+- [ ] Rigorous WER/CER, listening quality, memory/speed and multi-hour tests (#7).
 
 ## Models
 
@@ -38,7 +39,7 @@ Enhancement may degrade recognition. No universal improvement or model accuracy 
 | منتشرشده در 2.7.0 | بهبود اختیاری صدا با DSP و مقایسه نمونه | [#3](https://github.com/iMoein/whisper-local/issues/3) |
 | P1 | آزمایش مک تمیز و بهبود توزیع | [#5](https://github.com/iMoein/whisper-local/issues/5) |
 | P1 | بنچمارک مدل‌های فارسی و مدل‌های تکمیلی | [#6](https://github.com/iMoein/whisper-local/issues/6) |
-| P1 | موتور عصبی بهبود صدا و سنجش دقت | [#7](https://github.com/iMoein/whisper-local/issues/7) |
+| منتشرشده در 2.8.0؛ سنجش ادامه دارد | موتور عصبی بهبود صدا و سنجش دقت | [#7](https://github.com/iMoein/whisper-local/issues/7) |
 | P2 | نسخه بومی ویندوز | [#4](https://github.com/iMoein/whisper-local/issues/4) |
 
-حالت ساده پیش‌فرض است. تنظیمات بهبود صدا در پروژه ثبت می‌شوند، صوت اصلی تغییر نمی‌کند و ادامه پردازش از آخرین قطعه کامل انجام می‌شود. موتور عصبی، سنجش WER/CER، آزمایش‌های چندساعته و مدل‌های تکمیلی در ایشوهای مستقل باقی مانده‌اند. بهبود دقت تضمین‌شده نیست.
+حالت ساده پیش‌فرض است. تنظیمات بهبود صدا در پروژه ثبت می‌شوند، صوت اصلی تغییر نمی‌کند و ادامه پردازش از آخرین قطعه کامل انجام می‌شود. موتور عصبی اضافه شده است؛ سنجش WER/CER، آزمایش‌های چندساعته و مدل‌های تکمیلی در ایشوهای مستقل باقی مانده‌اند. بهبود دقت تضمین‌شده نیست.

@@ -29,6 +29,7 @@ cmake --build "$BUILD/quantizer" --config Release --target quantize -j 2
 cp "$BUILD/quantizer/bin/quantize" "$APP/Contents/Resources/Engine/whisper-quantize"
 swiftc -swift-version 5 -target arm64-apple-macos14.0 Sources/WhisperLocal.swift -o "$APP/Contents/MacOS/WhisperLocal"
 swiftc -swift-version 5 -target arm64-apple-macos14.0 -O Sources/Runtime.swift -o "$APP/Contents/Resources/Engine/whisper-runtime"
+bash Scripts/prepare-deepfilter.sh "$APP/Contents/Resources/Engine"
 # Remove obsolete runtime scripts from an incremental build.
 rm -f "$APP/Contents/Resources/transcribe.py" "$APP/Contents/Resources/download_model.py"
 "$APP/Contents/Resources/Engine/whisper-runtime" self-test
@@ -48,6 +49,7 @@ cp NOTICE "$APP/Contents/Resources/NOTICE.txt"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/Models.json "$APP/Contents/Resources/Models.json"
 cp -R Resources/ModelHeaders "$APP/Contents/Resources/"
+codesign --force --sign - "$APP/Contents/Resources/Engine/deep-filter"
 codesign --force --sign - "$APP/Contents/Resources/Engine/whisper-quantize"
 codesign --force --sign - "$APP/Contents/Resources/Engine/whisper-runtime"
 codesign --force --sign - "$APP/Contents/Resources/Engine/whisper-worker"

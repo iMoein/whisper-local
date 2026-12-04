@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.8.0 — Neural audio enhancement and redesigned comparison
+
+- Optional DeepFilterNet 3 neural denoising and experimental Hybrid engine, with the original Native DSP retained.
+- Official pinned ARM64 worker, embedded model, local 48 kHz processing, compensated delay and conversion to 16 kHz for Whisper.
+- Full-width native engine dropdown, equally sized strength segments, grouped additional settings and redesigned A/B comparison dialog.
+- Engine settings persist with projects; legacy projects remain compatible. No Python, Rust toolchain or network needed at inference.
+- Local tests cover native regression, 20 project validation checks, actual A/B recognition/playback/cancellation, stereo AAC across a 60-second chunk boundary, TXT/SRT and signed packaging. Persian accuracy and multi-hour tests are not established.
+
 ## 2.7.0 — Persian models and optional speech enhancement
 - Nine registered models: three original general models and six Persian-specialized variants; checksum-pinned sources, automatic native conversion/quantization, resumable downloads and multiple model folders.
 - Optional native DSP enhancement: gentle/balanced/strong noise reduction, speech clarity, volume normalization and click suppression. Compare original and enhanced audio/transcripts in a selectable 15/30/60-second sample.

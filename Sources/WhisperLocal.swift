@@ -274,7 +274,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.7.0"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.8.0"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -3127,6 +3127,7 @@ struct StudioView:View {
                 Spacer()
                 Image(systemName:"slider.horizontal.3").foregroundStyle(.secondary)
             }
+            ScrollViewReader{scroll in
             ScrollView{
                 VStack(alignment:.leading,spacing:12){
                     importSection
@@ -3135,7 +3136,7 @@ struct StudioView:View {
                     Label(s.selectedReady ? t("مدل آماده پردازش است","Model ready"):s.modelAvailability(s.model),systemImage:s.selectedReady ? "checkmark.circle.fill":"arrow.down.circle")
                         .font(uiFont(11)).foregroundStyle(s.selectedReady ? Color.green:Color.orange)
                     Button{s.page = .models}label:{Label(t("مدیریت مدل‌ها","Manage models"),systemImage:"arrow.up.right")}.buttonStyle(.plain).foregroundStyle(accent).font(uiFont(12))
-                    enhancementPanel
+                    enhancementPanel.id("enhancement-settings")
                     expandableCard(t("خروجی","Output"),"doc.text","TXT · SRT · LOG",expanded:$outputExpanded){
                         Text(s.displayOutputPath).font(.system(size:11)).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle).environment(\.layoutDirection,.leftToRight)
                         inspectorAction(t("تغییر پوشه خروجی","Change output folder"),"folder",enabled:!s.busy && !s.autoStarting){s.pickDestination()}
@@ -3160,6 +3161,12 @@ struct StudioView:View {
                     }
                     if s.autoStarting{Button(t("نمایش دانلود","Show download")){s.page = .models}}
                 }.frame(maxWidth:.infinity,alignment:.leading)
+            }
+            .onChange(of:s.enhancement.enabled){_,enabled in
+                if s.captureMode && enabled && CommandLine.arguments.contains("--test-enhancement-preview"){
+                    DispatchQueue.main.async{scroll.scrollTo("enhancement-settings",anchor:.top)}
+                }
+            }
             }
             primaryAction
             Button{s.restartFromBeginning()}label:{
@@ -3557,7 +3564,7 @@ struct StudioView:View {
                     VStack(alignment:.leading,spacing:10){
                         groupTitle(t("مجوز و وضعیت انتشار","License & release status"),"doc.text")
                         Text("Apache License 2.0").font(.system(size:15,weight:.semibold))
-                        Text(t("موتور Whisper.cpp با مجوز MIT و فونت وزیرمتن با مجوز OFL منتشر شده‌اند. برنامه از طریق GitHub به صورت عمومی در دسترس است. فایل نصب هنوز تایید Notarization اپل ندارد.","Whisper.cpp is MIT-licensed and Vazirmatn is OFL-licensed. The app is publicly available on GitHub. The installer is not yet notarized by Apple.")).font(uiFont(12)).foregroundStyle(.secondary)
+                        Text(t("موتورهای whisper.cpp و DeepFilterNet با مجوز MIT و فونت وزیرمتن با مجوز OFL منتشر شده‌اند. برنامه از طریق GitHub به صورت عمومی در دسترس است. فایل نصب هنوز تایید Notarization اپل ندارد.","whisper.cpp and DeepFilterNet are MIT-licensed; Vazirmatn is OFL-licensed. The app is publicly available on GitHub. The installer is not yet notarized by Apple.")).font(uiFont(12)).foregroundStyle(.secondary)
                     }
                 }
             }.padding(pageInset).frame(maxWidth:pageContentWidth,alignment:.leading).frame(maxWidth:.infinity,alignment:.top)
