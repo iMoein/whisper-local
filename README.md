@@ -6,7 +6,9 @@
 
 Whisper Local converts audio and video speech to timestamped text on your Mac without a cloud transcription service. It has a bilingual, native SwiftUI interface with Persian RTL and English LTR layouts, and uses the Metal-accelerated whisper.cpp engine.
 
-## Version 2.8.1 — DeepFilterNet 3 and editor fixes
+## Version 2.8.2 — DeepFilterNet 3 and transcript fixes
+
+Continuous transcript now uses a selectable native text reader with explicit RTL/LTR paragraphs, keeping original text, copy order, filters and live updates intact.
 
 The patch fixes clipping in long Persian/mixed-direction editing, expands the editor to the full card width, adds a persistent loop-while-editing toggle and uses the same native choice popover for playback speed.
 

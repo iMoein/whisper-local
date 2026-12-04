@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.8.2 — Continuous transcript direction fix
+
+- Replace long selectable SwiftUI text with a native, read-only TextKit transcript reader with explicit RTL/LTR paragraphs.
+- Preserve mixed Persian/Latin letters, digits and punctuation in logical order, full-width wrapping, selection and copy; no changes to project text or exports.
+- Preserve scroll and selection when newly committed segments arrive, and keep search/filter/exclusion behavior.
+
 ## 2.8.1 — Transcript editor and playback patch
 
 - Synchronize native TextKit document and viewport widths, fix clipping of long Persian/mixed RTL text, and use the full card width for editing.

@@ -274,7 +274,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.8.1"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.8.2"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -1712,7 +1712,7 @@ enum SegmentWritingDirection {
         return false
     }
 }
-final class SegmentNativeTextView:NSTextView{
+class SegmentNativeTextView:NSTextView{
     override func viewDidMoveToWindow(){
         super.viewDidMoveToWindow()
         guard window != nil,!didRequestFocus else{return}
@@ -1839,6 +1839,96 @@ struct SegmentNativeEditor:NSViewRepresentable{
             }
             return false
         }
+    }
+}
+// A selectable, read-only TextKit document. SwiftUI's RTL layout direction
+// is not a paragraph writing direction and can reorder long selected Text.
+final class ContinuousReaderTextView:SegmentNativeTextView{
+    override func writeSelection(to pboard:NSPasteboard,types:[NSPasteboard.PasteboardType])->Bool{
+        guard types.contains(.string) else{return super.writeSelection(to:pboard,types:types)}
+        let source=string as NSString
+        let parts=selectedRanges.map(\.rangeValue).filter{$0.location<=source.length && $0.length>0 && $0.length<=source.length-$0.location}.map{source.substring(with:$0)}
+        guard !parts.isEmpty else{return false}
+        return pboard.setString(parts.joined(separator:"\n"),forType:.string)
+    }
+    override func copy(_ sender:Any?){
+        guard selectedRange().length>0 else{return}
+        let board=NSPasteboard.general
+        board.clearContents()
+        _=writeSelection(to:board,types:[.string])
+    }
+}
+struct ContinuousTranscriptReader:NSViewRepresentable{
+    let value:String
+    let rtl:Bool
+    let title:String
+    @Environment(\.colorScheme) var scheme
+    var paragraph:NSParagraphStyle{
+        let p=NSMutableParagraphStyle()
+        p.alignment=rtl ? .right:.left
+        p.baseWritingDirection=rtl ? .rightToLeft:.leftToRight
+        p.lineBreakMode = .byWordWrapping
+        p.lineSpacing=7
+        return p
+    }
+    var attributes:[NSAttributedString.Key:Any]{
+        [.font:rtl ? (NSFont(name:"Vazirmatn-Regular",size:16) ?? .systemFont(ofSize:16)):.systemFont(ofSize:16),
+         .foregroundColor:NSColor.labelColor,.paragraphStyle:paragraph]
+    }
+    final class Coordinator{
+        var value=""
+        var rtl:Bool?
+        var scheme:ColorScheme?
+    }
+    func makeCoordinator()->Coordinator{Coordinator()}
+    func makeNSView(context:Context)->SegmentEditorScrollView{
+        let scroll=SegmentEditorScrollView()
+        scroll.drawsBackground=false;scroll.borderType = .noBorder
+        scroll.hasVerticalScroller=true;scroll.autohidesScrollers=true
+        scroll.hasHorizontalScroller=false;scroll.horizontalScrollElasticity = .none
+        let storage=NSTextStorage(),manager=NSLayoutManager()
+        let container=NSTextContainer(containerSize:NSSize(width:300,height:CGFloat.greatestFiniteMagnitude))
+        storage.addLayoutManager(manager);manager.addTextContainer(container);scroll.backingTextStorage=storage
+        let text=ContinuousReaderTextView(frame:NSRect(x:0,y:0,width:300,height:100),textContainer:container)
+        text.isRichText=false;text.importsGraphics=false;text.allowsUndo=false
+        text.isEditable=false;text.isSelectable=true;text.drawsBackground=false
+        text.isVerticallyResizable=true;text.isHorizontallyResizable=false
+        text.autoresizingMask=[.width]
+        text.minSize=NSSize(width:0,height:0);text.maxSize=NSSize(width:CGFloat.greatestFiniteMagnitude,height:CGFloat.greatestFiniteMagnitude)
+        text.textContainerInset=NSSize(width:20,height:16)
+        container.lineFragmentPadding=3;container.widthTracksTextView=false;container.heightTracksTextView=false
+        text.setAccessibilityIdentifier("continuous-transcript-reader")
+        scroll.documentView=text
+        updateNSView(scroll,context:context)
+        return scroll
+    }
+    func updateNSView(_ scroll:SegmentEditorScrollView,context:Context){
+        guard let text=scroll.documentView as? SegmentNativeTextView,let storage=text.textStorage else{return}
+        text.setAccessibilityLabel(title)
+        let c=context.coordinator
+        guard c.value != value || c.rtl != rtl || c.scheme != scheme else{return}
+        let oldOrigin=scroll.contentView.bounds.origin
+        let selection=text.selectedRange()
+        let restyle=c.rtl != rtl || c.scheme != scheme
+        text.defaultParagraphStyle=paragraph
+        // New committed chunks usually extend the existing document. Keep
+        // selection and scroll position stable; never reverse or normalize text.
+        let prefix=c.value.hasSuffix("\n") ? String(c.value.dropLast()):c.value
+        if !restyle && value.hasPrefix(prefix) && storage.string==c.value{
+            let suffix=String(value.dropFirst(prefix.count))
+            let prefixLength=(prefix as NSString).length
+            storage.replaceCharacters(in:NSRange(location:prefixLength,length:storage.length-prefixLength),with:NSAttributedString(string:suffix,attributes:attributes))
+        }else{
+            storage.setAttributedString(NSAttributedString(string:value,attributes:attributes))
+        }
+        let length=storage.length,location=min(selection.location,storage.length)
+        text.setSelectedRange(NSRange(location:location,length:min(selection.length,length-location)))
+        c.value=value;c.rtl=rtl;c.scheme=scheme
+        scroll.needsLayout=true
+        scroll.synchronizeDocument()
+        let maxY=max(0,text.frame.height-scroll.contentView.bounds.height)
+        scroll.contentView.scroll(to:NSPoint(x:0,y:max(0,min(oldOrigin.y,maxY))))
+        scroll.reflectScrolledClipView(scroll.contentView)
     }
 }
 // Native single-line field: placeholder, paragraph and caret direction must
@@ -2754,12 +2844,20 @@ struct StudioView:View {
                     Spacer()
                 }.frame(maxWidth:.infinity,maxHeight:.infinity).padding(20)
             }else if continuous{
-                ScrollView{
-                    Text(TranscriptExport.clean(matchingSegments,s.edits).isEmpty ? t("متنی مطابق فیلتر یا جستجو پیدا نشد.","No matching transcript.") : TranscriptExport.clean(matchingSegments,s.edits))
-                        .font(["fa","ar","he","ur","ps","sd","yi"].contains(s.detectedLanguage.isEmpty ? s.jobLanguage:s.detectedLanguage) ? .custom("Vazirmatn-Regular",size:16):.system(size:16)).lineSpacing(9).textSelection(.enabled)
-                        .frame(maxWidth:.infinity,alignment:.leading).padding(20)
-                        .environment(\.layoutDirection,["fa","ar","he","ur","ps","sd","yi"].contains(s.detectedLanguage.isEmpty ? s.jobLanguage:s.detectedLanguage) ? .rightToLeft:.leftToRight)
-                }.background(surface,in:RoundedRectangle(cornerRadius:13))
+                let transcript=TranscriptExport.clean(matchingSegments,s.edits)
+                let language=s.jobLanguage.isEmpty || s.jobLanguage=="auto" ? s.detectedLanguage:s.jobLanguage
+                if transcript.isEmpty{
+                    Text(t("متنی مطابق فیلتر یا جستجو پیدا نشد.","No matching transcript."))
+                        .font(uiFont(14)).foregroundStyle(.secondary)
+                        .frame(maxWidth:.infinity,maxHeight:.infinity)
+                        .background(surface,in:RoundedRectangle(cornerRadius:13))
+                }else{
+                    ContinuousTranscriptReader(value:transcript,rtl:SegmentWritingDirection.isRTL(language,transcript),title:t("متن یکپارچه","Continuous transcript"))
+                        .frame(maxWidth:.infinity,maxHeight:.infinity)
+                        .environment(\.layoutDirection,.leftToRight)
+                        .background(surface,in:RoundedRectangle(cornerRadius:13))
+                        .clipShape(RoundedRectangle(cornerRadius:13))
+                }
             }else{
                 ScrollViewReader{proxy in
                     ScrollView{
@@ -3774,7 +3872,10 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         window.makeFirstResponder(host)
         window.toolbar=nil;installMenu();installBrand()
         toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
-        window.center();window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true);window.makeFirstResponder(host)
+        window.center()
+        if studio.captureMode && CommandLine.arguments.contains("--test-continuous-reader"){
+            window.orderBack(nil);window.contentView?.layoutSubtreeIfNeeded()
+        }else{window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true);window.makeFirstResponder(host)}
         if !studio.captureMode{
             DispatchQueue.main.asyncAfter(deadline:.now()+2){[weak self] in self?.studio.checkUpdates()}
             updateTimer=Timer.scheduledTimer(withTimeInterval:3600,repeats:true){[weak self] _ in self?.studio.checkUpdates()}
@@ -3843,6 +3944,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             if CommandLine.arguments.contains("--test-workflow-integration"){
                 testWorkflow(folder);return
             }
+            if CommandLine.arguments.contains("--test-continuous-reader"){testContinuousReader(folder);return}
             if CommandLine.arguments.contains("--test-review-integration"){
                 testReview(folder);return
             }
@@ -4332,6 +4434,94 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             }
         }
     }
+    func testContinuousReader(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("continuous-reader-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
+        func find(_ v:NSView)->SegmentNativeTextView?{
+            if let text=v as? SegmentNativeTextView,text.accessibilityIdentifier()=="continuous-transcript-reader"{return text}
+            for child in v.subviews{if let text=find(child){return text}}
+            return nil
+        }
+        func verify(_ expected:String,_ rtl:Bool)->SegmentNativeTextView?{
+            self.window.contentView?.layoutSubtreeIfNeeded()
+            guard let root=self.window.contentView,let text=find(root),let sc=text.enclosingScrollView as? SegmentEditorScrollView,
+                  let tc=text.textContainer,let lm=text.layoutManager,
+                  text.string==expected,!text.isEditable,text.isSelectable,
+                  let style=text.textStorage?.attribute(.paragraphStyle,at:0,effectiveRange:nil) as? NSParagraphStyle,
+                  style.alignment==(rtl ? .right:.left),style.baseWritingDirection==(rtl ? .rightToLeft:.leftToRight) else{return nil}
+            sc.synchronizeDocument();lm.ensureLayout(for:tc)
+            let used=lm.usedRect(for:tc);let range=lm.glyphRange(for:tc)
+            var inside=true,lines=0
+            lm.enumerateLineFragments(forGlyphRange:range){_,rect,_,_,_ in
+                lines+=1
+                if rect.minX < -0.5 || rect.maxX > tc.containerSize.width+0.5{inside=false}
+            }
+            guard abs(text.frame.width-sc.contentView.bounds.width)<1,inside,used.maxX+text.textContainerInset.width<=text.frame.width+0.5,lines>0 else{return nil}
+            print("READER direction=\(rtl ? "RTL":"LTR") characters=\(expected.count) lines=\(lines) width=\(text.frame.width) glyphMax=\(used.maxX)")
+            return text
+        }
+        studio.fa=true;studio.page = .transcript;studio.jobLanguage="fa";studio.playbackCaptionVisible=false
+        let a=LiveSegment(id:"reader-a",start:0,end:2,text:"در مدار منطقی، جدول درستی را برای ۴ ورودی و Verilog HDL بررسی می‌کنیم.",language:"fa")
+        let b=LiveSegment(id:"reader-b",start:2,end:4,text:"برای سیستم‌های دودویی، 1010 و JSON را با هم مقایسه می‌کنیم.",language:"fa")
+        let c=LiveSegment(id:"reader-c",start:8,end:10,text:"این جمله ویرایش شده و نیم‌فاصله دارد.",language:"fa")
+        var segments=[a,b,c]
+        for i in 0..<180{
+            let start=12.0+Double(i)*2.0
+            let phrase="بخش \(i+1): استاد درباره مدارهای منطقی و گیت AND صحبت می‌کند؛ مقدار 0xFF برابر ۲۵۵ است."
+            segments.append(LiveSegment(id:"reader-\(i)",start:start,end:start+2,text:phrase,language:"fa"))
+        }
+        studio.completed=segments
+        studio.edits[c.id]="متن اصلاح‌شده: ترتیب فارسی و English 123 حفظ می‌شود."
+        studio.excludedIDs=[b.id]
+        let original=studio.completed,edits=studio.edits
+        guard studio.selectReviewMode(true) else{report("FAIL continuous mode");return}
+        let initial=TranscriptExport.clean(studio.reviewMatchingSegments,studio.edits)
+        guard initial.contains("Verilog HDL"),initial.contains("\n\nمتن اصلاح‌شده"),!initial.contains(b.text) else{report("FAIL fixture");return}
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.7){
+            guard let text=verify(initial,true),let sc=text.enclosingScrollView else{report("FAIL wide RTL");return}
+            let selection=NSRange(location:0,length:(a.text as NSString).length)
+            text.setSelectedRange(selection)
+            let pasteboard=NSPasteboard(name:NSPasteboard.Name("whisper-reader-qa-"+UUID().uuidString))
+            pasteboard.declareTypes([.string],owner:nil)
+            let wrote=text.writeSelection(to:pasteboard,types:[.string])
+            let copied=pasteboard.string(forType:.string)
+            guard wrote,copied==a.text else{
+                report("FAIL logical copy: wrote=\(wrote) selected=\(text.selectedRange()) types=\(pasteboard.types ?? []) copied=\(String(describing:copied)) expected=\(a.text)");return
+            }
+            self.capture(folder.appendingPathComponent("continuous-fa-wide.png"))
+            let position:CGFloat=120
+            sc.contentView.scroll(to:NSPoint(x:0,y:position));sc.reflectScrolledClipView(sc.contentView)
+            let added=LiveSegment(id:"reader-live",start:400,end:402,text:"این قطعه جدید بعد از پردازش اضافه شده است.",language:"fa")
+            self.studio.completed.append(added)
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                let updated=TranscriptExport.clean(self.studio.reviewMatchingSegments,self.studio.edits)
+                guard let after=verify(updated,true),after.selectedRange()==selection,abs((after.enclosingScrollView?.contentView.bounds.origin.y ?? -1)-position)<2 else{report("FAIL live update/selection/scroll");return}
+                self.window.setContentSize(NSSize(width:800,height:620))
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.4){
+                    guard verify(updated,true) != nil else{report("FAIL narrow RTL");return}
+                    self.capture(folder.appendingPathComponent("continuous-fa-narrow.png"))
+                    self.window.setContentSize(NSSize(width:1380,height:860));self.studio.fa=false
+                    self.studio.reviewQuery="اصلاح‌شده"
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                        let filtered=TranscriptExport.clean(self.studio.reviewMatchingSegments,self.studio.edits)
+                        guard filtered==edits[c.id]!+"\n",verify(filtered,true) != nil,self.studio.completed==original+[added],self.studio.edits==edits else{report("FAIL filter or source mutated");return}
+                        self.capture(folder.appendingPathComponent("continuous-fa-english-ui.png"))
+                        self.studio.reviewQuery="";self.studio.jobLanguage="en"
+                        self.studio.completed=[LiveSegment(id:"english",start:0,end:3,text:"The logic circuit has 4 inputs. Verilog HDL preserves 1010 and JSON.",language:"en")]
+                        self.studio.edits=[:];self.studio.excludedIDs=[]
+                        DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                            guard verify(TranscriptExport.clean(self.studio.reviewMatchingSegments,self.studio.edits),false) != nil else{report("FAIL English reader");return}
+                            self.capture(folder.appendingPathComponent("continuous-en.png"))
+                            self.studio.reviewQuery="no match"
+                            DispatchQueue.main.asyncAfter(deadline:.now()+0.4){
+                                guard let root=self.window.contentView,find(root)==nil else{report("FAIL empty filter");return}
+                                report("PASS: long mixed RTL document, correct logical copy, live append preserves selection and scroll, narrow/wide, RTL independent of UI language, LTR, filters/exclusion/edits and no transcript mutation")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     func testReviewToolbar(_ folder:URL){
         func report(_ value:String){try? value.write(to:folder.appendingPathComponent("review-toolbar-test.txt"),atomically:true,encoding:.utf8);NSApp.terminate(nil)}
         guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
@@ -4803,5 +4993,5 @@ if CommandLine.arguments.contains("--test-timecode"){
 let app=NSApplication.shared
 let delegate=AppDelegate()
 app.delegate=delegate
-app.setActivationPolicy(.regular)
+app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && CommandLine.arguments.contains("--test-continuous-reader") ? .accessory:.regular)
 app.run()
