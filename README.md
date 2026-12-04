@@ -28,11 +28,11 @@ Actual app views captured with local paths redacted for publication.
 
 ![Transcript editor](docs/screenshots/whisper-editor-en.png)
 
-![Audio sample comparison](docs/screenshots/whisper-enhancement-fa.png)
+![Audio sample comparison — English UI](docs/screenshots/whisper-enhancement-en.png)
 
 ![Audio enhancement settings](docs/screenshots/whisper-enhancement-settings-fa-dark.png)
 
-[Light editor](docs/screenshots/whisper-editor-en-light.png) · [Light model library](docs/screenshots/whisper-models-en-light.png) · [Light A/B preview (Persian UI)](docs/screenshots/whisper-enhancement-comparison-fa-light.png) · [Collapsed playback transcript](docs/screenshots/whisper-caption-collapsed-fa-dark.png)
+[Light editor](docs/screenshots/whisper-editor-en-light.png) · [Light model library](docs/screenshots/whisper-models-en-light.png) · [Light A/B preview (Persian UI)](docs/screenshots/whisper-enhancement-comparison-fa-light.png) · [Collapsed playback transcript (2.7.0)](docs/screenshots/whisper-caption-collapsed-fa-dark.png)
 
 [All updated screenshots](docs/screenshots/)
 
