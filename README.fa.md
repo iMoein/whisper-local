@@ -2,6 +2,8 @@
 
 # ویسپر لوکال | Whisper Local
 
+[نقشه راه توسعه](ROADMAP.md#نقشه-راه-فارسی) · [پیگیری برنامه توسعه](https://github.com/iMoein/whisper-local/issues)
+
 **استودیوی متن‌باز و خصوصی تبدیل گفتار به متن برای مک‌های Apple Silicon**، تولید و توسعه در [imoein.com](https://imoein.com).
 
 [English](README.md) · [وب‌سایت محصول](https://whisper.imoein.com) · [دریافت نسخه‌ها](https://github.com/iMoein/whisper-local/releases) · [گزارش مشکلات](https://github.com/iMoein/whisper-local/issues)
