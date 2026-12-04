@@ -373,20 +373,53 @@ struct CorrectionMemory:Codable{
             rules.append(CorrectionRule(source:a,replacement:b,evidence:evidence.isEmpty ? []:[evidence],manual:manual))
         }
     }
+    static func matchKey(_ text:String)->String{
+        text.replacingOccurrences(of:"ي",with:"ی").replacingOccurrences(of:"ك",with:"ک")
+            .split(whereSeparator:{$0.isWhitespace}).joined(separator:" ").lowercased()
+    }
+    static func ranges(_ phrase:String,in text:String)->[Range<String.Index>]{
+        let key=matchKey(phrase)
+        guard !key.isEmpty else{return []}
+        let pattern=key.map{c -> String in
+            switch c{
+            case "ی":return "[یي]"
+            case "ک":return "[کك]"
+            case " ":return #"\s+"#
+            default:return NSRegularExpression.escapedPattern(for:String(c))
+            }
+        }.joined()
+        let boundary=#"[\p{L}\p{M}\p{N}\u200C]"#
+        guard let regex=try? NSRegularExpression(pattern:"(?<!"+boundary+")"+pattern+"(?!"+boundary+")",options:.caseInsensitive) else{return []}
+        return regex.matches(in:text,range:NSRange(text.startIndex...,in:text)).compactMap{Range($0.range,in:text)}
+    }
     static func range(_ phrase:String,in text:String)->Range<String.Index>?{
-        let escaped=NSRegularExpression.escapedPattern(for:phrase)
-        let boundary="[\\p{L}\\p{M}\\p{N}\\u200C]"
-        guard let regex=try? NSRegularExpression(pattern:"(?<!"+boundary+")"+escaped+"(?!"+boundary+")") else{return nil}
-        let hits=regex.matches(in:text,range:NSRange(text.startIndex...,in:text))
-        guard hits.count==1 else{return nil}
-        return Range(hits[0].range,in:text)
+        ranges(phrase,in:text).first
     }
     func suggestions(_ text:String)->[CorrectionRule]{
-        // Conflicting corrections are never proposed automatically.
+        let normalized=Self.matchKey(text)
         let enabled=rules.filter{$0.enabled && ($0.manual || !$0.evidence.isEmpty)}
-        let counts=Dictionary(grouping:enabled,by:{$0.source})
-        return Array(enabled.filter{counts[$0.source]?.count==1 && Self.range($0.source,in:text) != nil}
-            .sorted{a,b in a.manual != b.manual ? a.manual:a.evidence.count>b.evidence.count}.prefix(3))
+        let groups=Dictionary(grouping:enabled,by:{Self.matchKey($0.source)})
+        var result:[CorrectionRule]=[]
+        for (key,group) in groups{
+            // Equivalent spellings share a conflict check; never guess between
+            // different replacements. A normalized substring is only a prefilter.
+            guard !key.isEmpty,normalized.contains(key),Set(group.map{$0.replacement}).count==1,
+                  let rule=group.sorted(by:Self.preferred).first,
+                  !Self.ranges(rule.source,in:text).isEmpty else{continue}
+            // Case-only and character-variant corrections remain meaningful,
+            // but don't propose a no-op after the target has been applied.
+            if Self.ranges(rule.source,in:text).contains(where:{String(text[$0]) != rule.replacement}){result.append(rule)}
+        }
+        return result.sorted(by:Self.preferred)
+    }
+    private static func preferred(_ a:CorrectionRule,_ b:CorrectionRule)->Bool{
+        if a.manual != b.manual{return a.manual}
+        if a.evidence.count != b.evidence.count{return a.evidence.count>b.evidence.count}
+        if a.source.count != b.source.count{return a.source.count>b.source.count}
+        return a.id.uuidString<b.id.uuidString
+    }
+    static func applicableRanges(_ rule:CorrectionRule,in text:String)->[Range<String.Index>]{
+        ranges(rule.source,in:text).filter{String(text[$0]) != rule.replacement}
     }
 }
 enum TranscriptExport {
@@ -472,7 +505,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.9.1"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.9.2"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -1012,7 +1045,16 @@ final class Studio: ObservableObject {
         didSet{if !captureMode{UserDefaults.standard.set(correctionSuggestionsEnabled,forKey:"correctionSuggestionsEnabled")}}
     }
     private var correctionDirty=Set<String>()
-    @Published var correctionMemory=CorrectionMemory()
+    @Published var correctionMemory=CorrectionMemory(){didSet{correctionSuggestionCache=nil}}
+    private var correctionSuggestionCache:(text:String,rules:[CorrectionRule])?
+    func suggestionsForEditor(_ seg:LiveSegment)->[CorrectionRule]{
+        guard correctionSuggestionsEnabled,!excludedIDs.contains(seg.id) else{return []}
+        let text=segmentText(seg)
+        if let cache=correctionSuggestionCache,cache.text==text{return cache.rules}
+        let rules=correctionMemory.suggestions(text)
+        correctionSuggestionCache=(text,rules)
+        return rules
+    }
     @Published var correctionError=""
     private var correctionFile:URL{URL(fileURLWithPath:Self.root).appendingPathComponent("correction-memory-v1.json")}
     func loadCorrections(){
@@ -1055,7 +1097,9 @@ final class Studio: ObservableObject {
     }
     func applyCorrection(_ rule:CorrectionRule,to seg:LiveSegment){
         let text=segmentText(seg)
-        guard correctionSuggestionsEnabled,correctionMemory.suggestions(text).contains(where:{$0.id==rule.id}),let range=CorrectionMemory.range(rule.source,in:text) else{return}
+        guard editingID==seg.id,correctionSuggestionsEnabled,!excludedIDs.contains(seg.id),
+              let current=suggestionsForEditor(seg).first(where:{$0.id==rule.id}),
+              current==rule,let range=CorrectionMemory.applicableRanges(current,in:text).first else{return}
         var revised=text;revised.replaceSubrange(range,with:rule.replacement);edit(seg,revised)
     }
     func resumeAfterEditorClick(_ seg:LiveSegment){
@@ -3674,9 +3718,8 @@ struct StudioView:View {
     }
 
     var editorResumeToggle:some View{
-        Toggle(isOn:$s.autoResumeEditor){Text(t("ادامه با ۵ ثانیه عقب","Resume −5s")).font(uiFont(11,.medium))}
-            .toggleStyle(.checkbox).fixedSize().disabled(!s.pauseOnEditorClick)
-            .help(t("پس از کلیک بیرون متن، از حداکثر پنج ثانیه قبل در همین قطعه پخش کن.","After an outside click, replay up to five seconds within this segment."))
+        editorOption(t("ادامه از ۵ ثانیه قبل","Resume −5s"),icon:"gobackward.5",active:s.autoResumeEditor,enabled:s.pauseOnEditorClick,
+            help:t("پس از کلیک بیرون متن، از حداکثر پنج ثانیه قبل در همین قطعه پخش کن.","After an outside click, replay up to five seconds within this segment.")){s.autoResumeEditor.toggle()}
     }
     @ViewBuilder func wordTimingPanel(_ seg:LiveSegment)->some View{
         let words=seg.validWords
@@ -3702,25 +3745,55 @@ struct StudioView:View {
             Text(t("زمان کلمات برای این قطعه موجود نیست؛ زمان‌بندی قطعه حفظ شده است.","Word timing unavailable for this segment; segment timestamps are preserved.")).font(uiFont(10)).foregroundStyle(.secondary)
         }
     }
+    @State private var showAllEditorSuggestions=false
     @ViewBuilder func correctionSuggestions(_ seg:LiveSegment)->some View{
-        let suggestions=s.correctionSuggestionsEnabled ? s.correctionMemory.suggestions(s.segmentText(seg)):[]
-        if let feedback=s.correctionFeedback(seg){
-            Label(feedback,systemImage:"book.closed").font(uiFont(10)).foregroundStyle(.secondary)
-        }
-        if !suggestions.isEmpty{
-            VStack(alignment:.leading,spacing:5){
-                Text(t("پیشنهاد اصلاح از فرهنگ محلی","Local correction suggestions")).font(uiFont(10,.medium)).foregroundStyle(.secondary)
-                ForEach(suggestions){rule in
-                    HStack(spacing:6){
-                        Text(rule.source).font(uiFont(12)).lineLimit(2)
-                        Image(systemName:s.fa ? "arrow.left":"arrow.right").foregroundStyle(.secondary)
-                        Text(rule.replacement).font(uiFont(12,.medium)).foregroundStyle(.green).lineLimit(2)
-                        Spacer(minLength:4)
-                        Button(t("اعمال","Apply")){s.applyCorrection(rule,to:seg)}.buttonStyle(.bordered)
-                    }.padding(6).background(raised,in:RoundedRectangle(cornerRadius:7))
+        let suggestions=s.suggestionsForEditor(seg)
+        VStack(alignment:.leading,spacing:6){
+            HStack(spacing:6){
+                Image(systemName:"sparkles").foregroundStyle(accent)
+                Text(t("پیشنهاد جایگزینی","Replacement suggestions")).font(uiFont(11,.semibold))
+                if !suggestions.isEmpty{
+                    Text(localizedDigits(String(suggestions.count))).font(uiFont(10,.semibold))
+                        .padding(.horizontal,6).padding(.vertical,2).background(accent.opacity(0.13),in:Capsule()).foregroundStyle(accent)
+                }
+                Spacer(minLength:4)
+                Button{s.correctionSuggestionsEnabled.toggle()}label:{
+                    Image(systemName:s.correctionSuggestionsEnabled ? "checkmark.circle.fill":"circle")
+                        .foregroundStyle(s.correctionSuggestionsEnabled ? accent:Color.secondary)
+                }.buttonStyle(.plain).help(t("روشن یا خاموش کردن پیشنهادها","Toggle suggestions"))
+                .accessibilityLabel(t("پیشنهادهای فرهنگ اصلاحات","Dictionary suggestions"))
+                .accessibilityValue(s.correctionSuggestionsEnabled ? t("فعال","On"):t("غیرفعال","Off"))
+            }
+            if !s.correctionSuggestionsEnabled{
+                Text(t("پیشنهادها خاموش هستند.","Suggestions are off.")).font(uiFont(10)).foregroundStyle(.secondary)
+            }else if suggestions.isEmpty{
+                Text(s.correctionMemory.rules.isEmpty ? t("فرهنگ اصلاحات خالی است؛ پس از ذخیره ویرایش‌ها از آن‌ها یاد می‌گیرد.","Dictionary is empty; it learns from saved edits."):t("در این قطعه جایگزین مطمئنی از فرهنگ پیدا نشد.","No matching, unambiguous dictionary replacement in this segment."))
+                    .font(uiFont(10)).foregroundStyle(.secondary)
+            }else{
+                ForEach(Array(suggestions.prefix(showAllEditorSuggestions ? suggestions.count:3))){rule in
+                    let count=CorrectionMemory.applicableRanges(rule,in:s.segmentText(seg)).count
+                    HStack(spacing:7){
+                        Text(rule.source).font(uiFont(12)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                        Image(systemName:s.fa ? "arrow.left":"arrow.right").font(.system(size:10)).foregroundStyle(accent)
+                        Text(rule.replacement).font(uiFont(12,.semibold)).foregroundStyle(.green).fixedSize(horizontal:false,vertical:true)
+                        Spacer(minLength:2)
+                        if count>1{Text(localizedDigits(String(count))+t(" مورد"," matches")).font(uiFont(10)).foregroundStyle(.secondary)}
+                        Button(t("جایگزین کن","Replace")){s.applyCorrection(rule,to:seg)}
+                            .buttonStyle(.bordered).help(t("فقط اولین مورد باقی‌مانده را جایگزین می‌کند.","Replace only the first remaining occurrence."))
+                            .accessibilityIdentifier("apply-correction-"+rule.id.uuidString)
+                    }.padding(7).background(raised,in:RoundedRectangle(cornerRadius:7))
+                }
+                if suggestions.count>3{
+                    Button(showAllEditorSuggestions ? t("نمایش کمتر","Show less"):t("نمایش همه پیشنهادها","Show all suggestions")){showAllEditorSuggestions.toggle()}
+                        .buttonStyle(.plain).font(uiFont(11)).foregroundStyle(accent)
                 }
             }
-        }
+            if let feedback=s.correctionFeedback(seg){
+                Label(feedback,systemImage:"book.closed").font(uiFont(10)).foregroundStyle(.secondary)
+            }
+        }.padding(8).background(base,in:RoundedRectangle(cornerRadius:8))
+            .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
+            .onChange(of:seg.id){_,_ in showAllEditorSuggestions=false}
     }
     func editorPlaybackControls(_ seg:LiveSegment)->some View{
         HStack(spacing:5){
@@ -3729,35 +3802,29 @@ struct StudioView:View {
             editorIcon("arrow.clockwise",t("۳ ثانیه جلو در همین قطعه","Forward 3 seconds within segment"),seconds:true){s.skipSegment(seg,3)}
         }.environment(\.layoutDirection,.leftToRight).fixedSize()
     }
-    var editorPauseToggle:some View{
-        Button{s.pauseOnEditorClick.toggle()}label:{
-            HStack(spacing:5){
-                Image(systemName:"pause.circle").font(.system(size:13,weight:.semibold))
-                Text(s.pauseOnEditorClick ? t("مکث با کلیک","Pause on click"):t("مکث خودکار خاموش","Auto-pause off")).font(uiFont(11,.medium)).lineLimit(1)
-                Image(systemName:s.pauseOnEditorClick ? "checkmark.circle.fill":"circle").font(.system(size:12))
-            }.foregroundStyle(s.pauseOnEditorClick ? accent:Color.secondary)
+    func editorOption(_ title:String,icon:String,active:Bool,enabled:Bool=true,help:String,action:@escaping()->Void)->some View{
+        let highlighted=active && enabled
+        return Button(action:action){
+            HStack(spacing:6){
+                Image(systemName:icon).font(.system(size:13,weight:.semibold))
+                Text(title).font(uiFont(11,.medium)).lineLimit(1)
+                Image(systemName:highlighted ? "checkmark.circle.fill":"circle").font(.system(size:12))
+            }.foregroundStyle(highlighted ? accent:Color.secondary)
                 .padding(.horizontal,9).frame(height:34)
-                .background(s.pauseOnEditorClick ? accent.opacity(0.12):raised,in:RoundedRectangle(cornerRadius:8))
-                .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(s.pauseOnEditorClick ? accent.opacity(0.35):outline))
+                .background(highlighted ? accent.opacity(0.12):raised,in:RoundedRectangle(cornerRadius:8))
+                .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(highlighted ? accent.opacity(0.35):outline))
                 .contentShape(Rectangle())
-        }.buttonStyle(.plain).fixedSize().accessibilityLabel(t("مکث صدا با کلیک در متن","Pause audio when clicking text"))
-            .accessibilityValue(s.pauseOnEditorClick ? t("فعال","On"):t("غیرفعال","Off"))
-            .help(t("با کلیک در متن، صدا مکث می‌کند؛ با دکمه پخش از همان نقطه ادامه می‌یابد.","Click text to pause; press play to resume from the paused position."))
+        }.buttonStyle(.plain).fixedSize().disabled(!enabled).opacity(enabled ? 1:0.55)
+            .accessibilityLabel(title).accessibilityValue(!enabled ? t("در دسترس نیست","Unavailable"):active ? t("فعال","On"):t("غیرفعال","Off"))
+            .help(help)
+    }
+    var editorPauseToggle:some View{
+        editorOption(t("مکث با کلیک","Pause on click"),icon:"pause.circle",active:s.pauseOnEditorClick,
+            help:t("با کلیک در متن، صدا مکث می‌کند؛ با دکمه پخش از همان نقطه ادامه می‌یابد.","Click text to pause; press play to resume from the paused position.")){s.pauseOnEditorClick.toggle()}
     }
     var editorLoopToggle:some View{
-        Button{s.loopWhileEditing.toggle()}label:{
-            HStack(spacing:6){
-                Image(systemName:"repeat").font(.system(size:13,weight:.semibold))
-                Text(s.loopWhileEditing ? t("تکرار تا پایان ویرایش","Loop while editing"):t("تکرار خاموش","Loop off")).font(uiFont(11,.medium)).lineLimit(1)
-                Image(systemName:s.loopWhileEditing ? "checkmark.circle.fill":"circle").font(.system(size:12))
-            }.foregroundStyle(s.loopWhileEditing ? accent:Color.secondary)
-                .padding(.horizontal,9).frame(height:34)
-                .background(s.loopWhileEditing ? accent.opacity(0.12):raised,in:RoundedRectangle(cornerRadius:8))
-                .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(s.loopWhileEditing ? accent.opacity(0.35):outline))
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).fixedSize().accessibilityLabel(t("تکرار تا پایان ویرایش","Loop while editing"))
-            .accessibilityValue(s.loopWhileEditing ? t("فعال","On"):t("غیرفعال","Off"))
-            .help(t("روشن یا خاموش کردن تکرار همین قطعه","Toggle repetition of this segment"))
+        editorOption(t("تکرار تا پایان ویرایش","Loop while editing"),icon:"repeat",active:s.loopWhileEditing,
+            help:t("روشن یا خاموش کردن تکرار همین قطعه","Toggle repetition of this segment")){s.loopWhileEditing.toggle()}
     }
 
     var playerBar:some View{
@@ -5270,7 +5337,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
         studio.changeVolume(0);studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[i+1]))
         let a=LiveSegment(id:"learn-a",start:0.2,end:1.9,text:"گیت منتقی و مدار",language:"fa")
-        let b=LiveSegment(id:"learn-b",start:2,end:10,text:"گیت منتقی در مدار بررسی می‌شود.",language:"fa",words:[TimedWord(text:"گیت",start:2,end:3),TimedWord(text:"منتقی",start:3,end:4),TimedWord(text:"در",start:4,end:5),TimedWord(text:"مدار",start:5,end:6)])
+        let b=LiveSegment(id:"learn-b",start:2,end:10,text:"گیت منتقي در مدار بررسی می‌شود؛ منتقی.",language:"fa",words:[TimedWord(text:"گیت",start:2,end:3),TimedWord(text:"منتقی",start:3,end:4),TimedWord(text:"در",start:4,end:5),TimedWord(text:"مدار",start:5,end:6)])
         func wait(_ attempts:Int){
             guard self.studio.duration>10 else{if attempts>0{DispatchQueue.main.asyncAfter(deadline:.now()+0.3){wait(attempts-1)}}else{report("FAIL media duration")};return}
             self.studio.fa=true;self.studio.jobLanguage="fa";self.studio.completed=[a,b];self.studio.processed=10
@@ -5314,7 +5381,9 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
                                     self.capture(folder.appendingPathComponent("smart-editor-fa.png"))
                                     guard let rule=self.studio.correctionMemory.suggestions(b.text).first else{report("FAIL suggestion");return}
                                     self.studio.applyCorrection(rule,to:b)
-                                    guard self.studio.segmentText(b)=="گیت منطقی در مدار بررسی می‌شود.",self.studio.completed[1].text==b.text,self.studio.completed[1].words==b.words else{report("FAIL applied edit/raw times");return}
+                                    guard self.studio.segmentText(b)=="گیت منطقی در مدار بررسی می‌شود؛ منتقی.",self.studio.suggestionsForEditor(b).count==1 else{report("FAIL first occurrence");return}
+                                    self.studio.applyCorrection(rule,to:b)
+                                    guard self.studio.segmentText(b)=="گیت منطقی در مدار بررسی می‌شود؛ منطقی.",self.studio.suggestionsForEditor(b).isEmpty,self.studio.completed[1].text==b.text,self.studio.completed[1].words==b.words else{report("FAIL applied edit/raw times");return}
                                     guard self.studio.saveProject() else{report("FAIL save");return}
                                     self.studio.page = .dictionary
                                     DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
@@ -6082,6 +6151,28 @@ if CommandLine.arguments.contains("--test-dictionary-grid"){
     precondition(StudioView.dictionaryColumns(1604)==4)
     print("PASS dictionary grid: 1–4 columns at responsive breakpoints");exit(0)
 }
+if CommandLine.arguments.contains("--test-correction-suggestions"){
+    var m=CorrectionMemory()
+    m.learn("گیت منتقی","گیت منطقی",evidence:"one")
+    let text="گيت  منتقي، گیت منتقی و نامنتقی"
+    guard let rule=m.suggestions(text).first else{fatalError("Missing normalized suggestion")}
+    var edited=text
+    let matches=CorrectionMemory.applicableRanges(rule,in:edited)
+    precondition(matches.count==2)
+    edited.replaceSubrange(matches[0],with:rule.replacement)
+    precondition(edited=="گیت منطقی، گیت منتقی و نامنتقی")
+    edited.replaceSubrange(CorrectionMemory.applicableRanges(rule,in:edited)[0],with:rule.replacement)
+    precondition(m.suggestions(edited).isEmpty)
+    m.learn("گيت منتقي","گیت منطق",evidence:"two")
+    precondition(m.suggestions(text).isEmpty)
+    m.rules[1].enabled=false
+    precondition(m.suggestions(text).count==1)
+    m.learn("وريلگ","Verilog",evidence:"three")
+    precondition(m.suggestions("وریلگ").count==1)
+    m.learn("verilog","Verilog",evidence:"four")
+    precondition(m.suggestions("Verilog").isEmpty && m.suggestions("verilog").count==1)
+    print("PASS normalized Persian matching, multiple occurrences, whole-word boundaries, conflict suppression, disabled rules and no-op prevention");exit(0)
+}
 if CommandLine.arguments.contains("--test-correction-learning"){
     let old="گیت منتقی و سیسم دودویی",edited="گیت منطقی و سیستم دودویی"
     let changes=CorrectionMemory.changes(old,edited)
@@ -6111,7 +6202,7 @@ if CommandLine.arguments.contains("--test-correction-memory"){
     m.learn(c.0,c.1,evidence:"one");m.learn(c.0,c.1,evidence:"one")
     precondition(m.rules.count==1 && m.rules[0].evidence.count==1)
     precondition(m.suggestions("گیت منتقی است").count==1 && m.suggestions("نامنتقی").isEmpty)
-    precondition(m.suggestions("منتقی منتقی").isEmpty)
+    precondition(m.suggestions("منتقی منتقی").count==1)
     m.learn("منتقی","منطق",evidence:"two");precondition(m.suggestions("گیت منتقی").isEmpty)
     m.rules[1].enabled=false;precondition(m.suggestions("گیت منتقی").count==1)
     let data=try! JSONEncoder().encode(m);precondition(try! JSONDecoder().decode(CorrectionMemory.self,from:data).rules==m.rules)

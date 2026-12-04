@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.9.2 — Editor controls and replacement suggestions
+
+- Unify pause, resume with five-second rewind, and loop controls using the same button style. Resume is unavailable when click-to-pause is off.
+- Show a dedicated suggestion panel with match counts and explicit one-occurrence replacement, including repeated phrases and Persian/Arabic character and whitespace variants. Conflicting rules remain suppressed; no automatic changes.
+
 ## 2.9.1 — Compact correction dictionary
 
 - Replace full-width phrase rows with a responsive one-to-four-column card grid. Keep original and replacement readable, with compact enable/edit/delete controls and source/evidence status.
