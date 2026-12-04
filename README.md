@@ -2,6 +2,8 @@
 
 **Open-source, private transcription studio for Apple Silicon macOS.** Developed at [imoein.com](https://imoein.com).
 
+[Development roadmap](ROADMAP.md) · [Track planned work](https://github.com/iMoein/whisper-local/issues)
+
 [فارسی](README.fa.md) · [Website](https://whisper.imoein.com) · [Releases](https://github.com/iMoein/whisper-local/releases) · [Issues](https://github.com/iMoein/whisper-local/issues)
 
 Whisper Local converts audio and video speech to timestamped text on your Mac without a cloud transcription service. It has a bilingual, native SwiftUI interface with Persian RTL and English LTR layouts, and uses the Metal-accelerated whisper.cpp engine.
