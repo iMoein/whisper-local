@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.10.0 — Project workspace and scalable correction library
+
+- Paginate correction cards (24 per page), with search and filtering across the entire library.
+- Wider, redesigned sidebar with persistent project search and compact review metrics across pages.
+- Playback keyboard controls: Option+Space and Option+Left/Right inside the editor; plain keys on workspace focus.
+- Welcome workspace with recent saved projects, bounded local discovery in output folders, and media/project import actions. No automatic opening or changes to existing projects.
+
 ## 2.9.4 — In-editor player and focused sidebar
 
 - Move undo and redo next to the editor header. Add a shared-player segment scrubber with elapsed/total time and configurable 0–30 second outside-click rewind (default 5), persisted locally.

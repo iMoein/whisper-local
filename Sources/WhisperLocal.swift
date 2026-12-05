@@ -162,6 +162,68 @@ struct TranscriptProject: Codable {
     var enhancement:AudioEnhancement?=nil
     var enhancementSeconds:Double?=nil
 }
+// A small local index of project paths, never a copy of the transcript.
+struct RecentProject:Codable,Identifiable,Equatable{
+    let path:String
+    var date:Date
+    var finished:Bool?
+    var duration:Double?
+    var id:String{path}
+    var title:String{String(URL(fileURLWithPath:path).lastPathComponent.dropLast(".whisper.json".count))}
+    static let limit=100
+    static func canonical(_ url:URL)->String{url.standardizedFileURL.resolvingSymlinksInPath().path}
+    static func merged(_ items:[RecentProject])->[RecentProject]{
+        var unique:[String:RecentProject]=[:]
+        for item in items where item.path.hasSuffix(".whisper.json"){
+            if let old=unique[item.path]{
+                var next=item.date>=old.date ? item:old
+                let other=item.date>=old.date ? old:item
+                if next.finished==nil{next.finished=other.finished}
+                if next.duration==nil{next.duration=other.duration}
+                unique[item.path]=next
+            }else{unique[item.path]=item}
+        }
+        return Array(unique.values.sorted{$0.date==$1.date ? $0.path<$1.path:$0.date>$1.date}.prefix(limit))
+    }
+    static func discover(_ roots:[URL])->[RecentProject]{
+        let fm=FileManager.default
+        let keys:[URLResourceKey]=[.isRegularFileKey,.isDirectoryKey,.contentModificationDateKey,.isSymbolicLinkKey]
+        var result:[RecentProject]=[],visited=Set<String>()
+        var budget=5000
+        for root in roots{
+            let path=canonical(root)
+            guard visited.insert(path).inserted,path != "/",path != NSHomeDirectory(),
+                  let it=fm.enumerator(at:URL(fileURLWithPath:path,isDirectory:true),includingPropertiesForKeys:keys,options:[.skipsHiddenFiles,.skipsPackageDescendants]) else{continue}
+            while budget>0,let url=it.nextObject() as? URL{
+                budget-=1
+                guard let info=try? url.resourceValues(forKeys:Set(keys)) else{continue}
+                if info.isSymbolicLink==true{it.skipDescendants();continue}
+                if info.isDirectory==true{if it.level>=3{it.skipDescendants()};continue}
+                guard info.isRegularFile==true,url.lastPathComponent.hasSuffix(".whisper.json") else{continue}
+                result.append(RecentProject(path:canonical(url),date:info.contentModificationDate ?? .distantPast))
+            }
+        }
+        return merged(result)
+    }
+}
+enum CorrectionPage{
+    static let size=24
+    static func count(_ total:Int)->Int{max(1,(max(0,total)+size-1)/size)}
+    static func slice<T>(_ rows:[T],_ index:Int)->[T]{
+        let page=max(0,min(index,count(rows.count)-1))
+        return Array(rows.dropFirst(page*size).prefix(size))
+    }
+}
+enum PlaybackShortcut{
+    enum Action{case toggle,back,forward}
+    static func action(key:UInt16,flags:NSEvent.ModifierFlags,textEditing:Bool)->Action?{
+        let mods=flags.intersection([.command,.control,.option,.shift])
+        // Option+Space / Option+arrows are explicit transport shortcuts in
+        // text editors. Preserve normal typing and cursor navigation.
+        guard mods == .option || (mods.isEmpty && !textEditing) else{return nil}
+        switch key{case 49:return .toggle;case 123:return .back;case 124:return .forward;default:return nil}
+    }
+}
 enum ProjectValidationError:Error {
     case extensionMismatch,unsupportedSchema,invalidTimeline,duplicateIDs,invalidSegment(Int),invalidCheckpoint,invalidEnhancement
 }
@@ -536,7 +598,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.9.4"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.10.0"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -868,6 +930,47 @@ final class Studio: ObservableObject {
     private var playbackSegment:LiveSegment?
     private var segmentSeeking=false
     var projectURL:URL?{projectLocation ?? stem.map{URL(fileURLWithPath:$0.path+".whisper.json")}}
+    @Published private(set) var recentProjects:[RecentProject]=[]
+    @Published private(set) var recentScanning=false
+    private var recentScanGeneration=0
+    private var recentStore:URL{URL(fileURLWithPath:Self.root).appendingPathComponent("recent-projects-v1.json")}
+    func persistRecentProjects(){
+        guard !captureMode else{return}
+        if let data=try? JSONEncoder().encode(recentProjects){
+            do{try data.write(to:recentStore,options:.atomic);try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:recentStore.path)}catch{}
+        }
+    }
+    func rememberProject(_ url:URL,finished:Bool,duration:Double){
+        let path=RecentProject.canonical(url),now=Date()
+        if let old=recentProjects.first,old.path==path,old.finished==finished,old.duration==duration,now.timeIntervalSince(old.date)<30{return}
+        // Replace rather than merge: reopening an unfinished project must
+        // retain its actual status, even if a stale index entry exists.
+        recentProjects=RecentProject.merged([RecentProject(path:path,date:now,finished:finished,duration:duration)]+recentProjects.filter{$0.path != path})
+        persistRecentProjects()
+    }
+    func refreshRecentProjects(){
+        guard !captureMode else{return}
+        recentScanGeneration+=1;let generation=recentScanGeneration
+        let roots=[destination,FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent(Self.storageName,isDirectory:true)]
+        recentScanning=true
+        DispatchQueue.global(qos:.utility).async{[weak self] in
+            let found=RecentProject.discover(roots)
+            DispatchQueue.main.async{
+                guard let self=self,self.recentScanGeneration==generation else{return}
+                self.recentProjects=RecentProject.merged(self.recentProjects+found)
+                self.recentScanning=false;self.persistRecentProjects()
+            }
+        }
+    }
+    func loadRecentProjects(){
+        guard !captureMode else{return}
+        if let data=try? Data(contentsOf:recentStore),let saved=try? JSONDecoder().decode([RecentProject].self,from:data){recentProjects=RecentProject.merged(saved)}
+        refreshRecentProjects()
+    }
+    func openRecentProject(_ entry:RecentProject){
+        guard !busy,!autoStarting,!dialogOpen else{return}
+        if !loadProject(URL(fileURLWithPath:entry.path)){showActionError(saveStatus)}
+    }
     func sameFile(_ a:URL,_ b:URL)->Bool{
         let x=a.standardizedFileURL.resolvingSymlinksInPath(),y=b.standardizedFileURL.resolvingSymlinksInPath()
         if x==y{return true}
@@ -979,6 +1082,7 @@ final class Studio: ObservableObject {
             projectSaveState = .saved;lastSavedAt=Date();projectSaveError="";notices.removeAll{$0.source == .save && $0.kind == .error}
             if manual{clearNotice(.action);notify(.success,.save,tr("پروژه ذخیره شد","Project saved"),url.lastPathComponent)}
             learnSavedCorrections()
+            rememberProject(url,finished:project.finished==true,duration:duration)
             return true
         }catch{
             saveFailed=true;projectSaveError=error.localizedDescription
@@ -1049,6 +1153,7 @@ final class Studio: ObservableObject {
             progress=sourceLength>0 ? min(100,processed/sourceLength*100):0
             state = project.finished==true ? .done:.stopped; if state == .done{progress=100};saveFailed=false;saveStatus=tr("پروژه برای ویرایش باز شد","Project reopened for editing");projectSaveState = .saved;lastSavedAt=nil
             if correctionLearning{correctionDirty.formUnion(edits.keys);learnSavedCorrections()}
+            rememberProject(url,finished:project.finished==true,duration:duration)
             clearNotice(.action);notify(.success,.action,tr("پروژه باز شد","Project opened"),url.lastPathComponent);return true
         }catch{
             saveFailed=true
@@ -1366,6 +1471,17 @@ final class Studio: ObservableObject {
         player.seek(to:CMTime(seconds:time,preferredTimescale:600),toleranceBefore:.zero,toleranceAfter:.zero)
         playbackTime=time
     }
+    func handlePlaybackShortcut(_ event:NSEvent,textEditing:Bool)->Bool{
+        guard audio != nil,(page ?? .transcript) == .transcript,!dialogOpen,!previewOpen,!previewActive,
+              let action=PlaybackShortcut.action(key:event.keyCode,flags:event.modifierFlags,textEditing:textEditing) else{return false}
+        cancelEditorAutoResume()
+        if let seg=completed.first(where:{$0.id==editingID}){
+            switch action{case .toggle:playSegment(seg);case .back:skipSegment(seg,-3);case .forward:skipSegment(seg,3)}
+        }else{
+            switch action{case .toggle:togglePlayback();case .back:seek(playbackTime-3);case .forward:seek(playbackTime+3)}
+        }
+        return true
+    }
     func togglePlayback(){
         editorPausedID=nil
         guard audio != nil else{return}
@@ -1442,6 +1558,7 @@ final class Studio: ObservableObject {
         modelDirectory=URL(fileURLWithPath:ModelPaths.canonical(modelDirectory.path),isDirectory:true)
         modelDirectories=ModelPaths.unique([modelDirectory.path]+modelDirectories)
         loadCorrections()
+        loadRecentProjects()
         refresh()
         timer=Timer.publish(every:1.5,on:.main,in:.common).autoconnect().sink{[weak self] _ in self?.refresh()}
     }
@@ -1620,7 +1737,7 @@ final class Studio: ObservableObject {
     func pickDestination(){
         guard !busy,!autoStarting else{return}
         let panel=NSOpenPanel();panel.canChooseFiles=false;panel.canChooseDirectories=true;panel.canCreateDirectories=true;panel.directoryURL=destination
-        choosePanel(panel){[weak self] url in self?.destination=url;if self?.captureMode==false{UserDefaults.standard.set(url.path,forKey:"outputDirectory")}}
+        choosePanel(panel){[weak self] url in self?.destination=url;if self?.captureMode==false{UserDefaults.standard.set(url.path,forKey:"outputDirectory");self?.refreshRecentProjects()}}
     }
     func openFolder(){do{try FileManager.default.createDirectory(at:destination,withIntermediateDirectories:true);NSWorkspace.shared.open(destination)}catch{fail(error.localizedDescription)}}
     func openResult(_ ext:String){
@@ -2058,7 +2175,7 @@ struct WorkspaceWidths {
         let available=max(0,total-handles)
         let centerFloor=min(340,available)
         let inspectorFloor=showInspector ? min(250,max(0,available-centerFloor)):0
-        sidebar=showSidebar ? max(0,min(max(160,min(260,sidebarWanted)),available-centerFloor-inspectorFloor)):0
+        sidebar=showSidebar ? max(0,min(max(160,min(340,sidebarWanted)),available-centerFloor-inspectorFloor)):0
         inspector=showInspector ? max(0,min(max(250,min(370,inspectorWanted)),available-sidebar-centerFloor)):0
         detail=max(0,total-sidebar-(showSidebar ? Self.divider:0))
         transcript=max(0,detail-inspector-(showInspector ? Self.divider:0))
@@ -2868,32 +2985,31 @@ struct StudioView:View {
     }
     @State private var followLive=true
     private let pageInset:CGFloat=18
-    @State private var sidebarWanted:CGFloat=188
+    @State private var sidebarWanted:CGFloat=252
     @State private var inspectorWanted:CGFloat=330
     @State private var sidebarDrag:CGFloat?
     @State private var inspectorDrag:CGFloat?
 
     var body:some View {
         GeometryReader{geo in
-            let showInspector=s.inspectorVisible && (s.page ?? .transcript) == .transcript
-            let w=WorkspaceWidths(total:geo.size.width,showSidebar:true,showInspector:showInspector,sidebarWanted:sidebarWanted,inspectorWanted:inspectorWanted)
+            let showInspector=s.inspectorVisible && (s.audio != nil || s.segmentCount>0 || s.busy) && (s.page ?? .transcript) == .transcript
+            let compactSidebar=geo.size.height<760
+            let w=WorkspaceWidths(total:geo.size.width,showSidebar:true,showInspector:showInspector,sidebarWanted:geo.size.width<1000 ? min(sidebarWanted,218):sidebarWanted,inspectorWanted:inspectorWanted)
             HStack(spacing:0){
                 Group{
                     VStack(alignment:.leading,spacing:10){
-                        sidebarRow(.transcript,t("استودیوی رونویسی","Studio"),"waveform")
-                        sidebarRow(.models,t("مدل‌ها","Models"),"square.3.layers.3d")
-                        sidebarRow(.dictionary,t("فرهنگ اصلاحات","Corrections"),"book.closed")
-                        sidebarRow(.settings,t("تنظیمات","Settings"),"gearshape")
-                        sidebarRow(.about,t("درباره","About"),"info.circle")
-                        if (s.page ?? .transcript) == .transcript && s.segmentCount>0{
-                            ScrollView{
-                                VStack(alignment:.leading,spacing:9){
-                                    sidebarSearch
-                                    if !s.completed.isEmpty && (!s.reviewToolsVisible || !(reviewProgressOverride ?? (w.transcript>=650))){sidebarReviewProgress}
-                                }.padding(.vertical,2)
-                            }.scrollIndicators(.automatic).frame(maxHeight:.infinity)
-                        }
-                        Spacer(minLength:0)
+                        ScrollView{
+                            VStack(alignment:.leading,spacing:7){
+                                sidebarRow(.transcript,t("استودیوی رونویسی","Studio"),"waveform",compact:compactSidebar)
+                                sidebarRow(.models,t("مدل‌ها","Models"),"square.3.layers.3d",compact:compactSidebar)
+                                sidebarRow(.dictionary,t("فرهنگ اصلاحات","Corrections"),"book.closed",compact:compactSidebar)
+                                sidebarRow(.settings,t("تنظیمات","Settings"),"gearshape",compact:compactSidebar)
+                                sidebarRow(.about,t("درباره","About"),"info.circle",compact:compactSidebar)
+                                Divider().padding(.vertical,4)
+                                sidebarSearch
+                                if !s.completed.isEmpty{sidebarReviewProgress(compact:compactSidebar)}
+                            }.frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,2)
+                        }.scrollIndicators(.automatic).frame(maxHeight:.infinity)
                         if let release=s.updateRelease{
                             Button{s.page = .settings}label:{
                                 HStack(spacing:7){
@@ -2906,8 +3022,8 @@ struct StudioView:View {
                                 }.padding(10).frame(maxWidth:.infinity,alignment:.leading).background(raised,in:RoundedRectangle(cornerRadius:10)).contentShape(Rectangle())
                             }.buttonStyle(.plain)
                         }
-                        monitorWidget
-                    }.padding(12).frame(width:w.sidebar,height:geo.size.height)
+                        if compactSidebar{compactMonitorWidget}else{monitorWidget}
+                    }.padding(10).frame(width:w.sidebar,height:geo.size.height)
                         .background(surface).clipped()
                     resizeDivider(isSidebar:true,actual:w.sidebar)
                 }
@@ -3007,7 +3123,7 @@ struct StudioView:View {
                     let direction:CGFloat=s.fa ? -1:1
                     if isSidebar{
                         if sidebarDrag==nil{sidebarDrag=actual}
-                        sidebarWanted=max(160,min(260,(sidebarDrag ?? actual)+direction*value.translation.width))
+                        sidebarWanted=max(160,min(340,(sidebarDrag ?? actual)+direction*value.translation.width))
                     }else{
                         if inspectorDrag==nil{inspectorDrag=actual}
                         inspectorWanted=max(250,min(370,(inspectorDrag ?? actual)-direction*value.translation.width))
@@ -3017,19 +3133,19 @@ struct StudioView:View {
             .accessibilityLabel(isSidebar ? t("تغییر عرض سایدبار","Resize sidebar"):t("تغییر عرض تنظیمات","Resize inspector"))
             .accessibilityAdjustableAction{direction in
                 let delta:CGFloat=direction == .increment ? 12:-12
-                if isSidebar{sidebarWanted=max(160,min(260,actual+delta))}
+                if isSidebar{sidebarWanted=max(160,min(340,actual+delta))}
                 else{inspectorWanted=max(250,min(370,actual+delta))}
             }
     }
 
-    func sidebarRow(_ page:WorkspacePage,_ title:String,_ icon:String)->some View{
+    func sidebarRow(_ page:WorkspacePage,_ title:String,_ icon:String,compact:Bool=false)->some View{
         Button{s.page=page}label:{
             HStack(spacing:10){
                 Image(systemName:icon).font(.system(size:16,weight:.medium)).frame(width:20)
                 Text(title).font(uiFont(13,.medium)).lineLimit(1).minimumScaleFactor(0.8)
                 Spacer(minLength:0)
             }.foregroundStyle(s.page==page ? Color.white:Color.primary)
-                .padding(.horizontal,11).padding(.vertical,12).contentShape(Rectangle())
+                .padding(.horizontal,11).frame(height:compact ? 32:39).contentShape(Rectangle())
                 .background{if s.page==page{RoundedRectangle(cornerRadius:10).fill(actionColor)}}
         }.buttonStyle(.plain).accessibilityAddTraits(s.page==page ? .isSelected:[])
     }
@@ -3071,18 +3187,17 @@ struct StudioView:View {
                     workspaceHeaderButton(t("نمایش تنظیمات پردازش","Toggle inspector"),s.fa ? "sidebar.left":"sidebar.right"){s.inspectorVisible.toggle()}
                 }
                 if s.workspaceVisibility.showMainAction{primaryAction}
-                if s.workspaceVisibility.showProcessingCard{
+                if s.workspaceVisibility.showProcessingCard && (s.audio != nil || s.segmentCount>0 || s.busy){
                     if height<740 || w.transcript<500{compactTimeline}
                     else{timeline(w.transcript)}
                 }
                 transcriptArea(w.transcript)
                     .layoutPriority(1)
-                VStack(spacing:6){
-                    if s.audio != nil || s.segmentCount>0{playbackCaption(w.transcript)}
-                    playerBar
-                }.fixedSize(horizontal:false,vertical:true)
+                if s.audio != nil || s.segmentCount>0{
+                    VStack(spacing:6){playbackCaption(w.transcript);playerBar}.fixedSize(horizontal:false,vertical:true)
+                }
             }.padding(w.transcript<460 ? 10:18).frame(width:w.transcript,height:height,alignment:.top).clipped()
-            if s.inspectorVisible{
+            if w.inspector>0{
                 resizeDivider(isSidebar:false,actual:w.inspector)
                 inspector.frame(width:w.inspector).frame(maxHeight:.infinity).clipped()
             }
@@ -3348,7 +3463,7 @@ struct StudioView:View {
     func reviewClock(_ seconds:Double)->String{localizedDigits(Studio.clock(seconds))}
     func reviewNavigate(_ seg:LiveSegment?,seekToStart:Bool=true){
         guard let seg=seg,s.navigateReview(seg,seekToStart:seekToStart) else{return}
-        followLive=false;followPlayback=false;jumpID=seg.id;jumpToken=UUID()
+        s.page = .transcript;followLive=false;followPlayback=false;jumpID=seg.id;jumpToken=UUID()
     }
     func reviewMetric(_ label:String,_ seconds:Double,_ color:Color)->some View{
         VStack(alignment:.leading,spacing:2){
@@ -3470,52 +3585,95 @@ struct StudioView:View {
             .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(outline))
     }
     var sidebarSearch:some View{
-        VStack(alignment:.leading,spacing:7){
-            Label(t("جستجو در متن","Search transcript"),systemImage:"magnifyingglass").font(uiFont(11,.semibold)).foregroundStyle(accent)
-            HStack(spacing:4){
-                TranscriptSearchInput(value:$s.reviewQuery,rtl:s.fa,placeholder:t("جستجو…","Search…")).frame(maxWidth:.infinity).frame(height:24)
-                if !search.isEmpty{Button{search=""}label:{Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)}.buttonStyle(.plain).help(t("پاک کردن جستجو","Clear search"))}
-            }.padding(.horizontal,7).frame(height:32).background(base,in:RoundedRectangle(cornerRadius:7))
-                .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(outline))
-            if !search.isEmpty || reviewFilter != .all{
-                Text(localizedDigits(String(matchingSegments.count))+t(" نتیجه"," results")).font(uiFont(10,.medium)).foregroundStyle(.secondary)
-                Button{if s.editingID != nil && !s.finishEditing(){return};reviewFilter = .all;search=""}label:{
-                    Label(t("پاک کردن فیلترها","Clear filters"),systemImage:"xmark.circle").font(uiFont(10,.medium)).foregroundStyle(accent)
-                }.buttonStyle(.plain)
+        VStack(alignment:.leading,spacing:9){
+            HStack(spacing:5){
+                Text(t("جستجو در متن","Search transcript")).font(uiFont(12,.semibold)).lineLimit(1)
+                Spacer(minLength:0)
+                if !search.isEmpty{Text(localizedDigits(String(matchingSegments.count))).font(uiFont(11,.semibold)).foregroundStyle(accent)}
             }
-            Button{followPlayback.toggle()}label:{
-                Label(t("دنبال کردن پخش","Follow playback"),systemImage:followPlayback ? "link.circle.fill":"link.circle")
-                    .font(uiFont(10,.medium)).foregroundStyle(followPlayback ? accent:Color.secondary)
-                    .frame(maxWidth:.infinity,alignment:.leading).padding(6).background(base,in:RoundedRectangle(cornerRadius:6))
-            }.buttonStyle(.plain).accessibilityAddTraits(followPlayback ? .isSelected:[])
-        }.padding(9).background(raised,in:RoundedRectangle(cornerRadius:10))
-            .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(outline))
+            HStack(spacing:6){
+                Image(systemName:"magnifyingglass").font(.system(size:12)).foregroundStyle(.secondary)
+                TranscriptSearchInput(value:$s.reviewQuery,rtl:s.fa,placeholder:t("عبارت مورد نظر…","Find a phrase…")).frame(maxWidth:.infinity).frame(height:25)
+                if !search.isEmpty{Button{search=""}label:{Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)}.buttonStyle(.plain).help(t("پاک کردن جستجو","Clear search"))}
+            }.padding(.horizontal,9).frame(height:38).background(base,in:RoundedRectangle(cornerRadius:9))
+                .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(search.isEmpty ? outline:accent.opacity(0.7)))
+                .disabled(s.segmentCount==0)
+            if !search.isEmpty || reviewFilter != .all{
+                HStack(spacing:5){
+                    Button{s.page = .transcript}label:{
+                        Label(t("نتایج","Results"),systemImage:"arrow.up.left").font(uiFont(11,.medium)).frame(maxWidth:.infinity)
+                    }.buttonStyle(.plain).foregroundStyle(accent)
+                    Button{if s.editingID != nil && !s.finishEditing(){return};reviewFilter = .all;search=""}label:{
+                        Image(systemName:"xmark.circle").font(.system(size:14)).frame(width:28,height:26)
+                    }.buttonStyle(.plain).help(t("پاک کردن فیلترها","Clear filters"))
+                }
+            }
+            HStack(spacing:4){
+                Image(systemName:"link.circle").foregroundStyle(followPlayback ? accent:Color.secondary)
+                Text(t("دنبال کردن پخش","Follow playback")).font(uiFont(11,.medium)).lineLimit(1)
+                Spacer(minLength:0)
+                Toggle("",isOn:$followPlayback).labelsHidden().toggleStyle(.switch).controlSize(.mini)
+                    .accessibilityLabel(t("دنبال کردن پخش","Follow playback"))
+            }.padding(7).background(base,in:RoundedRectangle(cornerRadius:7))
+                .disabled(s.segmentCount==0)
+        }.padding(10).background(raised,in:RoundedRectangle(cornerRadius:12))
+            .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(outline))
             .accessibilityIdentifier("sidebar-transcript-search")
     }
-    var sidebarReviewProgress:some View{
+    func sidebarTimeMetric(_ title:String,_ seconds:Double,_ color:Color,_ icon:String)->some View{
+        HStack(spacing:5){
+            Image(systemName:icon).font(.system(size:11,weight:.medium)).foregroundStyle(color).frame(width:16)
+            Text(title).font(uiFont(10,.medium)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.75)
+            Spacer(minLength:3)
+            Text(reviewClock(seconds)).font(uiFont(12,.semibold).monospacedDigit()).foregroundStyle(color).environment(\.layoutDirection,.leftToRight)
+        }.padding(.horizontal,7).padding(.vertical,6).background(base,in:RoundedRectangle(cornerRadius:6))
+    }
+    func sidebarJump(_ title:String,_ symbol:String,_ target:LiveSegment?,seekToStart:Bool=true)->some View{
+        Button{reviewNavigate(target,seekToStart:seekToStart)}label:{
+            Image(systemName:symbol).font(.system(size:13,weight:.medium)).foregroundStyle(target==nil ? Color.secondary:accent)
+                .frame(maxWidth:.infinity).frame(height:32).background(base,in:RoundedRectangle(cornerRadius:7))
+                .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(outline)).contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(target==nil).help(title).accessibilityLabel(title)
+    }
+    func sidebarReviewProgress(compact:Bool)->some View{
         let timeline=s.reviewTimeline
         let current=s.completed.first(where:{$0.id==s.editingID})?.start ?? s.playbackTime
-        return VStack(alignment:.leading,spacing:7){
-            HStack(spacing:4){
-                Text(t("پیشرفت بازبینی","Review progress")).font(uiFont(10,.semibold)).lineLimit(1).minimumScaleFactor(0.75)
+        return VStack(alignment:.leading,spacing:compact ? 5:8){
+            HStack(spacing:5){
+                Image(systemName:"chart.bar.xaxis").foregroundStyle(accent)
+                Text(t("بازبینی پروژه","Project review")).font(uiFont(12,.semibold)).lineLimit(1).minimumScaleFactor(0.75)
                 Spacer(minLength:0)
-                Text(localizedDigits(String(Int(timeline.fraction*100)))+"%").font(uiFont(12,.semibold).monospacedDigit()).foregroundStyle(accent)
+                Text(localizedDigits(String(Int(timeline.fraction*100)))+"%").font(uiFont(22,.semibold).monospacedDigit()).foregroundStyle(timeline.fraction==1 ? Color.green:accent)
             }
-            ProgressView(value:timeline.fraction).tint(.green).accessibilityLabel(t("درصد بازبینی","Review percentage"))
+            GeometryReader{geo in
+                ZStack(alignment:.leading){
+                    Capsule().fill(base)
+                    Capsule().fill(Color.green).frame(width:geo.size.width*timeline.fraction)
+                }
+            }.frame(height:7).environment(\.layoutDirection,.leftToRight).accessibilityLabel(t("درصد بازبینی","Review percentage"))
             reviewTrack(timeline,current)
-            reviewMetric(t("بازبینی‌شده","Reviewed"),timeline.reviewedSeconds,.green)
-            reviewMetric(t("باقی از متن آماده","Remaining"),timeline.remainingSeconds,.primary)
-            reviewMetric(t("ویرایش‌شده","Edited"),timeline.editedSeconds,.orange)
-            HStack(spacing:4){
-                reviewJumpButton(t("اولین بخش بررسی‌نشده","First unreviewed segment"),"backward.end",timeline.firstPending)
-                reviewJumpButton(t("بخش بعدی بررسی‌نشده","Next unreviewed segment"),"forward.end",timeline.nextPending(after:current))
-                reviewJumpButton(t("موقعیت فعلی پخش","Current playback position"),"scope",timeline.target(at:s.playbackTime),seekToStart:false)
+            if compact{
+                HStack(spacing:6){
+                    reviewMetric(t("بازبینی","Reviewed"),timeline.reviewedSeconds,.green)
+                    reviewMetric(t("باقی","Left"),timeline.remainingSeconds,.primary)
+                }
+                sidebarTimeMetric(t("ویرایش‌شده","Edited"),timeline.editedSeconds,.orange,"pencil")
+            }else{
+                sidebarTimeMetric(t("بازبینی‌شده","Reviewed"),timeline.reviewedSeconds,.green,"checkmark.circle")
+                sidebarTimeMetric(t("باقی‌مانده","Remaining"),timeline.remainingSeconds,.primary,"clock")
+                sidebarTimeMetric(t("ویرایش‌شده","Edited"),timeline.editedSeconds,.orange,"pencil")
             }
-            Button{withAnimation(.easeInOut(duration:0.15)){s.reviewToolsVisible=true;reviewProgressOverride=true}}label:{
-                Label(t("نمایش جزئیات","Show details"),systemImage:"arrow.up.left.and.arrow.down.right").font(uiFont(10,.medium)).foregroundStyle(accent)
+            HStack(spacing:5){
+                sidebarJump(t("اولین بخش بررسی‌نشده","First unreviewed segment"),"backward.end",timeline.firstPending)
+                sidebarJump(t("بخش بعدی بررسی‌نشده","Next unreviewed segment"),"forward.end",timeline.nextPending(after:current))
+                sidebarJump(t("موقعیت فعلی پخش","Current playback position"),"scope",timeline.target(at:s.playbackTime),seekToStart:false)
+            }
+            Button{withAnimation(.easeInOut(duration:0.15)){s.page = .transcript;s.reviewToolsVisible=true;reviewProgressOverride=true}}label:{
+                HStack{Text(t("نمایش جزئیات","Show details")).font(uiFont(11,.medium));Spacer(minLength:0);Image(systemName:"arrow.up.left.and.arrow.down.right")}
+                    .foregroundStyle(accent).padding(7).background(base,in:RoundedRectangle(cornerRadius:7))
             }.buttonStyle(.plain)
-        }.padding(9).background(raised,in:RoundedRectangle(cornerRadius:10))
-            .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(outline))
+        }.padding(10).background(raised,in:RoundedRectangle(cornerRadius:12))
+            .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(outline))
             .accessibilityIdentifier("sidebar-review-progress")
     }
     func reviewToolsToggle(_ width:CGFloat)->some View{
@@ -3559,8 +3717,73 @@ struct StudioView:View {
             .background(surface,in:RoundedRectangle(cornerRadius:13))
             .overlay(RoundedRectangle(cornerRadius:13).strokeBorder(outline))
     }
+    @State private var showAllRecent=false
+    var welcomeWorkspace:some View{
+        ScrollView{
+            VStack(alignment:.leading,spacing:16){
+                HStack(spacing:12){
+                    Image(systemName:"waveform").font(.system(size:28,weight:.medium)).foregroundStyle(accent)
+                        .frame(width:56,height:56).background(accent.opacity(0.12),in:RoundedRectangle(cornerRadius:14))
+                    VStack(alignment:.leading,spacing:5){
+                        Text(t("شروع یک پروژه","Start a project")).font(uiFont(23,.semibold))
+                        Text(t("فایل جدید وارد کنید یا رونویسی قبلی را ادامه دهید.","Import new media or continue a saved transcript.")).font(uiFont(13)).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength:0)
+                }
+                ViewThatFits(in:.horizontal){
+                    HStack(spacing:10){welcomeAction(t("وارد کردن صدا یا ویدیو","Import audio or video"),"plus.circle",primary:true){s.pickAudio()};welcomeAction(t("باز کردن پروژه","Open project"),"folder",primary:false){s.openProject()}}
+                    VStack(spacing:8){welcomeAction(t("وارد کردن صدا یا ویدیو","Import audio or video"),"plus.circle",primary:true){s.pickAudio()};welcomeAction(t("باز کردن پروژه","Open project"),"folder",primary:false){s.openProject()}}
+                }
+                Panel{
+                    VStack(alignment:.leading,spacing:10){
+                        HStack{
+                            groupTitle(t("پروژه‌های اخیر","Recent projects"),"clock.arrow.circlepath")
+                            Spacer()
+                            Button{s.refreshRecentProjects()}label:{Image(systemName:"arrow.clockwise")}.buttonStyle(.plain).foregroundStyle(accent).help(t("بروزرسانی فهرست","Refresh projects"))
+                        }
+                        if s.recentScanning{ProgressView().controlSize(.small)}
+                        if s.recentProjects.isEmpty{
+                            Text(t("هنوز پروژه‌ای در فهرست نیست. یک پروژه ذخیره‌شده را باز کنید.","No recent projects yet. Open a saved project to add it.")).font(uiFont(12)).foregroundStyle(.secondary).padding(.vertical,16)
+                        }else{
+                            ForEach(Array(s.recentProjects.prefix(showAllRecent ? RecentProject.limit:8))){entry in
+                                Button{s.openRecentProject(entry)}label:{
+                                    HStack(spacing:10){
+                                        Image(systemName:"doc.text").font(.system(size:17)).foregroundStyle(accent).frame(width:34,height:34).background(accent.opacity(0.10),in:RoundedRectangle(cornerRadius:8))
+                                        VStack(alignment:.leading,spacing:4){
+                                            Text(entry.title).font(uiFont(13,.semibold)).lineLimit(1).truncationMode(.middle)
+                                            HStack(spacing:5){
+                                                Text(entry.finished==true ? t("تکمیل‌شده","Completed"):entry.finished==false ? t("ذخیره‌شده","Saved"):t("پروژه ذخیره‌شده","Saved project"))
+                                                if let duration=entry.duration{Text("· "+reviewClock(duration))}
+                                                Text("· "+entry.date.formatted(date:.abbreviated,time:.shortened))
+                                            }.font(uiFont(10)).foregroundStyle(.secondary).lineLimit(1)
+                                        }
+                                        Spacer(minLength:0)
+                                        Image(systemName:s.fa ? "chevron.left":"chevron.right").foregroundStyle(.secondary)
+                                    }.padding(9).frame(maxWidth:.infinity,alignment:.leading).background(raised,in:RoundedRectangle(cornerRadius:9)).contentShape(Rectangle())
+                                }.buttonStyle(.plain).help(entry.path)
+
+                            }
+                            if s.recentProjects.count>8{
+                                Button(showAllRecent ? t("نمایش کمتر","Show less"):t("نمایش پروژه‌های بیشتر","Show more projects")){showAllRecent.toggle()}.buttonStyle(.plain).foregroundStyle(accent)
+                            }
+                        }
+                    }
+                }
+            }.padding(10).frame(maxWidth:.infinity,alignment:.leading)
+        }
+    }
+    func welcomeAction(_ title:String,_ icon:String,primary:Bool,action:@escaping()->Void)->some View{
+        Button(action:action){
+            Label(title,systemImage:icon).font(uiFont(13,.semibold)).frame(maxWidth:.infinity).frame(height:48)
+                .foregroundStyle(primary ? Color.white:Color.primary).background(primary ? actionColor:raised,in:RoundedRectangle(cornerRadius:10))
+                .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(primary ? Color.clear:outline))
+        }.buttonStyle(.plain)
+    }
     func transcriptArea(_ width:CGFloat)->some View{
         VStack(spacing:7){
+            if s.audio==nil && s.segmentCount==0 && !s.busy && !s.autoStarting{
+                welcomeWorkspace
+            }else{
             transcriptToolbar(width)
             if s.segmentCount==0{
                 VStack(spacing:12){
@@ -3627,6 +3850,7 @@ struct StudioView:View {
                         if enabled && search.isEmpty && reviewFilter == .all && s.editingID==nil,let id=s.readingSegmentID{proxy.scrollTo(id,anchor:.center)}
                     }
                 }
+            }
             }
         }.frame(maxWidth:.infinity,maxHeight:.infinity)
         .onChange(of:s.editingID){_,_ in editorSuggestionsExpanded=false;showAllEditorSuggestions=false;editorScrubValue=nil}
@@ -4020,6 +4244,11 @@ struct StudioView:View {
                     .accessibilityValue(reviewClock(position))
                 Text(reviewClock(length)).font(uiFont(11,.medium)).monospacedDigit().foregroundStyle(.secondary)
             }.environment(\.layoutDirection,.leftToRight)
+            HStack(spacing:4){
+                Text(t("میانبر پخش","Playback keys")).font(uiFont(10)).foregroundStyle(.secondary)
+                Spacer(minLength:0)
+                Text("⌥ ←     ⌥ Space     ⌥ →").font(.system(size:10,weight:.medium,design:.monospaced)).foregroundStyle(.secondary).environment(\.layoutDirection,.leftToRight)
+            }
         }.padding(8).background(base,in:RoundedRectangle(cornerRadius:9))
             .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(outline))
             .disabled(s.audio==nil || length<=0).opacity(s.audio==nil ? 0.6:1)
@@ -4136,6 +4365,7 @@ struct StudioView:View {
     @State private var correctionReplacement=""
     @State private var correctionFilter="all"
     @State private var correctionSort="recent"
+    @State private var correctionPageIndex=0
     @State private var correctionEditing:UUID?
     @State private var correctionEditOpen=false
     @State private var correctionEditSource=""
@@ -4167,9 +4397,9 @@ struct StudioView:View {
             .background(surface,in:RoundedRectangle(cornerRadius:12)).overlay(RoundedRectangle(cornerRadius:12).strokeBorder(outline))
     }
     var filteredCorrections:[CorrectionRule]{
-        let q=correctionSearch.trimmingCharacters(in:.whitespacesAndNewlines)
+        let q=CorrectionMemory.matchKey(correctionSearch)
         let rows=s.correctionMemory.rules.filter{r in
-            (q.isEmpty || r.source.localizedCaseInsensitiveContains(q) || r.replacement.localizedCaseInsensitiveContains(q)) &&
+            (q.isEmpty || CorrectionMemory.matchKey(r.source).contains(q) || CorrectionMemory.matchKey(r.replacement).contains(q)) &&
             (correctionFilter=="all" || (correctionFilter=="active" && r.enabled) || (correctionFilter=="inactive" && !r.enabled) || (correctionFilter=="learned" && !r.evidence.isEmpty) || (correctionFilter=="manual" && r.manual))
         }
         if correctionSort=="frequent"{return rows.sorted{$0.evidence.count>$1.evidence.count}}
@@ -4281,8 +4511,21 @@ struct StudioView:View {
         }.buttonStyle(.plain)
         .accessibilityValue(expanded.wrappedValue ? t("باز","Expanded"):t("جمع‌شده","Collapsed"))
     }
+    func dictionaryPager(page:Int,pageCount:Int,total:Int,shown:Int)->some View{
+        HStack(spacing:7){
+            Text(localizedDigits(String(page*CorrectionPage.size+1))+"–"+localizedDigits(String(page*CorrectionPage.size+shown))+" / "+localizedDigits(String(total))).font(uiFont(11)).monospacedDigit().foregroundStyle(.secondary)
+            Spacer(minLength:0)
+            Button{correctionPageIndex=max(0,page-1)}label:{Image(systemName:s.fa ? "chevron.right":"chevron.left").frame(width:24,height:22)}.buttonStyle(.bordered).disabled(page==0).help(t("صفحه قبل","Previous page"))
+            Text(localizedDigits(String(page+1))+" / "+localizedDigits(String(pageCount))).font(uiFont(11,.medium)).monospacedDigit()
+            Button{correctionPageIndex=min(pageCount-1,page+1)}label:{Image(systemName:s.fa ? "chevron.left":"chevron.right").frame(width:24,height:22)}.buttonStyle(.bordered).disabled(page>=pageCount-1).help(t("صفحه بعد","Next page"))
+        }.padding(.vertical,3)
+    }
     func dictionaryPage(_ detail:CGFloat)->some View{
-        ScrollView{
+        let filtered=filteredCorrections
+        let pageCount=CorrectionPage.count(filtered.count)
+        let page=min(correctionPageIndex,pageCount-1)
+        let visible=CorrectionPage.slice(filtered,page)
+        return ScrollView{
             VStack(alignment:.leading,spacing:14){
                 pageHeader(t("فرهنگ اصلاحات","Correction dictionary"),t("حافظه محلی اصلاحات؛ یادگیری پس از ذخیره و پیشنهاد بدون تغییر خودکار متن.","Local correction memory; learns after saving and suggests without changing text automatically."),"book.closed")
                 ViewThatFits(in:.horizontal){
@@ -4332,28 +4575,34 @@ struct StudioView:View {
                 }
                 Panel{
                     VStack(alignment:.leading,spacing:12){
-                        HStack{groupTitle(t("عبارت‌های ثبت‌شده","Saved phrases"),"list.bullet");Spacer();Text(localizedDigits(String(filteredCorrections.count))).foregroundStyle(.secondary)}
+                        HStack{groupTitle(t("عبارت‌های ثبت‌شده","Saved phrases"),"list.bullet");Spacer();Text(localizedDigits(String(filtered.count))).foregroundStyle(.secondary)}
                         dictionaryField("",t("جستجوی عبارت‌ها","Search phrases"),$correctionSearch,icon:"magnifyingglass")
                         ViewThatFits(in:.horizontal){
                             HStack(spacing:12){dictionaryFilterPicker;dictionarySortPicker}
                             VStack(alignment:.leading,spacing:8){dictionaryFilterPicker;dictionarySortPicker}
                         }
-                        if filteredCorrections.isEmpty{
+                        if filtered.isEmpty{
                             VStack(spacing:8){
                                 Image(systemName:"book.closed").font(.system(size:29)).foregroundStyle(.secondary)
                                 Text(s.correctionMemory.rules.isEmpty ? t("هنوز عبارتی ثبت نشده است","No phrases yet"):t("نتیجه‌ای پیدا نشد","No matching phrases")).font(uiFont(15,.semibold))
                                 Text(s.correctionMemory.rules.isEmpty ? t("متن را ویرایش و ذخیره کنید یا یک عبارت در فرم بالا اضافه کنید.","Edit and save a transcript or add a phrase above."):t("جستجو یا فیلتر را تغییر دهید.","Change the search or filter.")).font(uiFont(12)).foregroundStyle(.secondary).multilineTextAlignment(.center)
                             }.frame(maxWidth:.infinity).padding(.vertical,24)
                         }else{
+                            if pageCount>1{dictionaryPager(page:page,pageCount:pageCount,total:filtered.count,shown:visible.count)}
                             LazyVGrid(columns:Array(repeating:GridItem(.flexible(minimum:0),spacing:10,alignment:.top),count:Self.dictionaryColumns(detail)),alignment:.leading,spacing:10){
-                                ForEach(filteredCorrections){dictionaryRule($0)}
+                                ForEach(visible){dictionaryRule($0)}
                             }
+                            if pageCount>1{dictionaryPager(page:page,pageCount:pageCount,total:filtered.count,shown:visible.count)}
                         }
                     }
                 }
             }.frame(maxWidth:.infinity,alignment:.leading).padding(pageInset)
         }.background(base)
         .environment(\.layoutDirection,s.fa ? .rightToLeft:.leftToRight)
+        .onChange(of:correctionSearch){_,_ in correctionPageIndex=0}
+        .onChange(of:correctionFilter){_,_ in correctionPageIndex=0}
+        .onChange(of:correctionSort){_,_ in correctionPageIndex=0}
+        .onChange(of:filtered.count){_,count in correctionPageIndex=min(correctionPageIndex,CorrectionPage.count(count)-1)}
         .sheet(isPresented:$correctionEditOpen,onDismiss:{correctionEditing=nil;correctionEditSource="";correctionEditReplacement=""}){
             VStack(alignment:.leading,spacing:16){
                 pageHeader(t("ویرایش عبارت","Edit phrase"),t("اصلاح پیشنهادی را به‌روزرسانی کنید.","Update the suggested replacement."),"pencil")
@@ -4589,6 +4838,19 @@ struct StudioView:View {
         case .serious,.critical:return .red
         @unknown default:return .secondary
         }
+    }
+    var compactMonitorWidget:some View{
+        Button{s.page = .monitor}label:{
+            HStack(spacing:6){
+                Image(systemName:"chart.line.uptrend.xyaxis").foregroundStyle(accent)
+                Text(percent(monitor.current.appCPU.map{$0/Double(monitor.cores)})).font(uiFont(11,.medium)).monospacedDigit()
+                Spacer(minLength:0)
+                Text(memoryLabel(monitor.current.appRAM)).font(uiFont(10,.medium)).lineLimit(1).minimumScaleFactor(0.65)
+                Image(systemName:"chevron.forward").font(.system(size:9)).foregroundStyle(.secondary)
+            }.padding(9).background(raised,in:RoundedRectangle(cornerRadius:9))
+                .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(outline))
+        }.buttonStyle(.plain).help(t("مانیتورینگ سخت‌افزاری برنامه","App hardware monitoring"))
+            .accessibilityLabel(t("مانیتورینگ سخت‌افزاری برنامه","App hardware monitoring"))
     }
     var monitorWidget:some View{
         Button{s.page = .monitor}label:{
@@ -4976,6 +5238,8 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
     var window:NSWindow!
     var toolbarObserver:AnyCancellable?
     var updateTimer:Timer?
+    private var playbackKeyMonitor:Any?
+    deinit{if let monitor=playbackKeyMonitor{NSEvent.removeMonitor(monitor)}}
     @objc func checkForUpdates(){studio.page = .settings;studio.checkUpdates(manual:true)}
     var brandAccessory:NSTitlebarAccessoryViewController?
     @objc func toggleInspector(){studio.inspectorVisible.toggle()}
@@ -5052,9 +5316,21 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         window.initialFirstResponder=host
         window.makeFirstResponder(host)
         window.toolbar=nil;installMenu();installBrand()
+        playbackKeyMonitor=NSEvent.addLocalMonitorForEvents(matching:.keyDown){[weak self] event in
+            guard let self=self,event.window===self.window,self.window.attachedSheet==nil,
+                  !self.studio.captureMode else{return event}
+            let responder=self.window.firstResponder
+            let editing=responder is NSTextView || responder is NSTextField
+            if let text=responder as? NSTextView,text.hasMarkedText(){return event}
+            // Plain shortcuts are restricted to the workspace itself, not
+            // buttons, sliders or other interactive controls.
+            if !event.modifierFlags.contains(.option),responder !== host{return event}
+            if editing && !(responder is SegmentNativeTextView){return event}
+            return self.studio.handlePlaybackShortcut(event,textEditing:editing) ? nil:event
+        }
         toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
         window.center()
-        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui")){
+        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui")){
             window.orderBack(nil);window.contentView?.layoutSubtreeIfNeeded()
         }else{window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true);window.makeFirstResponder(host)}
         if !studio.captureMode{
@@ -5125,6 +5401,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             if CommandLine.arguments.contains("--test-workflow-integration"){
                 testWorkflow(folder);return
             }
+            if CommandLine.arguments.contains("--test-project-workspace-ui"){testProjectWorkspaceUI(folder);return}
             if CommandLine.arguments.contains("--test-editor-miniplayer-ui"){testEditorMiniplayerUI(folder);return}
             if CommandLine.arguments.contains("--test-editor-history-ui"){testEditorHistoryUI(folder);return}
             if CommandLine.arguments.contains("--test-dictionary-grid-ui"){testDictionaryGridUI(folder);return}
@@ -5463,6 +5740,72 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             }
         }
         DispatchQueue.main.asyncAfter(deadline:.now()+0.5){waitForMedia(30)}
+    }
+    func testProjectWorkspaceUI(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("project-workspace-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
+        func findSearch(_ v:NSView)->TranscriptSearchField?{
+            if let f=v as? TranscriptSearchField{return f}
+            for child in v.subviews{if let f=findSearch(child){return f}}
+            return nil
+        }
+        guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
+        let media=URL(fileURLWithPath:CommandLine.arguments[i+1])
+        let first=folder.appendingPathComponent("مدار منطقی جلسه اول.whisper.json")
+        let second=folder.appendingPathComponent("Digital logic lecture.whisper.json")
+        let a=LiveSegment(id:"workspace-a",start:0.5,end:2,text:"جدول درستی",language:"fa")
+        let b=LiveSegment(id:"workspace-b",start:2,end:10,text:"مدار منطقی و سیستم دودویی",language:"fa")
+        let project=TranscriptProject(schema:1,mediaPath:media.path,duration:10.926,start:0,language:"fa",segments:[a,b],edits:[:],processed:10,finished:true,approvedIDs:[a.id])
+        do{
+            let bytes=try JSONEncoder().encode(project);try bytes.write(to:first);try bytes.write(to:second)
+        }catch{report("FAIL create project fixture");return}
+        studio.fa=true;studio.page = .transcript
+        studio.rememberProject(first,finished:true,duration:project.duration);studio.rememberProject(second,finished:false,duration:project.duration)
+        guard studio.recentProjects.count==2,studio.recentProjects[0].path==RecentProject.canonical(second) else{report("FAIL recent index");return}
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
+            self.capture(folder.appendingPathComponent("welcome-fa.png"))
+            self.studio.fa=false
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.45){
+                self.capture(folder.appendingPathComponent("welcome-en.png"))
+                self.studio.fa=true
+                self.studio.openRecentProject(self.studio.recentProjects.first(where:{$0.path==RecentProject.canonical(first)})!)
+                guard self.studio.projectURL==first,self.studio.completed==[a,b],self.studio.recentProjects.first?.path==RecentProject.canonical(first),self.studio.recentProjects.first?.finished==true else{report("FAIL reopen recent");return}
+                self.studio.changeVolume(0);self.studio.reviewToolsVisible=false;self.studio.inspectorVisible=false;self.studio.playbackCaptionVisible=false
+                self.studio.reviewQuery="مدار";self.studio.page = .dictionary
+                var memory=CorrectionMemory()
+                for i in 0..<72{memory.learn("غلط"+String(i),"درست"+String(i),evidence:"sample"+String(i))}
+                self.studio.correctionMemory=memory
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
+                    guard self.studio.reviewQuery=="مدار",self.studio.reviewTimeline.reviewedSeconds==1.5,
+                          let root=self.window.contentView,let field=findSearch(root),field.alignment == .right,field.isEnabled else{report("FAIL persistent sidebar");return}
+                    self.capture(folder.appendingPathComponent("dictionary-sidebar-fa.png"))
+                    self.studio.page = .settings
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.4){
+                        guard let root=self.window.contentView,findSearch(root) != nil,self.studio.reviewQuery=="مدار" else{report("FAIL settings sidebar");return}
+                        self.studio.page = .transcript;self.studio.reviewQuery="";self.studio.editingID=b.id;self.studio.loopWhileEditing=false
+                        self.studio.scrubEditor(b,relative:1,resume:false)
+                        func key(_ code:UInt16,_ flags:NSEvent.ModifierFlags,textEditing:Bool)->Bool{
+                            guard let event=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:flags,timestamp:0,windowNumber:self.window.windowNumber,context:nil,characters:"",charactersIgnoringModifiers:"",isARepeat:false,keyCode:code) else{return false}
+                            return self.studio.handlePlaybackShortcut(event,textEditing:textEditing)
+                        }
+                        DispatchQueue.main.asyncAfter(deadline:.now()+0.4){
+                            guard !key(49,[],textEditing:true),!key(123,[],textEditing:true),key(124,.option,textEditing:true),abs(self.studio.miniPlayerPosition(b)-4)<0.2 else{report("FAIL keyboard seek / typing");return}
+                            DispatchQueue.main.asyncAfter(deadline:.now()+0.35){
+                                guard key(49,.option,textEditing:true),self.studio.playing else{report("FAIL shortcut play");return}
+                                DispatchQueue.main.asyncAfter(deadline:.now()+0.35){
+                                    guard key(49,.option,textEditing:true),!self.studio.playing,key(123,.option,textEditing:true) else{report("FAIL shortcut pause/back");return}
+                                    self.capture(folder.appendingPathComponent("workspace-player-fa.png"))
+                                    self.studio.fa=false;self.window.setContentSize(NSSize(width:800,height:620))
+                                    DispatchQueue.main.asyncAfter(deadline:.now()+0.4){
+                                        self.capture(folder.appendingPathComponent("workspace-en-narrow.png"))
+                                        report("PASS: recent project fixtures, save/open index, persistent sidebar across dictionary/settings, normalized search state, native field direction, actual playback shortcut actions and preserved plain typing")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     func testEditorMiniplayerUI(_ folder:URL){
         func report(_ value:String){try? value.write(to:folder.appendingPathComponent("miniplayer-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
@@ -6518,6 +6861,35 @@ if CommandLine.arguments.contains("--test-dictionary-grid"){
     precondition(StudioView.dictionaryColumns(1604)==4)
     print("PASS dictionary grid: 1–4 columns at responsive breakpoints");exit(0)
 }
+if CommandLine.arguments.contains("--test-project-workspace"){
+    let data=Array(0..<5000)
+    precondition(CorrectionPage.count(data.count)==209)
+    precondition(CorrectionPage.slice(data,0)==Array(0..<24))
+    precondition(CorrectionPage.slice(data,208)==Array(4992..<5000))
+    precondition(CorrectionPage.slice(data,900)==Array(4992..<5000))
+    precondition(CorrectionPage.slice([Int](),2).isEmpty)
+    precondition(PlaybackShortcut.action(key:49,flags:[],textEditing:true)==nil)
+    precondition(PlaybackShortcut.action(key:123,flags:[],textEditing:true)==nil)
+    precondition(PlaybackShortcut.action(key:49,flags:.option,textEditing:true) != nil)
+    precondition(PlaybackShortcut.action(key:124,flags:.option,textEditing:true) != nil)
+    precondition(PlaybackShortcut.action(key:49,flags:.command,textEditing:false)==nil)
+    precondition(PlaybackShortcut.action(key:49,flags:[],textEditing:false) != nil)
+    let fm=FileManager.default,root=fm.temporaryDirectory.appendingPathComponent("recent-project-test-"+UUID().uuidString)
+    try! fm.createDirectory(at:root,withIntermediateDirectories:true)
+    let file=root.appendingPathComponent("one.whisper.json")
+    let other=root.appendingPathComponent("ignored.json")
+    try! Data("fixture".utf8).write(to:file);try! Data("ignored".utf8).write(to:other)
+    let discovered=RecentProject.discover([root,root])
+    precondition(discovered.count==1 && discovered.first?.path==RecentProject.canonical(file))
+    let newest=RecentProject(path:RecentProject.canonical(file),date:Date(),finished:true,duration:10)
+    let merged=RecentProject.merged(discovered+[newest])
+    precondition(merged.count==1 && merged[0].finished==true && merged[0].duration==10)
+    let roundtrip=try! JSONDecoder().decode([RecentProject].self,from:JSONEncoder().encode(merged))
+    precondition(roundtrip==merged)
+    precondition(RecentProject.merged((0..<120).map{RecentProject(path:"/fixture/"+String($0)+".whisper.json",date:Date(timeIntervalSince1970:Double($0)))}).count==100)
+    try! fm.removeItem(at:root)
+    print("PASS 5000-rule pagination, shortcut guards, bounded project discovery, deduplication and index roundtrip");exit(0)
+}
 if CommandLine.arguments.contains("--test-editor-rewind"){
     precondition(Studio.clampedEditorRewind(-1)==0)
     precondition(Studio.clampedEditorRewind(5)==5)
@@ -6729,5 +7101,5 @@ if CommandLine.arguments.contains("--test-timecode"){
 let app=NSApplication.shared
 let delegate=AppDelegate()
 app.delegate=delegate
-app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui")) ? .accessory:.regular)
+app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui")) ? .accessory:.regular)
 app.run()
