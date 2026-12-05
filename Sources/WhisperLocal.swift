@@ -422,6 +422,37 @@ struct CorrectionMemory:Codable{
         ranges(rule.source,in:text).filter{String(text[$0]) != rule.replacement}
     }
 }
+// Keep search ranges in the original string, including mixed-direction text.
+enum TranscriptSearchMatch{
+    static func ranges(_ query:String,in text:String)->[Range<String.Index>]{
+        let term=query.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !term.isEmpty else{return []}
+        let pattern=term.replacingOccurrences(of:"ي",with:"ی").replacingOccurrences(of:"ك",with:"ک").map{c -> String in
+            switch c{case "ی":return "[یي]";case "ک":return "[کك]";default:return NSRegularExpression.escapedPattern(for:String(c))}
+        }.joined()
+        guard let regex=try? NSRegularExpression(pattern:pattern,options:.caseInsensitive) else{return []}
+        return regex.matches(in:text,range:NSRange(text.startIndex...,in:text)).compactMap{Range($0.range,in:text)}
+    }
+    static func matches(_ query:String,in text:String)->Bool{
+        query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || !ranges(query,in:text).isEmpty
+    }
+}
+struct EditorHistory{
+    private(set) var undo:[String]=[]
+    private(set) var redo:[String]=[]
+    mutating func record(_ previous:String){
+        undo.append(previous);if undo.count>200{undo.removeFirst(undo.count-200)}
+        redo=[]
+    }
+    mutating func backward(_ current:String)->String?{
+        guard let value=undo.popLast() else{return nil}
+        redo.append(current);return value
+    }
+    mutating func forward(_ current:String)->String?{
+        guard let value=redo.popLast() else{return nil}
+        undo.append(current);return value
+    }
+}
 enum TranscriptExport {
     static func text(_ seg:LiveSegment,_ edits:[String:String])->String{edits[seg.id] ?? seg.text}
     static func clean(_ segments:[LiveSegment],_ edits:[String:String])->String{
@@ -505,7 +536,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.9.2"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.9.3"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -692,7 +723,7 @@ final class Studio: ObservableObject {
             let excluded=excludedIDs.contains(seg.id)
             guard reviewFilterSelection == .excluded ? excluded:!excluded else{return false}
             return (reviewFilterSelection == .excluded || TranscriptReview.matches(reviewFilterSelection,id:seg.id,edits:edits,approved:approvedIDs) || editingID==seg.id) &&
-                (reviewQuery.isEmpty || segmentText(seg).localizedCaseInsensitiveContains(reviewQuery) || editingID==seg.id)
+                (reviewQuery.isEmpty || TranscriptSearchMatch.matches(reviewQuery,in:segmentText(seg)) || editingID==seg.id)
         }
     }
     var reviewStatusCounts:[ReviewFilter:Int]{
@@ -746,8 +777,28 @@ final class Studio: ObservableObject {
         if correctionLearning{correctionDirty.insert(seg.id)}
         scheduleSave()
     }
+    @Published private(set) var editorHistory=EditorHistory()
+    private var editorInitialText:String?
+    private var applyingHistory=false
+    @Published private(set) var finishedSearchEditID:String?
+    func undoEditor(){
+        guard let id=editingID,let seg=completed.first(where:{$0.id==id}),let value=editorHistory.backward(segmentText(seg)) else{return}
+        applyingHistory=true;edit(seg,value);applyingHistory=false
+    }
+    func redoEditor(){
+        guard let id=editingID,let seg=completed.first(where:{$0.id==id}),let value=editorHistory.forward(segmentText(seg)) else{return}
+        applyingHistory=true;edit(seg,value);applyingHistory=false
+    }
     func finishEditing()->Bool{
+        let id=editingID
+        let changed=id.flatMap{key in completed.first(where:{$0.id==key})}.map{segmentText($0) != editorInitialText} ?? false
         guard saveProject(manual:false) else{return false}
+        if changed,!reviewQuery.isEmpty{
+            reviewQuery=""
+            // Keep the chosen status filter unless it hides the edited record.
+            if let id=id,!excludedIDs.contains(id),!TranscriptReview.matches(reviewFilterSelection,id:id,edits:edits,approved:approvedIDs){reviewFilterSelection = .all}
+            finishedSearchEditID=id
+        }
         editingID=nil
         return true
     }
@@ -772,7 +823,11 @@ final class Studio: ObservableObject {
     }
     @Published var editingID:String?{
         didSet{
-            if oldValue != editingID{editorPausedID=nil}
+            if oldValue != editingID{
+                editorPausedID=nil;editorHistory=EditorHistory()
+                if editingID != nil{finishedSearchEditID=nil}
+                editorInitialText=editingID.flatMap{id in completed.first(where:{$0.id==id})}.map{segmentText($0)}
+            }
             if oldValue != editingID,oldValue != nil,activeSegmentID==oldValue{
                 player.pause();playing=false;clearSegmentPlayback()
             }
@@ -894,6 +949,7 @@ final class Studio: ObservableObject {
     func edit(_ seg:LiveSegment,_ value:String){
         guard completed.contains(where:{$0.id==seg.id}) else{return}
         guard value != segmentText(seg) else{return}
+        if editingID==seg.id && !applyingHistory{editorHistory.record(segmentText(seg))}
         approvedIDs.remove(seg.id);if lastApprovedID==seg.id{lastApprovedID=nil};lastEditedID=seg.id
         if value==seg.text{edits.removeValue(forKey:seg.id)}else{edits[seg.id]=value}
         if correctionLearning{correctionDirty.insert(seg.id)}
@@ -1669,6 +1725,7 @@ struct ChoiceItem:Identifiable {
     let title:String
     var subtitle:String=""
     var icon:String=""
+    var enabled:Bool=true
 }
 struct ChoiceRow:View {
     let title:String
@@ -1681,6 +1738,7 @@ struct ChoiceRow:View {
     let searchable:Bool
     var matchTriggerWidth:Bool=false
     var compact:Bool=false
+    var actionMenu:Bool=false
     let choose:(String)->Void
     @State private var open=false
     @State private var query=""
@@ -1694,7 +1752,13 @@ struct ChoiceRow:View {
     }
     var body:some View {
         Button{query="";open=true}label:{
-            if compact{
+            if actionMenu{
+                HStack(spacing:6){
+                    Image(systemName:icon).font(.system(size:12,weight:.medium))
+                    if !compact{Text(title).font(fa ? .custom("Vazirmatn-Medium",size:12):.system(size:12,weight:.medium)).lineLimit(1)}
+                    Image(systemName:"chevron.down").font(.system(size:9,weight:.semibold)).foregroundStyle(.secondary)
+                }.padding(.horizontal,9).frame(height:32).contentShape(Rectangle())
+            }else if compact{
                 HStack(spacing:6){
                     Text(value).font(.system(size:12,weight:.semibold,design:.monospaced)).foregroundStyle(.primary)
                     Image(systemName:"chevron.up.chevron.down").font(.system(size:9,weight:.semibold)).foregroundStyle(.secondary)
@@ -1742,14 +1806,14 @@ struct ChoiceRow:View {
                                     Spacer()
                                     if selection==item.id{Image(systemName:"checkmark").font(.system(size:12,weight:.semibold)).foregroundStyle(Color.accentColor)}
                                 }.padding(9).frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(.plain).disabled(!item.enabled).opacity(item.enabled ? 1:0.45)
                                 .background(selection==item.id ? (scheme == .dark ? Color(white:0.24):Color(white:0.91)):Color.clear,in:RoundedRectangle(cornerRadius:8))
                                 .accessibilityAddTraits(selection==item.id ? .isSelected:[])
                         }
                         if filtered.isEmpty{Text(fa ? "نتیجه‌ای یافت نشد":"No results").font(font).foregroundStyle(.secondary).padding(20)}
                     }
-                }.frame(height:compact ? CGFloat(items.count)*38 : searchable ? 300:CGFloat(min(5,items.count))*52)
-            }.padding(compact ? 10:14).frame(width:compact ? 210:matchTriggerWidth ? max(180,triggerWidth):315)
+                }.frame(height:actionMenu ? CGFloat(min(10,max(1,items.count)))*42 : compact ? CGFloat(items.count)*38 : searchable ? 300:CGFloat(min(5,items.count))*52)
+            }.padding(actionMenu ? 12:compact ? 10:14).frame(width:actionMenu ? 285:compact ? 210:matchTriggerWidth ? max(180,triggerWidth):315)
                 .environment(\.layoutDirection,fa ? .rightToLeft:.leftToRight)
                 .onAppear{if searchable{searchFocus=true}}
         }
@@ -2110,6 +2174,28 @@ enum SegmentWritingDirection {
 class SegmentNativeTextView:NSTextView{
     var onPointerInteraction:(()->Void)?
     var onOutsideInteraction:(()->Void)?
+    var onUndo:(()->Void)?
+    var onRedo:(()->Void)?
+    @objc func undoTranscriptEdit(_ sender:Any?){onUndo?()}
+    @objc func redoTranscriptEdit(_ sender:Any?){onRedo?()}
+    func handleHistoryKey(_ event:NSEvent)->Bool{
+        guard isEditable,onUndo != nil,onRedo != nil,!hasMarkedText() else{return false}
+        let flags=event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags.contains(.command) || flags.contains(.control),!flags.contains(.option) else{return false}
+        if event.keyCode==6{
+            if flags.contains(.shift){onRedo?()}else{onUndo?()};return true
+        }
+        if event.keyCode==16{onRedo?();return true}
+        return false
+    }
+    override func performKeyEquivalent(with event:NSEvent)->Bool{
+        if handleHistoryKey(event){return true}
+        return super.performKeyEquivalent(with:event)
+    }
+    override func keyDown(with event:NSEvent){
+        if handleHistoryKey(event){return}
+        super.keyDown(with:event)
+    }
     private var pointerMonitor:Any?
     private var pressedOutside=false
     deinit{if let monitor=pointerMonitor{NSEvent.removeMonitor(monitor)}}
@@ -2184,6 +2270,8 @@ struct SegmentNativeEditor:NSViewRepresentable{
     let onDeselect:()->Void
     let onPointerInteraction:()->Void
     let onOutsideInteraction:()->Void
+    let onUndo:()->Void
+    let onRedo:()->Void
     var nativeFont:NSFont{rtl ? (NSFont(name:"Vazirmatn-Regular",size:15) ?? .systemFont(ofSize:15)):.systemFont(ofSize:15)}
     var paragraph:NSParagraphStyle{
         let p=NSMutableParagraphStyle()
@@ -2203,7 +2291,7 @@ struct SegmentNativeEditor:NSViewRepresentable{
         let container=NSTextContainer(containerSize:NSSize(width:300,height:CGFloat.greatestFiniteMagnitude))
         storage.addLayoutManager(manager);manager.addTextContainer(container);scroll.backingTextStorage=storage
         let text=SegmentNativeTextView(frame:NSRect(x:0,y:0,width:300,height:52),textContainer:container)
-        text.isRichText=false;text.importsGraphics=false;text.allowsUndo=true
+        text.isRichText=false;text.importsGraphics=false;text.allowsUndo=false
         text.isEditable=true;text.isSelectable=true;text.drawsBackground=false
         text.isAutomaticQuoteSubstitutionEnabled=false;text.isAutomaticDashSubstitutionEnabled=false
         text.isAutomaticTextReplacementEnabled=false
@@ -2220,7 +2308,7 @@ struct SegmentNativeEditor:NSViewRepresentable{
         text.typingAttributes=attributes
         text.setAccessibilityLabel(title)
         text.delegate=context.coordinator
-        text.onPointerInteraction=onPointerInteraction;text.onOutsideInteraction=onOutsideInteraction
+        text.onPointerInteraction=onPointerInteraction;text.onOutsideInteraction=onOutsideInteraction;text.onUndo=onUndo;text.onRedo=onRedo
         scroll.documentView=text
         scroll.needsLayout=true
         return scroll
@@ -2228,7 +2316,7 @@ struct SegmentNativeEditor:NSViewRepresentable{
     func updateNSView(_ scroll:SegmentEditorScrollView,context:Context){
         context.coordinator.parent=self
         guard let text=scroll.documentView as? SegmentNativeTextView else{return}
-        text.onPointerInteraction=onPointerInteraction;text.onOutsideInteraction=onOutsideInteraction
+        text.onPointerInteraction=onPointerInteraction;text.onOutsideInteraction=onOutsideInteraction;text.onUndo=onUndo;text.onRedo=onRedo
         // Do not reset the caret, selection, undo stack or marked IME text on
         // periodic playback redraws. Apply external edits only when necessary.
         if text.string != value && !text.hasMarkedText(){
@@ -2441,6 +2529,11 @@ struct TranscriptSearchInput:NSViewRepresentable{
         func controlTextDidChange(_ notification:Notification){
             guard let field=notification.object as? TranscriptSearchField else{return}
             let value=(field.currentEditor() as? NSTextView)?.string ?? field.stringValue
+            if let editor=field.currentEditor() as? NSTextView,!editor.hasMarkedText(){
+                let length=(editor.string as NSString).length
+                if length>0{editor.textStorage?.addAttributes(parent.attributes,range:NSRange(location:0,length:length))}
+                editor.typingAttributes=parent.attributes
+            }
             if parent.value != value{parent.value=value}
         }
         func control(_ control:NSControl,textView:NSTextView,doCommandBy commandSelector:Selector)->Bool{
@@ -2925,13 +3018,12 @@ struct StudioView:View {
                         }
                     }
                     Spacer(minLength:0)
-                    Button{s.openProject()}label:{Image(systemName:"folder")}.buttonStyle(.bordered).help(t("باز کردن پروژه","Open project")).disabled(s.busy || s.autoStarting || s.dialogOpen)
-                    Button{s.saveProjectManually()}label:{Image(systemName:"square.and.arrow.down")}.buttonStyle(.bordered).help(t("ذخیره پروژه","Save project")).disabled(s.audio==nil || s.dialogOpen)
+                    workspaceHeaderButton(t("باز کردن پروژه","Open project"),"folder",enabled:!s.busy && !s.autoStarting && !s.dialogOpen){s.openProject()}
+                    workspaceHeaderButton(t("ذخیره پروژه","Save project"),"square.and.arrow.down",enabled:s.audio != nil && !s.dialogOpen){s.saveProjectManually()}
                     if s.workspaceVisibility.showCompletedToggle{
                         completedDetailsToggle(w.transcript)
                     }
-                    Button{s.inspectorVisible.toggle()}label:{Image(systemName:s.fa ? "sidebar.left":"sidebar.right")}.buttonStyle(.bordered)
-                        .help(t("نمایش تنظیمات پردازش","Toggle inspector"))
+                    workspaceHeaderButton(t("نمایش تنظیمات پردازش","Toggle inspector"),s.fa ? "sidebar.left":"sidebar.right"){s.inspectorVisible.toggle()}
                 }
                 if s.workspaceVisibility.showMainAction{primaryAction}
                 if s.workspaceVisibility.showProcessingCard{
@@ -2952,6 +3044,13 @@ struct StudioView:View {
         }.frame(maxWidth:.infinity,maxHeight:.infinity).background(base).clipped()
     }
 
+    func workspaceHeaderButton(_ title:String,_ icon:String,enabled:Bool=true,action:@escaping()->Void)->some View{
+        Button(action:action){
+            Image(systemName:icon).font(.system(size:13,weight:.medium)).foregroundStyle(Color.secondary)
+                .frame(width:34,height:32).background(raised,in:RoundedRectangle(cornerRadius:8))
+                .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline)).contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(!enabled).opacity(enabled ? 1:0.45).help(title).accessibilityLabel(title)
+    }
     func completedDetailsToggle(_ width:CGFloat)->some View{
         let expanded=s.completedDetailsVisible
         let title=expanded ? t("جمع کردن جزئیات تبدیل","Hide transcription details"):t("نمایش جزئیات تبدیل تکمیل‌شده","Show completed transcription details")
@@ -2962,9 +3061,9 @@ struct StudioView:View {
                 Image(systemName:"checkmark.circle.fill").foregroundStyle(.green)
                 if width>=650{Text(t("تبدیل تکمیل شد","Transcription complete")).font(uiFont(11,.medium)).lineLimit(1)}
                 Image(systemName:expanded ? "chevron.up":"chevron.down").font(.system(size:9,weight:.semibold)).foregroundStyle(.secondary)
-            }.padding(.horizontal,8).frame(height:28)
-                .background(raised,in:RoundedRectangle(cornerRadius:7))
-                .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(outline))
+            }.padding(.horizontal,9).frame(height:32)
+                .background(raised,in:RoundedRectangle(cornerRadius:8))
+                .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).help(title).accessibilityLabel(title)
             .accessibilityValue(expanded ? t("باز","Expanded"):t("جمع‌شده","Collapsed"))
@@ -3091,95 +3190,77 @@ struct StudioView:View {
             Image(systemName:symbol).font(.system(size:12,weight:.medium))
             if !compact{Text(title).font(uiFont(12,.medium)).lineLimit(1)}
             if menu{Image(systemName:"chevron.down").font(.system(size:8,weight:.semibold)).foregroundStyle(.secondary)}
-        }.padding(.horizontal,9).frame(height:31)
+        }.padding(.horizontal,9).frame(height:32)
             .foregroundStyle(Color.primary)
             .background(raised.opacity(0.55),in:RoundedRectangle(cornerRadius:8))
             .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
             .accessibilityLabel(title)
     }
-    @ViewBuilder func toolbarNativeLabel(_ title:String,_ symbol:String,compact:Bool)->some View{
-        if compact{Image(systemName:symbol).accessibilityLabel(title)}
-        else{Label(title,systemImage:symbol).font(uiFont(12,.medium))}
+    var jumpChoices:[ChoiceItem]{
+        [ChoiceItem(id:"first",title:t("اولین رکورد","First segment"),icon:"backward.end",enabled:!s.includedSegments.isEmpty),
+         ChoiceItem(id:"edited",title:t("آخرین ویرایش","Last edited"),icon:"pencil",enabled:s.lastEditTarget != nil),
+         ChoiceItem(id:"approved",title:t("آخرین تایید","Last approved"),icon:"checkmark.seal",enabled:s.lastApprovalTarget != nil),
+         ChoiceItem(id:"pending",title:t("اولین بازبینی‌نشده","First unreviewed"),icon:"circle",enabled:s.includedSegments.contains(where:{!s.approvedIDs.contains($0.id)})),
+         ChoiceItem(id:"last",title:t("آخرین رکورد","Last segment"),icon:"forward.end",enabled:!s.includedSegments.isEmpty)]
+    }
+    var exportChoices:[ChoiceItem]{
+        let ready = !s.completed.isEmpty
+        return [ChoiceItem(id:"txt",title:t("ذخیره متن یکپارچه (TXT)","Save clean text (TXT)"),icon:"doc.text",enabled:ready),
+         ChoiceItem(id:"srt",title:t("ذخیره زیرنویس ویرایش‌شده (SRT)","Save edited subtitles (SRT)"),icon:"captions.bubble",enabled:ready),
+         ChoiceItem(id:"txtAs",title:t("ذخیره متن با نام دیگر…","Save text as…"),icon:"square.and.arrow.down",enabled:ready),
+         ChoiceItem(id:"srtAs",title:t("ذخیره زیرنویس با نام دیگر…","Save subtitles as…"),icon:"square.and.arrow.down",enabled:ready),
+         ChoiceItem(id:"project",title:t("ذخیره پروژه","Save project"),icon:"folder",enabled:s.audio != nil),
+         ChoiceItem(id:"projectAs",title:t("ذخیره پروژه با نام دیگر…","Save project as…"),icon:"folder.badge.plus",enabled:s.audio != nil && !s.busy),
+         ChoiceItem(id:"copy",title:t("کپی متن ویرایش‌شده","Copy edited text"),icon:"doc.on.doc",enabled:ready),
+         ChoiceItem(id:"rawTXT",title:t("متن خام (TXT)","Raw transcript (TXT)"),icon:"doc",enabled:s.stem != nil),
+         ChoiceItem(id:"rawSRT",title:t("زیرنویس خام (SRT)","Raw subtitles (SRT)"),icon:"captions.bubble",enabled:s.stem != nil),
+         ChoiceItem(id:"log",title:t("باز کردن گزارش","Open log"),icon:"list.bullet.rectangle",enabled:s.stem != nil)]
+    }
+    func chooseToolbar(_ id:String){
+        switch id{
+        case "first":jumpTo(s.includedSegments.first?.id)
+        case "edited":jumpTo(s.lastEditTarget)
+        case "approved":jumpTo(s.lastApprovalTarget)
+        case "pending":jumpTo(s.includedSegments.first(where:{!s.approvedIDs.contains($0.id)})?.id)
+        case "last":jumpTo(s.includedSegments.last?.id)
+        case "txt":s.exportEdited(false)
+        case "srt":s.exportEdited(true)
+        case "txtAs":s.exportEdited(false,saveAs:true)
+        case "srtAs":s.exportEdited(true,saveAs:true)
+        case "project":s.saveProjectManually()
+        case "projectAs":s.saveProjectManually(saveAs:true)
+        case "copy":s.copyTranscript()
+        case "rawTXT":s.openResult("txt")
+        case "rawSRT":s.openResult("srt")
+        case "log":s.openResult("log")
+        default:break
+        }
+    }
+    func toolbarChoice(_ title:String,_ icon:String,_ items:[ChoiceItem],compact:Bool)->some View{
+        ChoiceRow(title:title,icon:icon,value:title,items:items,selection:"",fa:s.fa,enabled:items.contains(where:{$0.enabled}),searchable:false,compact:compact,actionMenu:true,choose:chooseToolbar)
+            .fixedSize().help(title)
     }
     func toolbarActions(compact:Bool)->some View{
         HStack(spacing:7){
-            Menu{
-                Toggle(t("دنبال کردن استخراج زنده","Follow transcription"),isOn:$followLive)
-                Toggle(t("پیمایش خودکار هنگام پخش","Follow audio playback"),isOn:$followPlayback)
-                Button(s.playbackCaptionVisible ? t("پنهان کردن متن همگام","Hide playback transcript"):t("نمایش متن همگام","Show playback transcript")){s.playbackCaptionVisible.toggle()}
-                if s.segmentCount>0{Button(s.reviewToolsVisible ? t("جمع کردن ابزارهای بازبینی","Hide review tools"):t("نمایش ابزارهای بازبینی","Show review tools")){s.reviewToolsVisible.toggle()}}
-                if s.workspaceVisibility.showCompletedToggle{Button(s.completedDetailsVisible ? t("جمع کردن جزئیات تبدیل","Hide transcription details"):t("نمایش جزئیات تبدیل","Show transcription details")){s.completedDetailsVisible.toggle()}}
-            }label:{toolbarNativeLabel(t("نمایش","View"),"slider.horizontal.3",compact:compact)}
-            .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize().padding(.horizontal,5).frame(height:31).background(raised.opacity(0.55),in:RoundedRectangle(cornerRadius:8)).overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
-            if !s.completed.isEmpty{
-                    Menu{
-                        Button(t("اولین رکورد","First segment")){jumpTo(s.includedSegments.first?.id)}.disabled(s.includedSegments.isEmpty)
-                        Button(t("آخرین ویرایش","Last edited")){jumpTo(s.lastEditTarget)}.disabled(s.lastEditTarget==nil)
-                        Button(t("آخرین تایید","Last approved")){jumpTo(s.lastApprovalTarget)}.disabled(s.lastApprovalTarget==nil)
-                        Button(t("اولین بازبینی‌نشده","First unreviewed")){jumpTo(s.includedSegments.first(where:{!s.approvedIDs.contains($0.id)})?.id)}.disabled(!s.includedSegments.contains(where:{!s.approvedIDs.contains($0.id)}))
-                        Button(t("آخرین رکورد","Last segment")){jumpTo(s.includedSegments.last?.id)}.disabled(s.includedSegments.isEmpty)
-                    }label:{toolbarNativeLabel(t("پیمایش","Jump"),"arrow.up.arrow.down",compact:compact)}.menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize().padding(.horizontal,5).frame(height:31).background(raised.opacity(0.55),in:RoundedRectangle(cornerRadius:8)).overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline)).help(t("رفتن به رکورد","Jump to segment"))
-
-                Button{s.copyTranscript()}label:{toolbarMenuLabel(t("کپی","Copy"),"doc.on.doc",compact:true,menu:false)}
-                    .buttonStyle(.plain).help(t("کپی متن ویرایش‌شده","Copy edited text"))
-                Button{s.exportEdited(false)}label:{toolbarMenuLabel(t("ذخیره متن","Save text"),"square.and.arrow.down",compact:true,menu:false)}
-                    .buttonStyle(.plain).help(t("ذخیره متن یکپارچه","Save clean text")).disabled(s.completed.isEmpty)
+            if s.busy{
+                Button{followLive.toggle()}label:{toolbarMenuLabel(t("دنبال کردن استخراج زنده","Follow transcription"),followLive ? "link.circle.fill":"link.circle",compact:true,menu:false)}
+                    .buttonStyle(.plain).foregroundStyle(followLive ? accent:Color.secondary).help(t("دنبال کردن استخراج زنده","Follow transcription"))
             }
-                Menu{
-                    Button(t("ذخیره متن یکپارچه (TXT)","Save clean text (TXT)")){s.exportEdited(false)}.disabled(s.completed.isEmpty)
-                    Button(t("ذخیره زیرنویس ویرایش‌شده (SRT)","Save edited subtitles (SRT)")){s.exportEdited(true)}.disabled(s.completed.isEmpty)
-                    Button(t("ذخیره متن با نام دیگر…","Save text as…")){s.exportEdited(false,saveAs:true)}.disabled(s.completed.isEmpty)
-                    Button(t("ذخیره زیرنویس با نام دیگر…","Save subtitles as…")){s.exportEdited(true,saveAs:true)}.disabled(s.completed.isEmpty)
-                    Divider()
-                    Button(t("ذخیره پروژه","Save project")){s.saveProjectManually()}.disabled(s.audio==nil)
-                    Button(t("ذخیره پروژه با نام دیگر…","Save project as…")){s.saveProjectManually(saveAs:true)}.disabled(s.audio==nil || s.busy)
-                    Divider()
-                    Button(t("کپی متن ویرایش‌شده","Copy edited text")){s.copyTranscript()}.disabled(s.completed.isEmpty)
-                    Button(t("متن خام (TXT)","Raw transcript (TXT)")){s.openResult("txt")}.disabled(s.stem==nil)
-                    Button(t("زیرنویس خام (SRT)","Raw subtitles (SRT)")){s.openResult("srt")}.disabled(s.stem==nil)
-                    Button(t("باز کردن گزارش","Open log")){s.openResult("log")}.disabled(s.stem==nil)
-                }label:{toolbarNativeLabel(t("خروجی","Export"),"square.and.arrow.up",compact:compact)}
-                .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize().padding(.horizontal,5).frame(height:31).background(raised.opacity(0.55),in:RoundedRectangle(cornerRadius:8)).overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
-
+            if !s.completed.isEmpty{
+                toolbarChoice(t("پیمایش","Jump"),"arrow.up.arrow.down",jumpChoices,compact:compact)
+                Button{s.copyTranscript()}label:{toolbarMenuLabel(t("کپی","Copy"),"doc.on.doc",compact:true,menu:false)}.buttonStyle(.plain).help(t("کپی متن ویرایش‌شده","Copy edited text"))
+                Button{s.exportEdited(false)}label:{toolbarMenuLabel(t("ذخیره متن","Save text"),"square.and.arrow.down",compact:true,menu:false)}.buttonStyle(.plain).help(t("ذخیره متن یکپارچه","Save clean text"))
+            }
+            toolbarChoice(t("خروجی","Export"),"square.and.arrow.up",exportChoices,compact:compact)
         }
     }
     var compactReviewActions:some View{
-        Menu{
-            Menu(t("نمایش","View")){
-                Toggle(t("دنبال کردن استخراج زنده","Follow transcription"),isOn:$followLive)
-                Toggle(t("پیمایش خودکار هنگام پخش","Follow audio playback"),isOn:$followPlayback)
-                Button(s.playbackCaptionVisible ? t("پنهان کردن متن همگام","Hide playback transcript"):t("نمایش متن همگام","Show playback transcript")){s.playbackCaptionVisible.toggle()}
-                if s.segmentCount>0{Button(s.reviewToolsVisible ? t("جمع کردن ابزارهای بازبینی","Hide review tools"):t("نمایش ابزارهای بازبینی","Show review tools")){s.reviewToolsVisible.toggle()}}
-                if s.workspaceVisibility.showCompletedToggle{Button(s.completedDetailsVisible ? t("جمع کردن جزئیات تبدیل","Hide transcription details"):t("نمایش جزئیات تبدیل","Show transcription details")){s.completedDetailsVisible.toggle()}}
+        HStack(spacing:5){
+            if s.busy{
+                Button{followLive.toggle()}label:{toolbarMenuLabel(t("دنبال کردن استخراج زنده","Follow transcription"),followLive ? "link.circle.fill":"link.circle",compact:true,menu:false)}.buttonStyle(.plain)
             }
-            Menu(t("پیمایش","Jump")){
-                        Button(t("اولین رکورد","First segment")){jumpTo(s.includedSegments.first?.id)}.disabled(s.includedSegments.isEmpty)
-                        Button(t("آخرین ویرایش","Last edited")){jumpTo(s.lastEditTarget)}.disabled(s.lastEditTarget==nil)
-                        Button(t("آخرین تایید","Last approved")){jumpTo(s.lastApprovalTarget)}.disabled(s.lastApprovalTarget==nil)
-                        Button(t("اولین بازبینی‌نشده","First unreviewed")){jumpTo(s.includedSegments.first(where:{!s.approvedIDs.contains($0.id)})?.id)}.disabled(!s.includedSegments.contains(where:{!s.approvedIDs.contains($0.id)}))
-                        Button(t("آخرین رکورد","Last segment")){jumpTo(s.includedSegments.last?.id)}.disabled(s.includedSegments.isEmpty)
-
-            }.disabled(s.completed.isEmpty)
-            Divider()
-                    Button(t("ذخیره متن یکپارچه (TXT)","Save clean text (TXT)")){s.exportEdited(false)}.disabled(s.completed.isEmpty)
-                    Button(t("ذخیره زیرنویس ویرایش‌شده (SRT)","Save edited subtitles (SRT)")){s.exportEdited(true)}.disabled(s.completed.isEmpty)
-                    Button(t("ذخیره متن با نام دیگر…","Save text as…")){s.exportEdited(false,saveAs:true)}.disabled(s.completed.isEmpty)
-                    Button(t("ذخیره زیرنویس با نام دیگر…","Save subtitles as…")){s.exportEdited(true,saveAs:true)}.disabled(s.completed.isEmpty)
-                    Divider()
-                    Button(t("ذخیره پروژه","Save project")){s.saveProjectManually()}.disabled(s.audio==nil)
-                    Button(t("ذخیره پروژه با نام دیگر…","Save project as…")){s.saveProjectManually(saveAs:true)}.disabled(s.audio==nil || s.busy)
-                    Divider()
-                    Button(t("کپی متن ویرایش‌شده","Copy edited text")){s.copyTranscript()}.disabled(s.completed.isEmpty)
-                    Button(t("متن خام (TXT)","Raw transcript (TXT)")){s.openResult("txt")}.disabled(s.stem==nil)
-                    Button(t("زیرنویس خام (SRT)","Raw subtitles (SRT)")){s.openResult("srt")}.disabled(s.stem==nil)
-                    Button(t("باز کردن گزارش","Open log")){s.openResult("log")}.disabled(s.stem==nil)
-
-        }label:{toolbarNativeLabel(t("ابزارها","Tools"),"ellipsis.circle",compact:true)}
-        .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize()
-        .padding(.horizontal,5).frame(height:31)
-        .background(raised.opacity(0.55),in:RoundedRectangle(cornerRadius:8))
-        .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
-        .help(t("ابزارهای متن، پیمایش و خروجی","Transcript tools, navigation and export"))
+            toolbarChoice(t("ابزارها","Tools"),"ellipsis.circle",jumpChoices+exportChoices,compact:true)
+        }
     }
     func reviewChip(_ value:ReviewFilter,_ title:String,_ symbol:String,_ tint:Color,count:Int)->some View{
         let selected=reviewFilter==value
@@ -3480,6 +3561,9 @@ struct StudioView:View {
                     .onChange(of:s.editingID){_,id in
                         if let id=id{DispatchQueue.main.async{proxy.scrollTo(id,anchor:.top)}}
                     }
+                    .onChange(of:s.finishedSearchEditID){_,id in
+                        if let id=id{DispatchQueue.main.async{proxy.scrollTo(id,anchor:.center)}}
+                    }
                     .onChange(of:jumpToken){_,_ in if let id=jumpID{DispatchQueue.main.async{withAnimation(.easeInOut(duration:0.22)){proxy.scrollTo(id,anchor:.center)}}}}
                     .onChange(of:s.audio){_,_ in jumpID=nil}
                     .onChange(of:s.segmentCount){_,_ in if followLive && s.busy && !s.playing && reviewFilter == .all && search.isEmpty && s.editingID==nil{proxy.scrollTo("end",anchor:.bottom)}}
@@ -3496,6 +3580,7 @@ struct StudioView:View {
                 }
             }
         }.frame(maxWidth:.infinity,maxHeight:.infinity)
+        .onChange(of:s.editingID){_,_ in editorSuggestionsExpanded=false;showAllEditorSuggestions=false}
         .onExitCommand{deselectEditor()}
         .onDrop(of:[UTType.fileURL.identifier],isTargeted:nil){providers in
             guard !s.busy,!s.autoStarting,let provider=providers.first else{return false}
@@ -3649,7 +3734,7 @@ struct StudioView:View {
                     if editing{deselectEditor()}
                     else{
                         if s.editingID != nil && !s.finishEditing(){return}
-                        s.editingID=seg.id;followLive=false
+                        editorSuggestionsExpanded=false;s.editingID=seg.id;followLive=false
                         if s.activeSegmentID != seg.id || !s.playing{s.playSegment(seg)}
                     }
                 }label:{Image(systemName:editing ? "checkmark":"pencil").frame(width:27,height:27).background(editing ? accent.opacity(0.6):raised,in:RoundedRectangle(cornerRadius:7))}
@@ -3668,6 +3753,16 @@ struct StudioView:View {
             }
         }
     }
+    func highlightedSearchText(_ value:String)->Text{
+        var styled=AttributedString(value)
+        for match in TranscriptSearchMatch.ranges(search,in:value){
+            if let lo=AttributedString.Index(match.lowerBound,within:styled),let hi=AttributedString.Index(match.upperBound,within:styled){
+                styled[lo..<hi].backgroundColor=Color.orange.opacity(0.35)
+                styled[lo..<hi].foregroundColor=Color.primary
+            }
+        }
+        return Text(styled)
+    }
     func segmentTextView(_ seg:LiveSegment,pending:Bool,editing:Bool)->some View{
         let rtl=SegmentWritingDirection.isRTL(seg.language,s.segmentText(seg))
         let font:Font=rtl ? .custom("Vazirmatn-Regular",size:15):.system(size:15)
@@ -3681,13 +3776,20 @@ struct StudioView:View {
                 }.font(uiFont(10)).lineLimit(1)
             }
             if editing{
-                SegmentNativeEditor(value:Binding(get:{s.segmentText(seg)},set:{s.edit(seg,$0)}),rtl:rtl,title:t("متن بخش","Segment text"),onDeselect:deselectEditor,onPointerInteraction:{s.pauseForEditorClick(seg)},onOutsideInteraction:{s.resumeAfterEditorClick(seg)})
+                SegmentNativeEditor(value:Binding(get:{s.segmentText(seg)},set:{s.edit(seg,$0)}),rtl:rtl,title:t("متن بخش","Segment text"),onDeselect:deselectEditor,onPointerInteraction:{s.pauseForEditorClick(seg)},onOutsideInteraction:{s.resumeAfterEditorClick(seg)},onUndo:{s.undoEditor()},onRedo:{s.redoEditor()})
                     .frame(maxWidth:.infinity)
                     .background(Color(nsColor:.textBackgroundColor),in:RoundedRectangle(cornerRadius:7))
                     .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(accent.opacity(0.65),lineWidth:1))
                     .environment(\.layoutDirection,.leftToRight)
                 wordTimingPanel(seg)
-                correctionSuggestions(seg)
+                HStack(spacing:6){
+                    editorIcon("arrow.uturn.backward",t("بازگردانی ویرایش (Ctrl/⌘ Z)","Undo edit (Ctrl/⌘ Z)")){s.undoEditor()}.disabled(s.editorHistory.undo.isEmpty)
+                    editorIcon("arrow.uturn.forward",t("انجام دوباره (Ctrl/⌘ Y)","Redo edit (Ctrl/⌘ Y)")){s.redoEditor()}.disabled(s.editorHistory.redo.isEmpty)
+                    Spacer(minLength:4)
+                    editorOption(t("پیشنهاد جایگزینی","Replacement suggestions"),icon:"sparkles",active:editorSuggestionsExpanded,
+                        help:t("نمایش یا جمع کردن پیشنهادهای فرهنگ اصلاحات","Show or hide dictionary suggestions")){editorSuggestionsExpanded.toggle()}
+                }
+                if editorSuggestionsExpanded{correctionSuggestions(seg)}
                 ViewThatFits(in:.horizontal){
                     HStack(spacing:8){
                         editorPlaybackControls(seg)
@@ -3706,7 +3808,7 @@ struct StudioView:View {
                 }
             }else{
                 Button{s.playSegment(seg)}label:{
-                    Text(s.segmentText(seg).isEmpty ? t("متن حذف شده","Text removed"):s.segmentText(seg))
+                    highlightedSearchText(s.segmentText(seg).isEmpty ? t("متن حذف شده","Text removed"):s.segmentText(seg))
                         .font(font).lineSpacing(6)
                         .frame(maxWidth:.infinity,alignment:.leading)
                         .environment(\.layoutDirection,rtl ? .rightToLeft:.leftToRight)
@@ -3746,6 +3848,7 @@ struct StudioView:View {
         }
     }
     @State private var showAllEditorSuggestions=false
+    @State private var editorSuggestionsExpanded=false
     @ViewBuilder func correctionSuggestions(_ seg:LiveSegment)->some View{
         let suggestions=s.suggestionsForEditor(seg)
         VStack(alignment:.leading,spacing:6){
@@ -4793,6 +4896,10 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         fileMenu.addItem(withTitle:studio.tr("شروع تبدیل از ابتدا","Transcribe from beginning"),action:#selector(restartTranscript),keyEquivalent:"").target=self
         fileMenu.addItem(withTitle:studio.tr("بستن پنجره","Close Window"),action:#selector(NSWindow.performClose(_:)),keyEquivalent:"w");fileItem.submenu=fileMenu
         let editItem=NSMenuItem(title:studio.tr("ویرایش","Edit"),action:nil,keyEquivalent:"");main.addItem(editItem);let editMenu=NSMenu(title:studio.tr("ویرایش","Edit"))
+        editMenu.addItem(withTitle:studio.tr("بازگردانی ویرایش","Undo edit"),action:#selector(SegmentNativeTextView.undoTranscriptEdit(_:)),keyEquivalent:"z")
+        let redo=editMenu.addItem(withTitle:studio.tr("انجام دوباره ویرایش","Redo edit"),action:#selector(SegmentNativeTextView.redoTranscriptEdit(_:)),keyEquivalent:"Z")
+        redo.keyEquivalentModifierMask=[.command,.shift]
+        editMenu.addItem(.separator())
         for (title,action,key) in [(studio.tr("برش","Cut"),#selector(NSText.cut(_:)),"x"),(studio.tr("کپی","Copy"),#selector(NSText.copy(_:)),"c"),(studio.tr("چسباندن","Paste"),#selector(NSText.paste(_:)),"v"),(studio.tr("انتخاب همه","Select All"),#selector(NSText.selectAll(_:)),"a")]{editMenu.addItem(withTitle:title,action:action,keyEquivalent:key)}
         editItem.submenu=editMenu
         let viewItem=NSMenuItem(title:studio.tr("نمایش","View"),action:nil,keyEquivalent:"");main.addItem(viewItem);let viewMenu=NSMenu(title:studio.tr("نمایش","View"))
@@ -4819,7 +4926,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         window.toolbar=nil;installMenu();installBrand()
         toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
         window.center()
-        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui")){
+        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui")){
             window.orderBack(nil);window.contentView?.layoutSubtreeIfNeeded()
         }else{window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true);window.makeFirstResponder(host)}
         if !studio.captureMode{
@@ -4890,6 +4997,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             if CommandLine.arguments.contains("--test-workflow-integration"){
                 testWorkflow(folder);return
             }
+            if CommandLine.arguments.contains("--test-editor-history-ui"){testEditorHistoryUI(folder);return}
             if CommandLine.arguments.contains("--test-dictionary-grid-ui"){testDictionaryGridUI(folder);return}
             if CommandLine.arguments.contains("--test-dictionary-ui"){testDictionaryUI(folder);return}
             if CommandLine.arguments.contains("--test-smart-review-ui"){testSmartReview(folder);return}
@@ -5226,6 +5334,68 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             }
         }
         DispatchQueue.main.asyncAfter(deadline:.now()+0.5){waitForMedia(30)}
+    }
+    func testEditorHistoryUI(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("editor-history-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
+        func find(_ v:NSView)->SegmentNativeTextView?{
+            if let e=v as? SegmentNativeTextView,e.isEditable{return e}
+            for child in v.subviews{if let e=find(child){return e}}
+            return nil
+        }
+        guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
+        studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[i+1]));studio.stem=folder.appendingPathComponent("history-demo")
+        let a=LiveSegment(id:"history-a",start:0,end:2,text:"گیت منتقی و مدار",language:"fa")
+        let b=LiveSegment(id:"history-b",start:2,end:4,text:"Logic circuit",language:"en")
+        studio.completed=[a,b];studio.processed=4;studio.jobLanguage="fa";studio.fa=true;studio.page = .transcript;studio.reviewQuery="منتقي";studio.reviewFilterSelection = .unreviewed
+        var memory=CorrectionMemory();memory.learn("منتقی","منطقی",evidence:"sample")
+        studio.correctionMemory=memory;studio.correctionSuggestionsEnabled=true
+        guard studio.reviewMatchingSegments.map(\.id)==[a.id] else{report("FAIL normalized search");return}
+        studio.editingID=a.id
+        func ready(_ attempts:Int){
+            guard self.studio.duration>4 else{
+                guard attempts>0 else{report("FAIL fixture duration: \(self.studio.duration)");return}
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.3){ready(attempts-1)};return
+            }
+            guard let root=self.window.contentView,let editor=find(root) else{report("FAIL native editor");return}
+            let original=a.text
+            editor.insertText("متن تغییر کرده",replacementRange:NSRange(location:0,length:(editor.string as NSString).length))
+            guard self.studio.segmentText(a)=="متن تغییر کرده",self.studio.reviewMatchingSegments.map(\.id)==[a.id] else{report("FAIL native edit/filter pin");return}
+            func key(_ code:UInt16,_ modifiers:NSEvent.ModifierFlags,_ chars:String){
+                if let event=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:modifiers,timestamp:0,windowNumber:self.window.windowNumber,context:nil,characters:chars,charactersIgnoringModifiers:chars,isARepeat:false,keyCode:code){editor.keyDown(with:event)}
+            }
+            key(6,.control,"z")
+            guard self.studio.segmentText(a)==original else{report("FAIL Ctrl Z");return}
+            key(16,.control,"y")
+            guard self.studio.segmentText(a)=="متن تغییر کرده" else{report("FAIL Ctrl Y");return}
+            key(6,.command,"z")
+            guard self.studio.segmentText(a)==original else{report("FAIL Cmd Z");return}
+            key(6,[.command,.shift],"Z")
+            guard self.studio.segmentText(a)=="متن تغییر کرده" else{report("FAIL Cmd Shift Z");return}
+            self.studio.undoEditor()
+            guard let rule=self.studio.suggestionsForEditor(a).first else{report("FAIL suggestion");return}
+            self.studio.applyCorrection(rule,to:a)
+            guard self.studio.segmentText(a)=="گیت منطقی و مدار" else{report("FAIL replace");return}
+            self.studio.undoEditor()
+            guard self.studio.segmentText(a)==original else{report("FAIL undo replacement");return}
+            self.studio.redoEditor()
+            guard self.studio.segmentText(a)=="گیت منطقی و مدار" else{report("FAIL redo replacement");return}
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.4){
+                guard editor.string=="گیت منطقی و مدار",self.studio.reviewQuery=="منتقي" else{report("FAIL displayed edit");return}
+                self.capture(folder.appendingPathComponent("editor-history-fa.png"))
+                let saved=self.studio.finishEditing()
+                guard saved,self.studio.reviewQuery.isEmpty,self.studio.reviewFilterSelection == .unreviewed,self.studio.finishedSearchEditID==a.id,self.studio.editorHistory.undo.isEmpty,self.studio.reviewMatchingSegments.count==2 else{report("FAIL finish search reset: saved=\(saved) query=\(self.studio.reviewQuery) filter=\(self.studio.reviewFilterSelection) anchor=\(String(describing:self.studio.finishedSearchEditID)) history=\(self.studio.editorHistory.undo.count) matches=\(self.studio.reviewMatchingSegments.count) saveStatus=\(self.studio.saveStatus)");return}
+                self.studio.fa=false;self.studio.reviewQuery="Logic"
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+                    self.capture(folder.appendingPathComponent("search-highlight-en.png"))
+                    self.window.setContentSize(NSSize(width:800,height:620))
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.4){
+                        self.capture(folder.appendingPathComponent("toolbar-narrow.png"))
+                        report("PASS: native typing, Ctrl Z/Y and Cmd Z/Shift Z, undo/redo suggestion, editor sync, normalized search pin and finish reset, retained filter, FA/EN and compact layout")
+                    }
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.7){ready(30)}
     }
     func testDictionaryGridUI(_ folder:URL){
         func report(_ value:String){try? value.write(to:folder.appendingPathComponent("dictionary-grid-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
@@ -6151,6 +6321,17 @@ if CommandLine.arguments.contains("--test-dictionary-grid"){
     precondition(StudioView.dictionaryColumns(1604)==4)
     print("PASS dictionary grid: 1–4 columns at responsive breakpoints");exit(0)
 }
+if CommandLine.arguments.contains("--test-editor-history"){
+    var h=EditorHistory();h.record("a");h.record("b")
+    precondition(h.backward("c")=="b" && h.backward("b")=="a" && h.backward("a")==nil)
+    precondition(h.forward("a")=="b");h.record("b");precondition(h.redo.isEmpty)
+    for i in 0..<250{h.record(String(i))}
+    precondition(h.undo.count==200)
+    let text="گيت منتقي، گیت منتقی Logic"
+    precondition(TranscriptSearchMatch.ranges("منتقی",in:text).count==2 && TranscriptSearchMatch.matches("logic",in:text))
+    precondition(!TranscriptSearchMatch.matches("absent",in:text))
+    print("PASS editor history, redo invalidation, history limit, normalized Persian/English search");exit(0)
+}
 if CommandLine.arguments.contains("--test-correction-suggestions"){
     var m=CorrectionMemory()
     m.learn("گیت منتقی","گیت منطقی",evidence:"one")
@@ -6345,5 +6526,5 @@ if CommandLine.arguments.contains("--test-timecode"){
 let app=NSApplication.shared
 let delegate=AppDelegate()
 app.delegate=delegate
-app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui")) ? .accessory:.regular)
+app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui")) ? .accessory:.regular)
 app.run()

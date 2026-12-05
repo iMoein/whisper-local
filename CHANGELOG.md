@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.9.3 — Editor history and streamlined toolbar
+
+- Per-edit-session undo/redo with Ctrl+Z/Y, Cmd+Z/Shift+Z and visible controls, including dictionary replacements. Keep the last 200 changes in memory.
+- Normalize Persian search variants, highlight results, keep editing records visible and clear the query after saving a changed segment while preserving compatible status filters.
+- Collapse suggestions by default; use shared styled popovers for Jump and Export, remove redundant View dropdown, and unify the workspace header controls.
+
 ## 2.9.2 — Editor controls and replacement suggestions
 
 - Unify pause, resume with five-second rewind, and loop controls using the same button style. Resume is unavailable when click-to-pause is off.
