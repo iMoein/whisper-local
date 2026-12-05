@@ -5906,7 +5906,13 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
         studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[i+1]));studio.changeVolume(0)
         studio.stem=folder.appendingPathComponent("timing-demo")
-        let words=(0..<48).map{i in TimedWord(text:"کلمه "+String(i+1),start:0.5+Double(i)*0.19,end:0.5+Double(i+1)*0.19)}
+        var words:[TimedWord]=[]
+        for i in 0..<48{
+            let start:Double=0.5+Double(i)*0.19
+            let end:Double=0.5+Double(i+1)*0.19
+            let label="کلمه "+String(i+1)
+            words.append(TimedWord(text:label,start:start,end:end))
+        }
         let seg=LiveSegment(id:"timing-demo",start:0.5,end:10,text:words.map(\.text).joined(separator:" "),language:"fa",words:words)
         func ready(_ attempts:Int){
             guard self.studio.duration>10 else{if attempts>0{DispatchQueue.main.asyncAfter(deadline:.now()+0.3){ready(attempts-1)}}else{report("FAIL duration")};return}
