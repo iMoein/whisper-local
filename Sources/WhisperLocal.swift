@@ -103,6 +103,12 @@ struct TimedWord:Codable,Equatable{
     let start:Double
     let end:Double
 }
+enum WordTimingNavigation{
+    static func activeIndex(_ words:[TimedWord],at time:Double)->Int?{
+        guard time.isFinite else{return nil}
+        return words.firstIndex{time >= $0.start && time < $0.end}
+    }
+}
 struct LiveSegment: Codable, Identifiable, Equatable {
     let id:String
     let start:Double
@@ -609,7 +615,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.10.1"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.10.2"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -1261,6 +1267,9 @@ final class Studio: ObservableObject {
             if clamped != editorRewindSeconds{editorRewindSeconds=clamped}
             if !captureMode{UserDefaults.standard.set(clamped,forKey:"editorRewindSeconds")}
         }
+    }
+    @Published var showOriginalWordTiming=UserDefaults.standard.object(forKey:"showOriginalWordTiming") as? Bool ?? true{
+        didSet{if !captureMode{UserDefaults.standard.set(showOriginalWordTiming,forKey:"showOriginalWordTiming")}}
     }
     private var editorPausedID:String?
     func cancelEditorAutoResume(){editorPausedID=nil}
@@ -4251,21 +4260,60 @@ struct StudioView:View {
     @ViewBuilder func wordTimingPanel(_ seg:LiveSegment)->some View{
         let words=seg.validWords
         if !words.isEmpty{
-            VStack(alignment:.leading,spacing:5){
-                Text(t("زمان کلمات متن خام · آزمایشی","Original word timing · experimental")).font(uiFont(10,.medium)).foregroundStyle(.secondary)
-                ScrollView(.horizontal,showsIndicators:true){
-                    HStack(spacing:5){
-                        ForEach(words.indices,id:\.self){i in
-                            let w=words[i],active=s.playbackTime>=w.start && s.playbackTime<w.end
-                            Button{s.seekSegment(seg,to:w.start,resume:true)}label:{
-                                VStack(spacing:3){
-                                    Text(w.text).font(uiFont(12,.medium)).lineLimit(1)
-                                    Text(localizedDigits(TranscriptExport.stamp(w.start).replacingOccurrences(of:",",with:"."))).font(.system(size:9,design:.monospaced))
-                                }.padding(7).background(active ? accent.opacity(0.23):raised,in:RoundedRectangle(cornerRadius:7))
-                                    .foregroundStyle(active ? accent:Color.primary)
-                            }.buttonStyle(.plain).help(localizedDigits(TranscriptExport.stamp(w.start))+" – "+localizedDigits(TranscriptExport.stamp(w.end)))
+            let activeIndex=WordTimingNavigation.activeIndex(words,at:s.playbackTime)
+            VStack(alignment:.leading,spacing:6){
+                Button{
+                    withAnimation(.easeInOut(duration:0.15)){s.showOriginalWordTiming.toggle()}
+                }label:{
+                    HStack(spacing:6){
+                        Image(systemName:"waveform.path").foregroundStyle(accent)
+                        Text(t("زمان کلمات متن خام","Original word timing")).font(uiFont(11,.medium))
+                        Text(localizedDigits(String(words.count))).font(uiFont(10,.medium)).foregroundStyle(.secondary)
+                        Spacer(minLength:0)
+                        if s.showOriginalWordTiming{
+                            Label(t("همگام با پخش","Follow playback"),systemImage:"link.circle.fill").font(uiFont(10)).foregroundStyle(accent)
                         }
-                    }.padding(.bottom,5)
+                        Image(systemName:s.showOriginalWordTiming ? "chevron.up":"chevron.down").font(.system(size:10,weight:.medium)).foregroundStyle(.secondary)
+                    }.padding(.horizontal,9).frame(height:30)
+                        .background(raised,in:RoundedRectangle(cornerRadius:7))
+                        .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(outline)).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .help(t("نمایش یا پنهان کردن زمان کلمات خام؛ زمان‌ها تخمینی هستند.","Show or hide approximate original word timestamps."))
+                    .accessibilityLabel(t("زمان کلمات متن خام","Original word timing"))
+                    .accessibilityValue(s.showOriginalWordTiming ? t("باز","Expanded"):t("جمع‌شده","Collapsed"))
+                if s.showOriginalWordTiming{
+                    ScrollViewReader{proxy in
+                        ScrollView(.horizontal,showsIndicators:true){
+                            HStack(spacing:5){
+                                ForEach(words.indices,id:\.self){i in
+                                    let w=words[i],active=activeIndex==i
+                                    Button{s.cancelEditorAutoResume();s.seekSegment(seg,to:w.start,resume:true)}label:{
+                                        VStack(spacing:3){
+                                            Text(w.text).font(uiFont(12,.medium)).lineLimit(1)
+                                            Text(localizedDigits(TranscriptExport.stamp(w.start).replacingOccurrences(of:",",with:".")))
+                                                .font(uiFont(10,.medium)).monospacedDigit().foregroundStyle(active ? accent:Color.secondary)
+                                                .environment(\.layoutDirection,.leftToRight)
+                                        }.padding(7).background(active ? accent.opacity(0.23):raised,in:RoundedRectangle(cornerRadius:7))
+                                            .foregroundStyle(active ? accent:Color.primary)
+                                            .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(active ? accent.opacity(0.7):outline))
+                                    }.buttonStyle(.plain)
+                                        .help(localizedDigits(TranscriptExport.stamp(w.start))+" – "+localizedDigits(TranscriptExport.stamp(w.end)))
+                                        .accessibilityAddTraits(active ? .isSelected:[])
+                                        .id(i)
+                                }
+                            }.padding(.bottom,5)
+                        }
+                        // Follow only when the active word changes, not on
+                        // every audio tick. During silence keep the last view.
+                        .onChange(of:activeIndex,initial:true){_,index in
+                            if let index=index{proxy.scrollTo(index,anchor:.center)}
+                        }
+                        .onChange(of:seg.id){_,_ in
+                            proxy.scrollTo(activeIndex ?? 0,anchor:.center)
+                        }
+                        .accessibilityIdentifier("original-word-timing-scroll")
+                    }
+                    .id(seg.id)
                 }
             }
         }else{
@@ -5435,7 +5483,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         }
         toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
         window.center()
-        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui")){
+        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui") || CommandLine.arguments.contains("--test-word-timing-ui")){
             window.orderBack(nil);window.contentView?.layoutSubtreeIfNeeded()
         }else{window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true);window.makeFirstResponder(host)}
         if !studio.captureMode{
@@ -5506,6 +5554,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             if CommandLine.arguments.contains("--test-workflow-integration"){
                 testWorkflow(folder);return
             }
+            if CommandLine.arguments.contains("--test-word-timing-ui"){testWordTimingUI(folder);return}
             if CommandLine.arguments.contains("--test-next-edit-ui"){testNextEditUI(folder);return}
             if CommandLine.arguments.contains("--test-project-workspace-ui"){testProjectWorkspaceUI(folder);return}
             if CommandLine.arguments.contains("--test-editor-miniplayer-ui"){testEditorMiniplayerUI(folder);return}
@@ -5846,6 +5895,59 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             }
         }
         DispatchQueue.main.asyncAfter(deadline:.now()+0.5){waitForMedia(30)}
+    }
+    func testWordTimingUI(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("word-timing-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
+        func scroll(_ v:NSView)->NSScrollView?{
+            if let sc=v as? NSScrollView,let doc=sc.documentView,doc.frame.width>sc.contentSize.width+150,sc.contentSize.width>100{return sc}
+            for child in v.subviews{if let sc=scroll(child){return sc}}
+            return nil
+        }
+        guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
+        studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[i+1]));studio.changeVolume(0)
+        studio.stem=folder.appendingPathComponent("timing-demo")
+        let words=(0..<48).map{i in TimedWord(text:"کلمه "+String(i+1),start:0.5+Double(i)*0.19,end:0.5+Double(i+1)*0.19)}
+        let seg=LiveSegment(id:"timing-demo",start:0.5,end:10,text:words.map(\.text).joined(separator:" "),language:"fa",words:words)
+        func ready(_ attempts:Int){
+            guard self.studio.duration>10 else{if attempts>0{DispatchQueue.main.asyncAfter(deadline:.now()+0.3){ready(attempts-1)}}else{report("FAIL duration")};return}
+            self.studio.fa=true;self.studio.page = .transcript;self.studio.jobLanguage="fa";self.studio.completed=[seg];self.studio.processed=10
+            self.studio.inspectorVisible=false;self.studio.reviewToolsVisible=false;self.studio.playbackCaptionVisible=false
+            self.studio.showOriginalWordTiming=true;self.studio.editingID=seg.id
+            self.studio.seekSegment(seg,to:words[0].start+0.02,resume:false)
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.7){
+                guard let root=self.window.contentView,let sc=scroll(root) else{report("FAIL no horizontal native scroll");return}
+                let first=sc.documentVisibleRect.midX
+                self.capture(folder.appendingPathComponent("word-timing-start-fa.png"))
+                self.studio.seekSegment(seg,to:words[40].start+0.02,resume:true)
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
+                    guard let root=self.window.contentView,let sc=scroll(root),abs(sc.documentVisibleRect.midX-first)>150,
+                          self.studio.playing,let active=WordTimingNavigation.activeIndex(words,at:self.studio.playbackTime),active>=40 else{report("FAIL follow scroll: "+String(describing:scroll(self.window.contentView!)?.documentVisibleRect));return}
+                    print("FA scroll center: "+String(Double(first))+" -> "+String(Double(sc.documentVisibleRect.midX)))
+                    self.studio.playSegment(seg)
+                    self.capture(folder.appendingPathComponent("word-timing-late-fa.png"))
+                    self.studio.showOriginalWordTiming=false
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.4){
+                        guard let root=self.window.contentView,scroll(root)==nil else{report("FAIL collapsed scroll still mounted");return}
+                        self.capture(folder.appendingPathComponent("word-timing-collapsed-fa.png"))
+                        self.studio.fa=false;self.studio.showOriginalWordTiming=true
+                        self.studio.seekSegment(seg,to:words[0].start+0.02,resume:false)
+                        DispatchQueue.main.asyncAfter(deadline:.now()+0.55){
+                            guard let root=self.window.contentView,let sc=scroll(root) else{report("FAIL EN scroll");return}
+                            let enFirst=sc.documentVisibleRect.midX
+                            self.studio.seekSegment(seg,to:words[40].start+0.02,resume:false)
+                            DispatchQueue.main.asyncAfter(deadline:.now()+0.55){
+                                guard let root=self.window.contentView,let sc=scroll(root),abs(sc.documentVisibleRect.midX-enFirst)>150,
+                                      self.studio.completed.first?.words==words else{report("FAIL EN follow or raw timing mutation");return}
+                                print("EN scroll center: "+String(Double(enFirst))+" -> "+String(Double(sc.documentVisibleRect.midX)))
+                                self.capture(folder.appendingPathComponent("word-timing-late-en.png"))
+                                report("PASS: actual horizontal scroll follows AVPlayer time in RTL/LTR; collapsed view unmounted, expanded view follows seek, original word timings unchanged")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.5){ready(30)}
     }
     func testNextEditUI(_ folder:URL){
         func report(_ value:String){try? value.write(to:folder.appendingPathComponent("next-edit-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
@@ -7026,6 +7128,18 @@ if CommandLine.arguments.contains("--test-dictionary-grid"){
     precondition(StudioView.dictionaryColumns(1604)==4)
     print("PASS dictionary grid: 1–4 columns at responsive breakpoints");exit(0)
 }
+if CommandLine.arguments.contains("--test-word-timing"){
+    let words=[TimedWord(text:"one",start:1,end:2),TimedWord(text:"two",start:2,end:3),TimedWord(text:"three",start:4,end:5)]
+    precondition(WordTimingNavigation.activeIndex(words,at:0.9)==nil)
+    precondition(WordTimingNavigation.activeIndex(words,at:1)==0)
+    precondition(WordTimingNavigation.activeIndex(words,at:2)==1)
+    precondition(WordTimingNavigation.activeIndex(words,at:3.5)==nil)
+    precondition(WordTimingNavigation.activeIndex(words,at:4.9)==2)
+    precondition(WordTimingNavigation.activeIndex(words,at:5)==nil)
+    precondition(WordTimingNavigation.activeIndex(words,at:.nan)==nil)
+    precondition(WordTimingNavigation.activeIndex([],at:1)==nil)
+    print("PASS word timing boundaries, silence, invalid time and empty list");exit(0)
+}
 if CommandLine.arguments.contains("--test-next-edit"){
     let a=LiveSegment(id:"a",start:0,end:1,text:"a",language:"en")
     let b=LiveSegment(id:"b",start:1,end:2,text:"b",language:"en")
@@ -7276,5 +7390,5 @@ if CommandLine.arguments.contains("--test-timecode"){
 let app=NSApplication.shared
 let delegate=AppDelegate()
 app.delegate=delegate
-app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui")) ? .accessory:.regular)
+app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui") || CommandLine.arguments.contains("--test-word-timing-ui")) ? .accessory:.regular)
 app.run()

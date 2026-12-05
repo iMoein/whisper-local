@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.10.2 — Follow original word timing
+
+- Expand or collapse original word timestamps, with a persistent display preference. Follow the active word horizontally while playing or seeking, and keep the last scroll position through silence.
+- Use the application typeface for localized word timestamps and preserve original timing data. No changes to the transcription engine or correction-learning behavior.
+
 ## 2.10.1 — Save and next, recent project management
 
 - Save and edit the next chronological non-excluded segment, with playback from its start. Never advance on save failure; approval remains independent.
