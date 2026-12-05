@@ -56,11 +56,6 @@ codesign --force --sign - "$APP/Contents/Resources/Engine/whisper-worker"
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 bash Scripts/verify-runtime.sh "$APP"
-mkdir -p "$BUILD/dmg"
-# Remove only the previous generated bundle to prevent stale resources.
-rm -rf "$BUILD/dmg/Whisper Local.app"
-ditto "$APP" "$BUILD/dmg/Whisper Local.app"
-ln -sfn /Applications "$BUILD/dmg/Applications"
-hdiutil create -ov -volname "Whisper Local" -srcfolder "$BUILD/dmg" -format UDZO "$BUILD/Whisper-Local-$VERSION-macOS-arm64.dmg"
-ditto -c -k --sequesterRsrc --keepParent "$APP" "$BUILD/Whisper-Local-$VERSION-macOS-arm64.zip"
-(cd "$BUILD" && shasum -a 256 "Whisper-Local-$VERSION-macOS-arm64.dmg" "Whisper-Local-$VERSION-macOS-arm64.zip" > SHA256SUMS.txt)
+# Package on a fresh local temporary volume staging path. A transient
+# DiskImages resource lock must not invalidate an otherwise verified build.
+bash Scripts/package-release.sh "$APP" "$BUILD" "$VERSION"
