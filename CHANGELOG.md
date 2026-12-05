@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.9.4 — In-editor player and focused sidebar
+
+- Move undo and redo next to the editor header. Add a shared-player segment scrubber with elapsed/total time and configurable 0–30 second outside-click rewind (default 5), persisted locally.
+- Ask for confirmation before restoring original text or excluding a segment; original audio and raw text remain intact.
+- Move transcript search to the sidebar and show compact review progress there when the central review timeline is collapsed or hidden.
+
 ## 2.9.3 — Editor history and streamlined toolbar
 
 - Per-edit-session undo/redo with Ctrl+Z/Y, Cmd+Z/Shift+Z and visible controls, including dictionary replacements. Keep the last 200 changes in memory.

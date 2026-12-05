@@ -6,7 +6,9 @@
 
 Whisper Local converts audio and video speech to timestamped text on your Mac without a cloud transcription service. It has a bilingual, native SwiftUI interface with Persian RTL and English LTR layouts, and uses the Metal-accelerated whisper.cpp engine.
 
-## Version 2.9.3 — Editor history and streamlined toolbar
+## Version 2.9.4 — In-editor player and focused sidebar
+
+The segment editor has a scrubber and adjustable automatic rewind (0–30 seconds). Restore/exclude actions require confirmation; transcript search and collapsed review progress are available in the sidebar.
 
 Undo and redo within an editing session with Ctrl+Z/Y or Cmd+Z/Shift+Z, highlight search results, clear the query after finishing a changed edit, and expand replacement suggestions only when needed. Jump and Export use the shared popover style.
 

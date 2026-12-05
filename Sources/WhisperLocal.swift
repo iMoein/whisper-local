@@ -536,7 +536,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.9.3"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.9.4"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -783,11 +783,11 @@ final class Studio: ObservableObject {
     @Published private(set) var finishedSearchEditID:String?
     func undoEditor(){
         guard let id=editingID,let seg=completed.first(where:{$0.id==id}),let value=editorHistory.backward(segmentText(seg)) else{return}
-        applyingHistory=true;edit(seg,value);applyingHistory=false
+        cancelEditorAutoResume();applyingHistory=true;edit(seg,value);applyingHistory=false
     }
     func redoEditor(){
         guard let id=editingID,let seg=completed.first(where:{$0.id==id}),let value=editorHistory.forward(segmentText(seg)) else{return}
-        applyingHistory=true;edit(seg,value);applyingHistory=false
+        cancelEditorAutoResume();applyingHistory=true;edit(seg,value);applyingHistory=false
     }
     func finishEditing()->Bool{
         let id=editingID
@@ -1093,7 +1093,35 @@ final class Studio: ObservableObject {
     @Published var autoResumeEditor=UserDefaults.standard.object(forKey:"autoResumeEditor") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(autoResumeEditor,forKey:"autoResumeEditor")};if !autoResumeEditor{editorPausedID=nil}}
     }
+    static func clampedEditorRewind(_ value:Int)->Int{max(0,min(30,value))}
+    @Published var editorRewindSeconds=Studio.clampedEditorRewind(UserDefaults.standard.object(forKey:"editorRewindSeconds") as? Int ?? 5){
+        didSet{
+            let clamped=Self.clampedEditorRewind(editorRewindSeconds)
+            if clamped != editorRewindSeconds{editorRewindSeconds=clamped}
+            if !captureMode{UserDefaults.standard.set(clamped,forKey:"editorRewindSeconds")}
+        }
+    }
     private var editorPausedID:String?
+    func cancelEditorAutoResume(){editorPausedID=nil}
+    func editorResumeTarget(_ seg:LiveSegment)->Double{
+        max(segmentBounds(seg).0,playbackTime-Double(Self.clampedEditorRewind(editorRewindSeconds)))
+    }
+    func miniPlayerPosition(_ seg:LiveSegment)->Double{
+        let bounds=segmentBounds(seg)
+        return activeSegmentID==seg.id || (playbackTime>=bounds.0 && playbackTime<=bounds.1) ? max(0,min(bounds.1-bounds.0,playbackTime-bounds.0)):0
+    }
+    func scrubEditor(_ seg:LiveSegment,relative:Double,resume:Bool){
+        guard relative.isFinite,editingID==seg.id else{return}
+        cancelEditorAutoResume()
+        seekSegment(seg,to:segmentBounds(seg).0+relative,resume:resume)
+    }
+    // Destructive commands from the UI must be explicitly confirmed.
+    func performSegmentChange(_ seg:LiveSegment,restoreRaw:Bool,confirmed:Bool){
+        guard confirmed,completed.contains(where:{$0.id==seg.id}) else{return}
+        cancelEditorAutoResume()
+        if restoreRaw{edit(seg,seg.text)}
+        else if !excludedIDs.contains(seg.id){toggleExclusion(seg)}
+    }
     @Published var correctionLearning=UserDefaults.standard.object(forKey:"correctionLearning") as? Bool ?? true{
         didSet{if !captureMode{UserDefaults.standard.set(correctionLearning,forKey:"correctionLearning")};if !correctionLearning{correctionDirty.removeAll()}}
     }
@@ -1161,7 +1189,7 @@ final class Studio: ObservableObject {
     func resumeAfterEditorClick(_ seg:LiveSegment){
         guard autoResumeEditor,pauseOnEditorClick,editorPausedID==seg.id,editingID==seg.id,!playing,audio != nil,page == .transcript,!dialogOpen else{return}
         editorPausedID=nil
-        seekSegment(seg,to:max(seg.start,playbackTime-5),resume:true)
+        seekSegment(seg,to:editorResumeTarget(seg),resume:true)
     }
     @Published var loopWhileEditing=UserDefaults.standard.object(forKey:"loopWhileEditing") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(loopWhileEditing,forKey:"loopWhileEditing")}}
@@ -2857,7 +2885,15 @@ struct StudioView:View {
                         sidebarRow(.dictionary,t("فرهنگ اصلاحات","Corrections"),"book.closed")
                         sidebarRow(.settings,t("تنظیمات","Settings"),"gearshape")
                         sidebarRow(.about,t("درباره","About"),"info.circle")
-                        Spacer()
+                        if (s.page ?? .transcript) == .transcript && s.segmentCount>0{
+                            ScrollView{
+                                VStack(alignment:.leading,spacing:9){
+                                    sidebarSearch
+                                    if !s.completed.isEmpty && (!s.reviewToolsVisible || !(reviewProgressOverride ?? (w.transcript>=650))){sidebarReviewProgress}
+                                }.padding(.vertical,2)
+                            }.scrollIndicators(.automatic).frame(maxHeight:.infinity)
+                        }
+                        Spacer(minLength:0)
                         if let release=s.updateRelease{
                             Button{s.page = .settings}label:{
                                 HStack(spacing:7){
@@ -2906,6 +2942,15 @@ struct StudioView:View {
         .environment(\.layoutDirection,s.fa ? .rightToLeft:.leftToRight)
         .environment(\.locale,Locale(identifier:s.fa ? "fa_IR":"en_US"))
         .frame(minWidth:780,minHeight:580)
+        .alert(segmentConfirmation?.restoreRaw == true ? t("بازگرداندن متن خام؟","Restore original text?"):t("حذف قطعه از خروجی؟","Exclude segment from output?"),
+            isPresented:Binding(get:{segmentConfirmation != nil},set:{if !$0{segmentConfirmation=nil}}),presenting:segmentConfirmation){request in
+                Button(t("انصراف","Cancel"),role:.cancel){segmentConfirmation=nil}
+                Button(request.restoreRaw ? t("بازگردانی","Restore"):t("حذف از خروجی","Exclude"),role:.destructive){
+                    s.performSegmentChange(request.seg,restoreRaw:request.restoreRaw,confirmed:true);segmentConfirmation=nil
+                }
+            }message:{request in
+                Text(request.restoreRaw ? t("اصلاحات این قطعه با متن اولیه جایگزین می‌شوند.","Edits in this segment will be replaced by the original text."):t("قطعه از خروجی کنار گذاشته می‌شود و از فیلتر حذف‌شده‌ها قابل بازگردانی است. فایل صوتی و متن خام محفوظ می‌مانند.","This segment is excluded from output and can be restored from the Excluded filter. Audio and original text remain intact."))
+            }
         .sheet(isPresented:$s.previewOpen,onDismiss:{s.closeEnhancementPreview()}){
             EnhancementPreviewSheet(s:s,preview:s.preview,start:Studio.clock(s.parseStart() ?? 0))
         }
@@ -3424,20 +3469,54 @@ struct StudioView:View {
         }.padding(3).background(base,in:RoundedRectangle(cornerRadius:10))
             .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(outline))
     }
-    var transcriptSearch:some View{
-        HStack(spacing:9){
-            Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
-            TranscriptSearchInput(value:$s.reviewQuery,rtl:s.fa,placeholder:t("جستجو در متن","Search transcript")).frame(maxWidth:.infinity).frame(height:24)
+    var sidebarSearch:some View{
+        VStack(alignment:.leading,spacing:7){
+            Label(t("جستجو در متن","Search transcript"),systemImage:"magnifyingglass").font(uiFont(11,.semibold)).foregroundStyle(accent)
+            HStack(spacing:4){
+                TranscriptSearchInput(value:$s.reviewQuery,rtl:s.fa,placeholder:t("جستجو…","Search…")).frame(maxWidth:.infinity).frame(height:24)
+                if !search.isEmpty{Button{search=""}label:{Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)}.buttonStyle(.plain).help(t("پاک کردن جستجو","Clear search"))}
+            }.padding(.horizontal,7).frame(height:32).background(base,in:RoundedRectangle(cornerRadius:7))
+                .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(outline))
             if !search.isEmpty || reviewFilter != .all{
-                Text(localizedDigits(String(matchingSegments.count))).font(uiFont(11,.medium)).foregroundStyle(.secondary)
+                Text(localizedDigits(String(matchingSegments.count))+t(" نتیجه"," results")).font(uiFont(10,.medium)).foregroundStyle(.secondary)
+                Button{if s.editingID != nil && !s.finishEditing(){return};reviewFilter = .all;search=""}label:{
+                    Label(t("پاک کردن فیلترها","Clear filters"),systemImage:"xmark.circle").font(uiFont(10,.medium)).foregroundStyle(accent)
+                }.buttonStyle(.plain)
             }
-            if !search.isEmpty{
-                Button{search=""}label:{Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)}.buttonStyle(.plain)
-                    .accessibilityLabel(t("پاک کردن جستجو","Clear search"))
+            Button{followPlayback.toggle()}label:{
+                Label(t("دنبال کردن پخش","Follow playback"),systemImage:followPlayback ? "link.circle.fill":"link.circle")
+                    .font(uiFont(10,.medium)).foregroundStyle(followPlayback ? accent:Color.secondary)
+                    .frame(maxWidth:.infinity,alignment:.leading).padding(6).background(base,in:RoundedRectangle(cornerRadius:6))
+            }.buttonStyle(.plain).accessibilityAddTraits(followPlayback ? .isSelected:[])
+        }.padding(9).background(raised,in:RoundedRectangle(cornerRadius:10))
+            .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(outline))
+            .accessibilityIdentifier("sidebar-transcript-search")
+    }
+    var sidebarReviewProgress:some View{
+        let timeline=s.reviewTimeline
+        let current=s.completed.first(where:{$0.id==s.editingID})?.start ?? s.playbackTime
+        return VStack(alignment:.leading,spacing:7){
+            HStack(spacing:4){
+                Text(t("پیشرفت بازبینی","Review progress")).font(uiFont(10,.semibold)).lineLimit(1).minimumScaleFactor(0.75)
+                Spacer(minLength:0)
+                Text(localizedDigits(String(Int(timeline.fraction*100)))+"%").font(uiFont(12,.semibold).monospacedDigit()).foregroundStyle(accent)
             }
-        }.padding(.horizontal,10).frame(height:33)
-            .background(base,in:RoundedRectangle(cornerRadius:8))
-            .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
+            ProgressView(value:timeline.fraction).tint(.green).accessibilityLabel(t("درصد بازبینی","Review percentage"))
+            reviewTrack(timeline,current)
+            reviewMetric(t("بازبینی‌شده","Reviewed"),timeline.reviewedSeconds,.green)
+            reviewMetric(t("باقی از متن آماده","Remaining"),timeline.remainingSeconds,.primary)
+            reviewMetric(t("ویرایش‌شده","Edited"),timeline.editedSeconds,.orange)
+            HStack(spacing:4){
+                reviewJumpButton(t("اولین بخش بررسی‌نشده","First unreviewed segment"),"backward.end",timeline.firstPending)
+                reviewJumpButton(t("بخش بعدی بررسی‌نشده","Next unreviewed segment"),"forward.end",timeline.nextPending(after:current))
+                reviewJumpButton(t("موقعیت فعلی پخش","Current playback position"),"scope",timeline.target(at:s.playbackTime),seekToStart:false)
+            }
+            Button{withAnimation(.easeInOut(duration:0.15)){s.reviewToolsVisible=true;reviewProgressOverride=true}}label:{
+                Label(t("نمایش جزئیات","Show details"),systemImage:"arrow.up.left.and.arrow.down.right").font(uiFont(10,.medium)).foregroundStyle(accent)
+            }.buttonStyle(.plain)
+        }.padding(9).background(raised,in:RoundedRectangle(cornerRadius:10))
+            .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(outline))
+            .accessibilityIdentifier("sidebar-review-progress")
     }
     func reviewToolsToggle(_ width:CGFloat)->some View{
         let visible=s.reviewToolsVisible
@@ -3473,38 +3552,8 @@ struct StudioView:View {
             }
             if s.segmentCount>0 && s.reviewToolsVisible{
                 reviewChips(width)
-                if !s.completed.isEmpty{reviewProgress(width)}
-                HStack(spacing:7){
-                    transcriptSearch
-                    if width<500 && (reviewFilter != .all || !search.isEmpty){
-                        Button{if s.editingID != nil && !s.finishEditing(){return};reviewFilter = .all;search=""}label:{
-                            Image(systemName:"xmark.circle").foregroundStyle(accent).frame(width:30,height:33)
-                                .background(base,in:RoundedRectangle(cornerRadius:8))
-                                .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
-                        }.buttonStyle(.plain).help(t("پاک کردن فیلترها","Clear filters"))
-                            .accessibilityLabel(t("پاک کردن فیلترها","Clear filters"))
-                    }
-                    Button{followPlayback.toggle()}label:{
-                        HStack(spacing:5){
-                            Image(systemName:followPlayback ? "link.circle.fill":"link.circle")
-                            if width>=490{Text(t("دنبال کردن پخش","Follow playback")).font(uiFont(11,.medium)).lineLimit(1)}
-                        }.padding(.horizontal,9).frame(height:33)
-                            .foregroundStyle(followPlayback ? accent:Color.secondary)
-                            .background(followPlayback ? accent.opacity(0.10):base,in:RoundedRectangle(cornerRadius:8))
-                            .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(followPlayback ? accent.opacity(0.3):outline))
-                    }.buttonStyle(.plain).help(t("پیمایش خودکار فهرست هنگام پخش (مستقل از متن بالای پلیر)","Auto-scroll list during playback (independent of playback transcript)"))
-                        .accessibilityLabel(t("دنبال کردن پخش","Follow playback"))
-                        .accessibilityAddTraits(followPlayback ? .isSelected:[])
-                }
-                if width>=500 && (reviewFilter != .all || !search.isEmpty){
-                    HStack{
-                        Text(localizedDigits(String(matchingSegments.count))+t(" نتیجه"," results")).font(uiFont(11)).foregroundStyle(.secondary)
-                        Spacer()
-                        Button{if s.editingID != nil && !s.finishEditing(){return};reviewFilter = .all;search=""}label:{
-                            Label(t("پاک کردن فیلترها","Clear filters"),systemImage:"xmark.circle").font(uiFont(11,.medium))
-                        }.buttonStyle(.plain).foregroundStyle(accent)
-                    }
-                }
+                if !s.completed.isEmpty && (reviewProgressOverride ?? (width>=650)){reviewProgress(width)}
+
             }
         }.padding(width<500 ? 8:11)
             .background(surface,in:RoundedRectangle(cornerRadius:13))
@@ -3580,7 +3629,7 @@ struct StudioView:View {
                 }
             }
         }.frame(maxWidth:.infinity,maxHeight:.infinity)
-        .onChange(of:s.editingID){_,_ in editorSuggestionsExpanded=false;showAllEditorSuggestions=false}
+        .onChange(of:s.editingID){_,_ in editorSuggestionsExpanded=false;showAllEditorSuggestions=false;editorScrubValue=nil}
         .onExitCommand{deselectEditor()}
         .onDrop(of:[UTType.fileURL.identifier],isTargeted:nil){providers in
             guard !s.busy,!s.autoStarting,let provider=providers.first else{return false}
@@ -3708,14 +3757,24 @@ struct StudioView:View {
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).help(title).accessibilityLabel(title)
     }
+    struct SegmentConfirmation:Identifiable{
+        let seg:LiveSegment
+        let restoreRaw:Bool
+        var id:String{seg.id+(restoreRaw ? "-restore":"-exclude")}
+    }
+    @State private var segmentConfirmation:SegmentConfirmation?
+    func requestSegmentChange(_ seg:LiveSegment,restoreRaw:Bool){
+        s.cancelEditorAutoResume()
+        segmentConfirmation=SegmentConfirmation(seg:seg,restoreRaw:restoreRaw)
+    }
     func segmentActions(_ seg:LiveSegment,pending:Bool,editing:Bool)->some View{
         HStack(spacing:6){
             if pending{Text(t("موقت","Live draft")).font(uiFont(10)).foregroundStyle(.secondary)}
             else if editing{
                 if s.edits[seg.id] != nil{
-                    editorIcon("arrow.uturn.backward",t("بازگرداندن متن خام","Restore original text")){s.edit(seg,seg.text)}
+                    editorIcon("arrow.uturn.backward",t("بازگرداندن متن خام","Restore original text")){requestSegmentChange(seg,restoreRaw:true)}
                 }
-                editorIcon("trash",t("حذف از متن نهایی (قابل بازگردانی)","Exclude from transcript (reversible)"),color:.red){s.toggleExclusion(seg)}
+                editorIcon("trash",t("حذف از متن نهایی (قابل بازگردانی)","Exclude from transcript (reversible)"),color:.red){requestSegmentChange(seg,restoreRaw:false)}
                 editorIcon("xmark",t("خروج از انتخاب و حفظ تغییرات (Esc)","Deselect and keep changes (Esc)")){deselectEditor()}
                 Button{deselectEditor()}label:{
                     Label(t("پایان ویرایش","Done"),systemImage:"checkmark").font(uiFont(11,.semibold))
@@ -3744,10 +3803,10 @@ struct StudioView:View {
                         .buttonStyle(.plain).help(t("خروج از انتخاب و حفظ تغییرات (Esc)","Deselect and keep changes (Esc)"))
                         .accessibilityLabel(t("خروج از انتخاب","Deselect segment"))
                 }
-                Button{s.toggleExclusion(seg)}label:{Image(systemName:"trash").frame(width:27,height:27).foregroundStyle(Color.red.opacity(0.85)).background(raised,in:RoundedRectangle(cornerRadius:7))}
+                Button{requestSegmentChange(seg,restoreRaw:false)}label:{Image(systemName:"trash").frame(width:27,height:27).foregroundStyle(Color.red.opacity(0.85)).background(raised,in:RoundedRectangle(cornerRadius:7))}
                     .buttonStyle(.plain).help(t("حذف از متن نهایی (قابل بازگردانی)","Exclude from transcript (reversible)"))
                 if s.edits[seg.id] != nil{
-                    Button{s.edit(seg,seg.text)}label:{Image(systemName:"arrow.uturn.backward").frame(width:27,height:27).background(raised,in:RoundedRectangle(cornerRadius:7))}
+                    Button{requestSegmentChange(seg,restoreRaw:true)}label:{Image(systemName:"arrow.uturn.backward").frame(width:27,height:27).background(raised,in:RoundedRectangle(cornerRadius:7))}
                         .buttonStyle(.plain).help(t("بازگرداندن متن خام","Restore original text"))
                 }
             }
@@ -3763,6 +3822,17 @@ struct StudioView:View {
         }
         return Text(styled)
     }
+    func editorHistoryButton(_ icon:String,_ title:String,enabled:Bool,action:@escaping()->Void)->some View{
+        Button{s.cancelEditorAutoResume();action()}label:{
+            Image(systemName:icon).font(.system(size:12,weight:.medium)).foregroundStyle(enabled ? accent:Color.secondary)
+                .frame(width:29,height:26).background(raised,in:RoundedRectangle(cornerRadius:6))
+                .overlay(RoundedRectangle(cornerRadius:6).strokeBorder(outline))
+        }.buttonStyle(.plain).disabled(!enabled).opacity(enabled ? 1:0.45).help(title).accessibilityLabel(title)
+    }
+    var editorSuggestionsButton:some View{
+        editorOption(t("پیشنهاد جایگزینی","Replacement suggestions"),icon:"sparkles",active:editorSuggestionsExpanded,
+            help:t("نمایش یا جمع کردن پیشنهادهای فرهنگ اصلاحات","Show or hide dictionary suggestions")){editorSuggestionsExpanded.toggle()}
+    }
     func segmentTextView(_ seg:LiveSegment,pending:Bool,editing:Bool)->some View{
         let rtl=SegmentWritingDirection.isRTL(seg.language,s.segmentText(seg))
         let font:Font=rtl ? .custom("Vazirmatn-Regular",size:15):.system(size:15)
@@ -3773,6 +3843,11 @@ struct StudioView:View {
                     else if s.approvedIDs.contains(seg.id){Label(t("تاییدشده","Approved"),systemImage:"checkmark.seal.fill").foregroundStyle(Color.green)}
                     if s.edits[seg.id] != nil{Label(t("ویرایش‌شده","Edited"),systemImage:"pencil").foregroundStyle(Color.orange)}
                     if !s.approvedIDs.contains(seg.id) && s.edits[seg.id]==nil{Text(t("بازبینی نشده","Unreviewed")).foregroundStyle(.secondary)}
+                    if editing{
+                        Spacer(minLength:4)
+                        editorHistoryButton("arrow.uturn.backward",t("بازگردانی ویرایش (Ctrl/⌘ Z)","Undo edit (Ctrl/⌘ Z)"),enabled:!s.editorHistory.undo.isEmpty){s.undoEditor()}
+                        editorHistoryButton("arrow.uturn.forward",t("انجام دوباره (Ctrl/⌘ Y)","Redo edit (Ctrl/⌘ Y)"),enabled:!s.editorHistory.redo.isEmpty){s.redoEditor()}
+                    }
                 }.font(uiFont(10)).lineLimit(1)
             }
             if editing{
@@ -3782,30 +3857,25 @@ struct StudioView:View {
                     .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(accent.opacity(0.65),lineWidth:1))
                     .environment(\.layoutDirection,.leftToRight)
                 wordTimingPanel(seg)
-                HStack(spacing:6){
-                    editorIcon("arrow.uturn.backward",t("بازگردانی ویرایش (Ctrl/⌘ Z)","Undo edit (Ctrl/⌘ Z)")){s.undoEditor()}.disabled(s.editorHistory.undo.isEmpty)
-                    editorIcon("arrow.uturn.forward",t("انجام دوباره (Ctrl/⌘ Y)","Redo edit (Ctrl/⌘ Y)")){s.redoEditor()}.disabled(s.editorHistory.redo.isEmpty)
-                    Spacer(minLength:4)
-                    editorOption(t("پیشنهاد جایگزینی","Replacement suggestions"),icon:"sparkles",active:editorSuggestionsExpanded,
-                        help:t("نمایش یا جمع کردن پیشنهادهای فرهنگ اصلاحات","Show or hide dictionary suggestions")){editorSuggestionsExpanded.toggle()}
-                }
-                if editorSuggestionsExpanded{correctionSuggestions(seg)}
+                editorPlaybackControls(seg)
                 ViewThatFits(in:.horizontal){
-                    HStack(spacing:8){
-                        editorPlaybackControls(seg)
-                        Spacer(minLength:8)
-                        editorPauseToggle
-                        editorResumeToggle
-                        editorLoopToggle
+                    HStack(spacing:6){
+                        editorPauseToggle;editorResumeToggle;editorLoopToggle
+                        Spacer(minLength:2)
+                        editorSuggestionsButton
                     }
-                    VStack(alignment:.leading,spacing:8){
-                        editorPlaybackControls(seg)
+                    VStack(alignment:.leading,spacing:6){
                         ViewThatFits(in:.horizontal){
-                            HStack(spacing:6){editorPauseToggle;editorResumeToggle;editorLoopToggle}
-                            VStack(alignment:.leading,spacing:6){editorPauseToggle;editorResumeToggle;editorLoopToggle}
+                            HStack(spacing:6){editorPauseToggle;editorResumeToggle}
+                            VStack(alignment:.leading,spacing:6){editorPauseToggle;editorResumeToggle}
+                        }
+                        ViewThatFits(in:.horizontal){
+                            HStack(spacing:6){editorLoopToggle;editorSuggestionsButton}
+                            VStack(alignment:.leading,spacing:6){editorLoopToggle;editorSuggestionsButton}
                         }
                     }
                 }
+                if editorSuggestionsExpanded{correctionSuggestions(seg)}
             }else{
                 Button{s.playSegment(seg)}label:{
                     highlightedSearchText(s.segmentText(seg).isEmpty ? t("متن حذف شده","Text removed"):s.segmentText(seg))
@@ -3819,9 +3889,35 @@ struct StudioView:View {
         }
     }
 
+    @State private var rewindSettingsOpen=false
     var editorResumeToggle:some View{
-        editorOption(t("ادامه از ۵ ثانیه قبل","Resume −5s"),icon:"gobackward.5",active:s.autoResumeEditor,enabled:s.pauseOnEditorClick,
-            help:t("پس از کلیک بیرون متن، از حداکثر پنج ثانیه قبل در همین قطعه پخش کن.","After an outside click, replay up to five seconds within this segment.")){s.autoResumeEditor.toggle()}
+        HStack(spacing:4){
+            editorOption(t("ادامه از ","Resume −")+localizedDigits(String(s.editorRewindSeconds))+t(" ثانیه قبل","s"),icon:"gobackward",active:s.autoResumeEditor,enabled:s.pauseOnEditorClick,
+                help:t("پس از کلیک بیرون متن، پخش از زمان تنظیم‌شده ادامه می‌یابد.","Resume after an outside click using the configured rewind.")){s.autoResumeEditor.toggle()}
+            Button{s.cancelEditorAutoResume();rewindSettingsOpen=true}label:{
+                Image(systemName:"slider.horizontal.3").font(.system(size:12,weight:.medium)).foregroundStyle(accent)
+                    .frame(width:32,height:34).background(raised,in:RoundedRectangle(cornerRadius:8))
+                    .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
+            }.buttonStyle(.plain).help(t("تنظیم زمان عقب‌گرد","Configure rewind duration"))
+                .accessibilityLabel(t("تنظیم زمان عقب‌گرد","Configure rewind duration"))
+                .popover(isPresented:$rewindSettingsOpen,arrowEdge:.bottom){
+                    VStack(alignment:.leading,spacing:12){
+                        Text(t("زمان عقب‌گرد خودکار","Automatic rewind duration")).font(uiFont(14,.semibold))
+                        rewindDurationControl
+                        Text(t("صفر یعنی ادامه از همان نقطه؛ عقب‌گرد از ابتدای قطعه عبور نمی‌کند.","Zero resumes at the same position; rewind never crosses the segment start.")).font(uiFont(11)).foregroundStyle(.secondary)
+                    }.padding(16).frame(width:260)
+                    .environment(\.layoutDirection,s.fa ? .rightToLeft:.leftToRight)
+                }
+        }
+    }
+    var rewindDurationControl:some View{
+        VStack(alignment:.leading,spacing:7){
+            Stepper(value:$s.editorRewindSeconds,in:0...30){
+                Text(localizedDigits(String(s.editorRewindSeconds))+t(" ثانیه"," seconds")).font(uiFont(14,.medium)).monospacedDigit()
+            }
+            Slider(value:Binding(get:{Double(s.editorRewindSeconds)},set:{s.editorRewindSeconds=Int($0.rounded())}),in:0...30,step:1)
+                .accessibilityLabel(t("مدت عقب‌گرد خودکار","Automatic rewind seconds"))
+        }
     }
     @ViewBuilder func wordTimingPanel(_ seg:LiveSegment)->some View{
         let words=seg.validWords
@@ -3898,12 +3994,36 @@ struct StudioView:View {
             .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
             .onChange(of:seg.id){_,_ in showAllEditorSuggestions=false}
     }
+    @State private var editorScrubValue:Double?
+    @State private var editorScrubWasPlaying=false
     func editorPlaybackControls(_ seg:LiveSegment)->some View{
-        HStack(spacing:5){
-            editorIcon("arrow.counterclockwise",t("۳ ثانیه عقب در همین قطعه","Back 3 seconds within segment"),seconds:true){s.skipSegment(seg,-3)}
-            editorIcon(s.activeSegmentID==seg.id && s.playing ? "pause.fill":"play.fill",t("پخش / مکث قطعه","Play / pause segment"),selected:true){s.playSegment(seg)}
-            editorIcon("arrow.clockwise",t("۳ ثانیه جلو در همین قطعه","Forward 3 seconds within segment"),seconds:true){s.skipSegment(seg,3)}
-        }.environment(\.layoutDirection,.leftToRight).fixedSize()
+        let length=max(0,s.segmentBounds(seg).1-s.segmentBounds(seg).0)
+        let position=min(length,max(0,editorScrubValue ?? s.miniPlayerPosition(seg)))
+        return VStack(spacing:7){
+            HStack(spacing:7){
+                editorIcon("arrow.counterclockwise",t("۳ ثانیه عقب در همین قطعه","Back 3 seconds within segment"),seconds:true){s.skipSegment(seg,-3)}
+                editorIcon(s.activeSegmentID==seg.id && s.playing ? "pause.fill":"play.fill",t("پخش / مکث قطعه","Play / pause segment"),selected:true){s.playSegment(seg)}
+                editorIcon("arrow.clockwise",t("۳ ثانیه جلو در همین قطعه","Forward 3 seconds within segment"),seconds:true){s.skipSegment(seg,3)}
+                Text(reviewClock(position)).font(uiFont(11,.medium)).monospacedDigit().foregroundStyle(accent)
+                Slider(value:Binding(get:{position},set:{value in
+                    if editorScrubValue != nil{editorScrubValue=value}
+                    else{s.scrubEditor(seg,relative:value,resume:s.activeSegmentID==seg.id && s.playing)}
+                }),in:0...max(0.04,length),onEditingChanged:{dragging in
+                    if dragging{
+                        s.cancelEditorAutoResume();editorScrubWasPlaying=s.activeSegmentID==seg.id && s.playing
+                        editorScrubValue=s.miniPlayerPosition(seg)
+                        if editorScrubWasPlaying{s.playSegment(seg)}
+                    }else if let value=editorScrubValue{
+                        editorScrubValue=nil;s.scrubEditor(seg,relative:value,resume:editorScrubWasPlaying)
+                    }
+                }).accessibilityLabel(t("موقعیت پخش در قطعه","Segment playback position"))
+                    .accessibilityValue(reviewClock(position))
+                Text(reviewClock(length)).font(uiFont(11,.medium)).monospacedDigit().foregroundStyle(.secondary)
+            }.environment(\.layoutDirection,.leftToRight)
+        }.padding(8).background(base,in:RoundedRectangle(cornerRadius:9))
+            .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(outline))
+            .disabled(s.audio==nil || length<=0).opacity(s.audio==nil ? 0.6:1)
+            .onChange(of:seg.id){_,_ in editorScrubValue=nil}
     }
     func editorOption(_ title:String,icon:String,active:Bool,enabled:Bool=true,help:String,action:@escaping()->Void)->some View{
         let highlighted=active && enabled
@@ -4719,6 +4839,14 @@ struct StudioView:View {
                 }
                 Panel{
                     VStack(alignment:.leading,spacing:12){
+                        groupTitle(t("پخش و ویرایش","Playback & editing"),"play.circle")
+                        Toggle(t("مکث با کلیک داخل متن","Pause on editor click"),isOn:$s.pauseOnEditorClick).toggleStyle(.switch)
+                        Toggle(t("ادامه خودکار پس از کلیک بیرون متن","Resume on outside click"),isOn:$s.autoResumeEditor).toggleStyle(.switch).disabled(!s.pauseOnEditorClick)
+                        rewindDurationControl
+                    }
+                }
+                Panel{
+                    VStack(alignment:.leading,spacing:12){
                         groupTitle(t("پردازش و فایل‌ها","Transcription & files"),"waveform")
                         speechChoice()
                         modelChoice()
@@ -4926,7 +5054,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         window.toolbar=nil;installMenu();installBrand()
         toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
         window.center()
-        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui")){
+        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui")){
             window.orderBack(nil);window.contentView?.layoutSubtreeIfNeeded()
         }else{window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true);window.makeFirstResponder(host)}
         if !studio.captureMode{
@@ -4997,6 +5125,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             if CommandLine.arguments.contains("--test-workflow-integration"){
                 testWorkflow(folder);return
             }
+            if CommandLine.arguments.contains("--test-editor-miniplayer-ui"){testEditorMiniplayerUI(folder);return}
             if CommandLine.arguments.contains("--test-editor-history-ui"){testEditorHistoryUI(folder);return}
             if CommandLine.arguments.contains("--test-dictionary-grid-ui"){testDictionaryGridUI(folder);return}
             if CommandLine.arguments.contains("--test-dictionary-ui"){testDictionaryUI(folder);return}
@@ -5335,6 +5464,74 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         }
         DispatchQueue.main.asyncAfter(deadline:.now()+0.5){waitForMedia(30)}
     }
+    func testEditorMiniplayerUI(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("miniplayer-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
+        func find(_ v:NSView)->TranscriptSearchField?{
+            if let field=v as? TranscriptSearchField{return field}
+            for child in v.subviews{if let f=find(child){return f}}
+            return nil
+        }
+        guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
+        studio.setAudio(URL(fileURLWithPath:CommandLine.arguments[i+1]))
+        studio.changeVolume(0);studio.stem=folder.appendingPathComponent("mini-demo")
+        let a=LiveSegment(id:"mini-a",start:0.5,end:2,text:"جدول درستی",language:"fa")
+        let b=LiveSegment(id:"mini-b",start:2,end:10,text:"مدار منتقی و سیستم دودویی",language:"fa")
+        func ready(_ attempts:Int){
+            guard self.studio.duration>10 else{if attempts>0{DispatchQueue.main.asyncAfter(deadline:.now()+0.3){ready(attempts-1)}}else{report("FAIL duration")};return}
+            self.studio.fa=true;self.studio.page = .transcript;self.studio.jobLanguage="fa"
+            self.studio.completed=[a,b];self.studio.processed=10;self.studio.approvedIDs=[a.id]
+            self.studio.inspectorVisible=false;self.studio.reviewToolsVisible=false;self.studio.playbackCaptionVisible=false
+            self.studio.pauseOnEditorClick=true;self.studio.autoResumeEditor=true;self.studio.editorRewindSeconds=2
+            self.studio.editingID=b.id;self.studio.loopWhileEditing=true
+            self.studio.edit(b,"مدار منطقی و سیستم دودویی")
+            self.studio.performSegmentChange(b,restoreRaw:true,confirmed:false)
+            self.studio.performSegmentChange(b,restoreRaw:false,confirmed:false)
+            guard self.studio.segmentText(b) != b.text,!self.studio.excludedIDs.contains(b.id) else{report("FAIL unconfirmed mutation");return}
+            self.studio.scrubEditor(b,relative:5,resume:true)
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.9){
+                let actual=self.studio.player.currentTime().seconds
+                guard self.studio.playing,self.studio.activeSegmentID==b.id,actual>=b.start+5-0.1,actual<b.end,self.studio.miniPlayerPosition(b)>=4.9 else{report("FAIL mini play: playing=\(self.studio.playing) id=\(String(describing:self.studio.activeSegmentID)) actual=\(actual) position=\(self.studio.miniPlayerPosition(b)) rate=\(self.studio.player.rate)");return}
+                self.studio.pauseForEditorClick(b)
+                let paused=self.studio.playbackTime
+                guard !self.studio.playing,abs(self.studio.editorResumeTarget(b)-max(b.start,paused-2))<0.001 else{report("FAIL configured rewind");return}
+                self.studio.resumeAfterEditorClick(b)
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.35){
+                    guard self.studio.playing,abs(self.studio.player.currentTime().seconds-max(b.start,paused-2))<0.8 else{report("FAIL actual rewind");return}
+                    self.studio.scrubEditor(b,relative:3,resume:false)
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.35){
+                        guard !self.studio.playing,abs(self.studio.miniPlayerPosition(b)-3)<0.15 else{report("FAIL paused scrub");return}
+                        self.studio.editorRewindSeconds=99
+                        guard self.studio.editorRewindSeconds==30,self.studio.editorResumeTarget(b)==b.start else{report("FAIL upper clamp");return}
+                        self.studio.editorRewindSeconds = -1
+                        guard self.studio.editorRewindSeconds==0,abs(self.studio.editorResumeTarget(b)-self.studio.playbackTime)<0.001 else{report("FAIL zero rewind");return}
+                        self.studio.editorRewindSeconds=7
+                        guard let root=self.window.contentView,let field=find(root),field.alignment == .right,field.baseWritingDirection == .rightToLeft else{report("FAIL sidebar Persian search");return}
+                        self.capture(folder.appendingPathComponent("mini-player-sidebar-fa.png"))
+                        self.studio.performSegmentChange(b,restoreRaw:true,confirmed:true)
+                        guard self.studio.segmentText(b)==b.text else{report("FAIL confirmed restore");return}
+                        self.studio.undoEditor()
+                        guard self.studio.segmentText(b)=="مدار منطقی و سیستم دودویی" else{report("FAIL undo restore");return}
+                        self.studio.performSegmentChange(b,restoreRaw:false,confirmed:true)
+                        guard self.studio.excludedIDs.contains(b.id),self.studio.completed==[a,b],self.studio.audio != nil else{report("FAIL confirmed exclusion");return}
+                        self.studio.toggleExclusion(b)
+                        self.studio.reviewQuery="جدول"
+                        guard self.studio.reviewMatchingSegments.map(\.id)==[a.id] else{report("FAIL sidebar search matching");return}
+                        self.studio.fa=false;self.window.setContentSize(NSSize(width:800,height:620))
+                        DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
+                            guard let root=self.window.contentView,let f=find(root),f.alignment == .left else{report("FAIL sidebar English search");return}
+                            self.capture(folder.appendingPathComponent("mini-sidebar-en-narrow.png"))
+                            self.studio.reviewQuery="";self.studio.editingID=b.id
+                            DispatchQueue.main.asyncAfter(deadline:.now()+0.45){
+                                self.capture(folder.appendingPathComponent("mini-player-en-narrow.png"))
+                                report("PASS: actual AVPlayer scrub and configured rewind, zero/maximum clamp, unconfirmed no-op, confirmed restore/exclude and undo, raw preservation, sidebar search FA/EN and compact layout")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.5){ready(30)}
+    }
     func testEditorHistoryUI(_ folder:URL){
         func report(_ value:String){try? value.write(to:folder.appendingPathComponent("editor-history-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
         func find(_ v:NSView)->SegmentNativeTextView?{
@@ -5517,7 +5714,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             guard self.studio.approvedIDs.contains(a.id),self.studio.correctionMemory.rules.count==1,self.studio.correctionMemory.suggestions(b.text).count==1 else{report("FAIL approved learning");return}
             self.studio.toggleApproval(a);self.studio.toggleApproval(a)
             guard self.studio.correctionMemory.rules[0].evidence.count==1 else{report("FAIL duplicated evidence");return}
-            self.studio.editingID=b.id;self.studio.autoResumeEditor=true;self.studio.pauseOnEditorClick=true;self.studio.loopWhileEditing=true
+            self.studio.editingID=b.id;self.studio.autoResumeEditor=true;self.studio.editorRewindSeconds=5;self.studio.pauseOnEditorClick=true;self.studio.loopWhileEditing=true
             self.studio.playbackCaptionVisible=false;self.studio.seekSegment(b,to:8,resume:true)
             DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
                 guard let root=self.window.contentView,let editor=find(root),let sc=editor.enclosingScrollView,self.studio.playing else{report("FAIL editor mounted");return}
@@ -6321,6 +6518,12 @@ if CommandLine.arguments.contains("--test-dictionary-grid"){
     precondition(StudioView.dictionaryColumns(1604)==4)
     print("PASS dictionary grid: 1–4 columns at responsive breakpoints");exit(0)
 }
+if CommandLine.arguments.contains("--test-editor-rewind"){
+    precondition(Studio.clampedEditorRewind(-1)==0)
+    precondition(Studio.clampedEditorRewind(5)==5)
+    precondition(Studio.clampedEditorRewind(31)==30)
+    print("PASS rewind range and defaults");exit(0)
+}
 if CommandLine.arguments.contains("--test-editor-history"){
     var h=EditorHistory();h.record("a");h.record("b")
     precondition(h.backward("c")=="b" && h.backward("b")=="a" && h.backward("a")==nil)
@@ -6526,5 +6729,5 @@ if CommandLine.arguments.contains("--test-timecode"){
 let app=NSApplication.shared
 let delegate=AppDelegate()
 app.delegate=delegate
-app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui")) ? .accessory:.regular)
+app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui")) ? .accessory:.regular)
 app.run()
