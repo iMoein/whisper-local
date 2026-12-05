@@ -784,7 +784,14 @@ enum AdaptiveV2{
                 guard !exactKeys.contains(key),!knownTargets.contains(key),key.count>=5 else{continue}
                 let sound=soundKey(key)
                 guard let first=sound.first else{continue}
-                let nearby=(max(5,sound.count-2)...max(5,sound.count+2)).flatMap{buckets[String(length)+":"+String(first)+":"+String($0)] ?? []}
+                let minLength:Int=max(5,sound.count-2)
+                let maxLength:Int=max(5,sound.count+2)
+                let prefix:String=String(length)+":"+String(first)+":"
+                var nearby:[Candidate]=[]
+                for size in minLength...maxLength{
+                    let bucketKey:String=prefix+String(size)
+                    if let values=buckets[bucketKey]{nearby.append(contentsOf:values)}
+                }
                 let matches=nearby.filter{candidate in
                     let d=distance(sound,candidate.sound)
                     return d<=1 || (max(sound.count,candidate.sound.count)>=12 && d<=2)
