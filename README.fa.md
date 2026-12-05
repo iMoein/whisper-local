@@ -10,6 +10,8 @@
 
 ## نسخه ۲٫۱۲٫۰ — موتور تطبیقی نسل دوم
 
+[دانلود نسخه 2.12.0](https://github.com/iMoein/whisper-local/releases/tag/v2.12.0) · [مستندات فنی موتور](docs/adaptive-engine-v2.md) · [تصاویر و امکانات سایت](https://whisper.imoein.com/)
+
 حافظه محلی SQLite با حفظ فایل قبلی، حوزه تخصصی پروژه، شباهت نوشتاری و آوایی محافظه‌کارانه، وزن بازبینی و بازخورد کاربر، داشبورد و ارزیابی قطعات مستقل تاییدشده. بدون تغییر خودکار متن یا آموزش وزن Whisper.
 
 ## نسخه ۲٫۱۱٫۰ — یادگیری زمینه‌ای و انتخاب کلمه
@@ -52,33 +54,39 @@
 
 [نقشه راه توسعه](ROADMAP.md#نقشه-راه-فارسی) · [تسک مستقل‌سازی #1](https://github.com/iMoein/whisper-local/issues/1)
 
-## تصاویر برنامه
+## تصاویر برنامه — نسخه 2.12.0
 
-تصاویر واقعی رابط کاربری با پنهان کردن مسیرهای شخصی برای انتشار.
+تصاویر واقعی نسخه جدید در محیط آزمایشی، بدون اعلان‌های گذرا و بدون استفاده از پروژه‌های شخصی. اعداد داشبورد و محتوای کلاس‌ها نمایشی‌اند و نتیجه سنجش دقت واقعی نیستند.
 
-![رابط فارسی ویسپر لوکال](docs/screenshots/whisper-local-fa.png)
+![ویرایشگر زمان‌دار؛ انتخاب کلمه، مینی‌پلیر، پیشنهاد اصلاح و ذخیره و بعدی](docs/screenshots/whisper-editor-fa-dark.png)
 
-![رابط انگلیسی ویسپر لوکال](docs/screenshots/whisper-local-en.png)
+![موتور تطبیقی نسل دوم؛ یادگیری و ارزیابی محلی](docs/screenshots/whisper-adaptive-fa-dark.png)
 
-![کتابخانه مدل‌ها](docs/screenshots/whisper-models-fa.png)
+![پروژه‌های اخیر و مدیریت مسیر](docs/screenshots/whisper-welcome-fa-dark.png)
 
-![تنظیمات](docs/screenshots/whisper-settings-fa.png)
+![پیشرفت بازبینی گفتار](docs/screenshots/whisper-review-fa-dark.png)
 
-![درباره محصول](docs/screenshots/whisper-about-fa.png)
+![کتابخانه مدل‌ها](docs/screenshots/whisper-models-fa-dark.png)
 
-![ویرایشگر متن](docs/screenshots/whisper-editor-fa.png)
+![مقایسه نمونه واقعی صدا](docs/screenshots/whisper-enhancement-comparison-fa-dark.png)
 
-![مقایسه نمونه صدا](docs/screenshots/whisper-enhancement-fa.png)
+| صفحه | روشن | تیره |
+| --- | --- | --- |
+| ویرایشگر | [نمای روشن](docs/screenshots/whisper-editor-fa-light.png) | [نمای تیره](docs/screenshots/whisper-editor-fa-dark.png) |
+| استودیوی رونویسی | [نمای روشن](docs/screenshots/whisper-local-fa-light.png) | [نمای تیره](docs/screenshots/whisper-local-fa-dark.png) |
+| پروژه‌های اخیر | [نمای روشن](docs/screenshots/whisper-welcome-fa-light.png) | [نمای تیره](docs/screenshots/whisper-welcome-fa-dark.png) |
+| پیشرفت بازبینی | [نمای روشن](docs/screenshots/whisper-review-fa-light.png) | [نمای تیره](docs/screenshots/whisper-review-fa-dark.png) |
+| موتور تطبیقی | [نمای روشن](docs/screenshots/whisper-adaptive-fa-light.png) | [نمای تیره](docs/screenshots/whisper-adaptive-fa-dark.png) |
+| مدل‌ها | [نمای روشن](docs/screenshots/whisper-models-fa-light.png) | [نمای تیره](docs/screenshots/whisper-models-fa-dark.png) |
+| بهبود صدا | [نمای روشن](docs/screenshots/whisper-enhancement-settings-fa-light.png) | [نمای تیره](docs/screenshots/whisper-enhancement-settings-fa-dark.png) |
+| مقایسه نمونه | [نمای روشن](docs/screenshots/whisper-enhancement-comparison-fa-light.png) | [نمای تیره](docs/screenshots/whisper-enhancement-comparison-fa-dark.png) |
+| تنظیمات | [نمای روشن](docs/screenshots/whisper-settings-fa-light.png) | [نمای تیره](docs/screenshots/whisper-settings-fa-dark.png) |
+| مانیتورینگ | [نمای روشن](docs/screenshots/whisper-monitor-fa-light.png) | [نمای تیره](docs/screenshots/whisper-monitor-fa-dark.png) |
+| درباره | [نمای روشن](docs/screenshots/whisper-about-fa-light.png) | [نمای تیره](docs/screenshots/whisper-about-fa-dark.png) |
 
-![تنظیمات بهبود صدا](docs/screenshots/whisper-enhancement-settings-fa-dark.png)
+[تصاویر انگلیسی](README.md#screenshots--version-2120) · [تمام تصاویر](docs/screenshots/) · [گالری سایت](https://whisper.imoein.com/#screenshots)
 
-[نمای روشن استودیو](docs/screenshots/whisper-editor-fa-light.png) · [کتابخانه مدل‌ها در حالت روشن](docs/screenshots/whisper-models-fa-light.png) · [مقایسه صوت در حالت روشن](docs/screenshots/whisper-enhancement-comparison-fa-light.png) · [متن همگام بسته‌شده](docs/screenshots/whisper-caption-collapsed-fa-dark.png)
-
-[همه تصاویر جدید برنامه](docs/screenshots/)
-
-اگر برنامه برایتان مفید است در [GitHub](https://github.com/iMoein/whisper-local) ستاره بدهید، [بازخورد و پیشنهاد](https://github.com/iMoein/whisper-local/issues/new) ثبت کنید یا در [توسعه کد و مستندات](https://github.com/iMoein/whisper-local/fork) مشارکت کنید.
-
-![مانیتورینگ سخت‌افزاری](docs/screenshots/whisper-monitor-fa.png)
+اگر برنامه برایتان مفید است [ستاره بدهید](https://github.com/iMoein/whisper-local)، [بازخورد ثبت کنید](https://github.com/iMoein/whisper-local/issues/new) یا [مشارکت کنید](https://github.com/iMoein/whisper-local/fork).
 
 ## امکانات
 
@@ -98,11 +106,11 @@
 
 ## استودیوی رونویسی و ویرایش
 
-با کلیک روی متن یا دکمه پخش هر بخش، صدای بازه زمانی همان بخش پخش می‌شود و در انتهای آن متوقف می‌شود. دکمه مداد برای اصلاح متن تثبیت‌شده و دکمه بازگردانی برای بازگشت به متن خام است. اصلاحات در فایل محلی `.whisper.json` کنار TXT و SRT خام به‌صورت خودکار ذخیره می‌شوند. از منوی فایل، پروژه را دوباره باز کنید؛ فایل صوتی اصلی باید در مسیر ذخیره‌شده قابل دسترس باشد. خروجی TXT یکپارچه یا SRT اصلاح‌شده از نوار ابزار متن قابل ذخیره است. پس از توقف و باز کردن پروژه، گزینه «ادامه استخراج متن» از مرز آخرین قطعه کامل‌شده ۶۰ ثانیه‌ای ادامه می‌دهد و متن و ویرایش‌های قبلی را حفظ می‌کند. قطعه ناقص دوباره پردازش می‌شود؛ فایل صوتی و مدل اصلی باید در دسترس باشند. شروع از ابتدا پروژه قبلی را حفظ و فایل‌های جدید ایجاد می‌کند. زمان‌بندی در سطح قطعه گفتار است، نه تک‌واژه.
+با کلیک روی متن یا دکمه پخش هر بخش، صدای بازه زمانی همان بخش پخش می‌شود و در انتهای آن متوقف می‌شود. دکمه مداد برای اصلاح متن تثبیت‌شده و دکمه بازگردانی برای بازگشت به متن خام است. اصلاحات در فایل محلی `.whisper.json` کنار TXT و SRT خام به‌صورت خودکار ذخیره می‌شوند. از منوی فایل، پروژه را دوباره باز کنید؛ فایل صوتی اصلی باید در مسیر ذخیره‌شده قابل دسترس باشد. خروجی TXT یکپارچه یا SRT اصلاح‌شده از نوار ابزار متن قابل ذخیره است. پس از توقف و باز کردن پروژه، گزینه «ادامه استخراج متن» از مرز آخرین قطعه کامل‌شده ۶۰ ثانیه‌ای ادامه می‌دهد و متن و ویرایش‌های قبلی را حفظ می‌کند. قطعه ناقص دوباره پردازش می‌شود؛ فایل صوتی و مدل اصلی باید در دسترس باشند. شروع از ابتدا پروژه قبلی را حفظ و فایل‌های جدید ایجاد می‌کند. زمان‌بندی قطعه گفتار همیشه حفظ می‌شود؛ زمان تقریبی کلمات خام برای قطعه‌های دارای داده توکن در دسترس است.
 
 ## بازبینی متن و پخش همگام
 
-هر قطعه تثبیت‌شده را مستقل از ویرایش تایید کنید. وضعیت ویرایش و تایید در پروژه ذخیره می‌شود و تغییر بعدی متن، تایید قبلی آن را لغو می‌کند. فیلتر وضعیت و شمارنده بازبینی در دسترس است. هنگام پخش سراسری، قطعه جاری برجسته می‌شود و در حالت همگام با صوت، متن به صورت خودکار پیمایش شده و در بخش ثابت نمایش داده می‌شود. هماهنگی در سطح قطعه گفتار است نه تک‌واژه. وضعیت ذخیره کنار نام پروژه و خطاها در اعلان‌های قابل بستن با امکان تلاش مجدد برای ذخیره نمایش داده می‌شوند. فیلد زمان شروع نیز هنگام اجرا خودکار انتخاب نمی‌شود.
+هر قطعه تثبیت‌شده را مستقل از ویرایش تایید کنید. وضعیت ویرایش و تایید در پروژه ذخیره می‌شود و تغییر بعدی متن، تایید قبلی آن را لغو می‌کند. فیلتر وضعیت و شمارنده بازبینی در دسترس است. هنگام پخش سراسری، قطعه جاری برجسته می‌شود و در حالت همگام با صوت، متن به صورت خودکار پیمایش شده و در بخش ثابت نمایش داده می‌شود. همگامی قطعه و زمان‌بندی اختیاری کلمات خام در قطعه‌های دارای داده زمان کلمه در دسترس است. وضعیت ذخیره کنار نام پروژه و خطاها در اعلان‌های قابل بستن با امکان تلاش مجدد برای ذخیره نمایش داده می‌شوند. فیلد زمان شروع نیز هنگام اجرا خودکار انتخاب نمی‌شود.
 
 ## گردش کار ویرایش و ذخیره (2.5.3–2.5.5)
 

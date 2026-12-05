@@ -8,6 +8,8 @@ Whisper Local converts audio and video speech to timestamped text on your Mac wi
 
 ## Version 2.12.0 — Adaptive Engine V2
 
+[Download 2.12.0](https://github.com/iMoein/whisper-local/releases/tag/v2.12.0) · [Technical documentation](docs/adaptive-engine-v2.md) · [Website gallery](https://whisper.imoein.com/en/)
+
 Local SQLite memory, project domains, conservative Persian spelling/sound candidates, reviewed evidence and user feedback. The learning dashboard measures recorded decisions and evaluates independent approved project segments without importing them. No automatic changes, neural weights or calibrated confidence claims.
 
 ## Version 2.11.0 — Adaptive corrections and word selection
@@ -50,33 +52,39 @@ Whisper Local is publicly distributed through GitHub Releases. Feedback and bug 
 
 [Development roadmap](ROADMAP.md) · [Self-contained issue #1](https://github.com/iMoein/whisper-local/issues/1)
 
-## Screenshots
+## Screenshots — version 2.12.0
 
-Actual app views captured with local paths redacted for publication.
+Actual app views from an isolated demonstration workspace, free of transient notifications and personal projects. Demo transcripts and dashboard counters are illustrative, not real-world accuracy measurements.
 
-![Whisper Local — English interface](docs/screenshots/whisper-local-en.png)
+![Timed-word editor with mini-player, correction suggestions and Save & Next](docs/screenshots/whisper-editor-en-dark.png)
 
-![Whisper Local — Persian interface](docs/screenshots/whisper-local-fa.png)
+![Adaptive Engine V2 local learning and evaluation dashboard](docs/screenshots/whisper-adaptive-en-dark.png)
 
-![Model library](docs/screenshots/whisper-models-fa.png)
+![Recent projects with file locations and management controls](docs/screenshots/whisper-welcome-en-dark.png)
 
-![Settings](docs/screenshots/whisper-settings-fa.png)
+![Speech-duration review progress](docs/screenshots/whisper-review-en-dark.png)
 
-![About Whisper Local](docs/screenshots/whisper-about-fa.png)
+![Model library](docs/screenshots/whisper-models-en-dark.png)
 
-![Transcript editor](docs/screenshots/whisper-editor-en.png)
+![Real original/enhanced audio sample comparison](docs/screenshots/whisper-enhancement-comparison-en-dark.png)
 
-![Audio sample comparison — English UI](docs/screenshots/whisper-enhancement-en.png)
+| Screen | Light | Dark |
+| --- | --- | --- |
+| Timed editor | [Light](docs/screenshots/whisper-editor-en-light.png) | [Dark](docs/screenshots/whisper-editor-en-dark.png) |
+| Transcription studio | [Light](docs/screenshots/whisper-local-en-light.png) | [Dark](docs/screenshots/whisper-local-en-dark.png) |
+| Recent projects | [Light](docs/screenshots/whisper-welcome-en-light.png) | [Dark](docs/screenshots/whisper-welcome-en-dark.png) |
+| Review progress | [Light](docs/screenshots/whisper-review-en-light.png) | [Dark](docs/screenshots/whisper-review-en-dark.png) |
+| Adaptive engine | [Light](docs/screenshots/whisper-adaptive-en-light.png) | [Dark](docs/screenshots/whisper-adaptive-en-dark.png) |
+| Model library | [Light](docs/screenshots/whisper-models-en-light.png) | [Dark](docs/screenshots/whisper-models-en-dark.png) |
+| Enhancement engines | [Light](docs/screenshots/whisper-enhancement-settings-en-light.png) | [Dark](docs/screenshots/whisper-enhancement-settings-en-dark.png) |
+| Sample comparison | [Light](docs/screenshots/whisper-enhancement-comparison-en-light.png) | [Dark](docs/screenshots/whisper-enhancement-comparison-en-dark.png) |
+| Settings | [Light](docs/screenshots/whisper-settings-en-light.png) | [Dark](docs/screenshots/whisper-settings-en-dark.png) |
+| Monitoring | [Light](docs/screenshots/whisper-monitor-en-light.png) | [Dark](docs/screenshots/whisper-monitor-en-dark.png) |
+| About | [Light](docs/screenshots/whisper-about-en-light.png) | [Dark](docs/screenshots/whisper-about-en-dark.png) |
 
-![Audio enhancement settings](docs/screenshots/whisper-enhancement-settings-fa-dark.png)
+[Persian screenshots](README.fa.md) · [All screenshots](docs/screenshots/) · [Website gallery](https://whisper.imoein.com/en/#screenshots)
 
-[Light editor](docs/screenshots/whisper-editor-en-light.png) · [Light model library](docs/screenshots/whisper-models-en-light.png) · [Light A/B preview (Persian UI)](docs/screenshots/whisper-enhancement-comparison-fa-light.png) · [Collapsed playback transcript (2.7.0)](docs/screenshots/whisper-caption-collapsed-fa-dark.png)
-
-[All updated screenshots](docs/screenshots/)
-
-If Whisper Local is useful, [star the project](https://github.com/iMoein/whisper-local), [share feedback or report issues](https://github.com/iMoein/whisper-local/issues/new), or [contribute to code and docs](https://github.com/iMoein/whisper-local/fork).
-
-![Hardware monitoring](docs/screenshots/whisper-monitor-en.png)
+If Whisper Local is useful, [star the project](https://github.com/iMoein/whisper-local), [share feedback](https://github.com/iMoein/whisper-local/issues/new), or [contribute](https://github.com/iMoein/whisper-local/fork).
 
 ## Features
 
@@ -96,11 +104,11 @@ If Whisper Local is useful, [star the project](https://github.com/iMoein/whisper
 
 ## Transcription and editing studio
 
-Click a transcript segment or its play button to play its original time range; playback stops at the end of that segment. Pencil edits committed text, and the restore control returns it to the original. Each segment has start/end timestamps. Edits are automatically saved to a local `.whisper.json` project alongside raw TXT/SRT files. Reopen a project from File → Open project; its original media must remain accessible at the saved path. Export clean continuous TXT or edited SRT from the transcript toolbar. Stop and reopen a project, then choose Resume transcription to continue at the last committed 60-second chunk boundary, retaining previous text and edits. The incomplete chunk is reprocessed. The original source file and model must remain available. Restart from beginning preserves the previous project and creates separate output files. Timing is segment-level, not word-level.
+Click a transcript segment or its play button to play its original time range; playback stops at the end of that segment. Pencil edits committed text, and the restore control returns it to the original. Each segment has start/end timestamps. Edits are automatically saved to a local `.whisper.json` project alongside raw TXT/SRT files. Reopen a project from File → Open project; its original media must remain accessible at the saved path. Export clean continuous TXT or edited SRT from the transcript toolbar. Stop and reopen a project, then choose Resume transcription to continue at the last committed 60-second chunk boundary, retaining previous text and edits. The incomplete chunk is reprocessed. The original source file and model must remain available. Restart from beginning preserves the previous project and creates separate output files. Segment-level timing is always retained; approximate original-word timestamps are available for segments with token timing data.
 
 ## Review and synchronized playback
 
-Mark each committed segment as approved independently of editing. Edited and approved states are saved in the project; a subsequent edit invalidates approval. Filter by review status and track review counts. During full-file playback, the current segment is highlighted, an optional synchronized caption displays its text, and the transcript can follow audio automatically. Synchronization is segment-level, not word-level. Save status is displayed near the project title; errors remain dismissible with a retry option for failed project saves. The masked start-time field no longer steals focus on launch.
+Mark each committed segment as approved independently of editing. Edited and approved states are saved in the project; a subsequent edit invalidates approval. Filter by review status and track review counts. During full-file playback, the current segment is highlighted, an optional synchronized caption displays its text, and the transcript can follow audio automatically. Segment synchronization and optional original-word timing are available when word timing data exists. Save status is displayed near the project title; errors remain dismissible with a retry option for failed project saves. The masked start-time field no longer steals focus on launch.
 
 ## Review workflow and saving (2.5.3–2.5.5)
 
