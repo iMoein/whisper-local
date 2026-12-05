@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.12.2 — Zero-duration segment playback
+
+- Recover a bounded estimated listening range for raw segments with equal start/end timestamps, using nearby boundaries, a 30-second cap and a five-second fallback. Clamp to the recording and support end-of-file preview.
+- Keep row and editor playback controls enabled for these records and select only one active segment when timestamps overlap. Label inferred listening ranges explicitly; preserve raw transcript timestamps, words, exports and review calculations.
+- Add regression coverage for equal timestamps, overlapping segments and actual SwiftUI button clicks through isolated local mouse events.
+
 ## 2.12.1 — Shared playback and workspace notifications
 
 - Synchronize the main and in-editor playback controls with a single AVPlayer clock and playback intent. Pause/resume from the current position when the main player is inside the edited segment; the mini-player can take over from elsewhere.

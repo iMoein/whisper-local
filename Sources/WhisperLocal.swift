@@ -209,6 +209,37 @@ struct LiveSegment: Codable, Identifiable, Equatable {
         (words ?? []).filter{!$0.text.isEmpty && $0.start.isFinite && $0.end.isFinite && $0.start>=start-0.001 && $0.end<=end+0.001 && $0.end>$0.start}
     }
 }
+// Effective listening range only. Never rewrite recognition timestamps or
+// count estimated audio as recognized speech/review progress.
+struct SegmentListeningRange:Equatable{
+    let start:Double
+    let end:Double
+    let estimated:Bool
+    var duration:Double{max(0,end-start)}
+    func contains(_ time:Double)->Bool{time>=start && time<end}
+    static func resolve(_ seg:LiveSegment,neighbors:[LiveSegment],mediaDuration:Double)->Self{
+        guard seg.start.isFinite,seg.end.isFinite,seg.start>=0,seg.end>=seg.start else{return Self(start:0,end:0,estimated:false)}
+        let knownDuration=mediaDuration.isFinite && mediaDuration>0
+        let start=knownDuration ? min(seg.start,mediaDuration):seg.start
+        let end=knownDuration ? min(seg.end,mediaDuration):seg.end
+        if end>start{return Self(start:start,end:end,estimated:false)}
+        // A zero-length ASR record can precede a valid record at the same
+        // timestamp, or share a timestamp with other empty records. Use the
+        // nearest later boundary; do not extend through the next distinct start.
+        // Limit inference to 30s and use a 5s preview if no neighbor is known.
+        if knownDuration && start>=mediaDuration{
+            return Self(start:max(0,mediaDuration-5),end:mediaDuration,estimated:true)
+        }
+        let next=neighbors.lazy.filter{$0.id != seg.id}.compactMap{other -> Double? in
+            guard other.start.isFinite,other.end.isFinite else{return nil}
+            if other.start>start{return other.start}
+            if other.start==start && other.end>start{return other.end}
+            return nil
+        }.min()
+        let proposed=min(start+30,next ?? start+5)
+        return Self(start:start,end:knownDuration ? min(mediaDuration,proposed):proposed,estimated:true)
+    }
+}
 // Versioned, project-portable settings. Simple is the default and legacy behavior.
 enum EnhancementProfile:String,Codable,CaseIterable,Identifiable{
     case gentle,balanced,strong
@@ -1116,7 +1147,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.12.1"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.12.2"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -1392,7 +1423,7 @@ final class Studio: ObservableObject {
         reviewQuery="";reviewModeContinuous=false
         if reviewFilterSelection == .excluded || !TranscriptReview.matches(reviewFilterSelection,id:next.id,edits:edits,approved:approvedIDs){reviewFilterSelection = .all}
         editingID=next.id
-        seekSegment(next,to:next.start,resume:true)
+        seekSegment(next,to:listeningRange(next).start,resume:true)
         return true
     }
     @Published private(set) var readingSegmentID:String?
@@ -1807,7 +1838,12 @@ final class Studio: ObservableObject {
         return max(0,min(bounds.1-bounds.0,playbackTime-bounds.0))
     }
     func isPlayingSegment(_ seg:LiveSegment)->Bool{
-        playing && (activeSegmentID==seg.id || (playbackTime>=segmentBounds(seg).0 && playbackTime<segmentBounds(seg).1))
+        guard playing else{return false}
+        // With overlapping timestamps, an explicitly selected segment owns
+        // playback. Never display Pause on two different rows simultaneously.
+        if let id=activeSegmentID{return id==seg.id}
+        if let id=editingID,let editing=completed.first(where:{$0.id==id}),listeningRange(editing).contains(playbackTime){return id==seg.id}
+        return readingSegmentID==seg.id
     }
     func miniPlayerPosition(_ seg:LiveSegment)->Double{positionInSegment(seg) ?? 0}
     func pausePlayback(){
@@ -2081,16 +2117,22 @@ final class Studio: ObservableObject {
         playbackGeneration+=1;playbackLimit=nil;playbackSegment=nil;segmentSeeking=false;activeSegmentID=nil
         if let observer=boundaryObserver{player.removeTimeObserver(observer);boundaryObserver=nil}
     }
+    func listeningRange(_ seg:LiveSegment)->SegmentListeningRange{
+        // Normal segments do not allocate or scan the transcript.
+        let raw=SegmentListeningRange.resolve(seg,neighbors:[],mediaDuration:duration)
+        guard raw.estimated else{return raw}
+        return SegmentListeningRange.resolve(seg,neighbors:completed+provisional,mediaDuration:duration)
+    }
     func segmentBounds(_ seg:LiveSegment)->(Double,Double){
-        let end=min(duration>0 ? duration:seg.end,seg.end)
-        return (max(0,min(seg.start,end)),end)
+        let range=listeningRange(seg)
+        return (range.start,range.end)
     }
     func atSegmentEnd(){
         guard let seg=playbackSegment,!segmentSeeking,playing else{return}
         if editingID==seg.id && loopWhileEditing{
             seekSegment(seg,to:segmentBounds(seg).0,resume:true)
         }else{
-            seekTransport(to:segmentBounds(seg).1,segment:nil,resume:false)
+            seekTransport(to:playbackLimit ?? segmentBounds(seg).1,segment:nil,resume:false)
         }
     }
     // A generation guards BOTH continuous and bounded seeks. AVPlayer may
@@ -3651,6 +3693,24 @@ private struct TranscriptScrollObserver:NSViewRepresentable{
         if let token=coordinator.token{NSEvent.removeMonitor(token);coordinator.token=nil}
     }
 }
+// Local event targets for isolated playback UI regression tests only.
+final class PlaybackClickProbeView:NSView{
+    static var targets:[String:PlaybackClickProbeView]=[:]
+    override func hitTest(_ point:NSPoint)->NSView?{nil}
+}
+struct PlaybackClickProbe:NSViewRepresentable{
+    let id:String
+    func makeNSView(context:Context)->PlaybackClickProbeView{
+        let view=PlaybackClickProbeView();PlaybackClickProbeView.targets[id]=view;return view
+    }
+    func updateNSView(_ view:PlaybackClickProbeView,context:Context){PlaybackClickProbeView.targets[id]=view}
+}
+extension View{
+    @ViewBuilder func playbackClickProbe(_ id:String)->some View{
+        if CommandLine.arguments.contains("--test-zero-length-player-ui"){self.background(PlaybackClickProbe(id:id))}
+        else{self}
+    }
+}
 struct StudioView:View {
     @StateObject private var monitor=ResourceMonitor()
     @ObservedObject var s:Studio
@@ -4718,6 +4778,8 @@ struct StudioView:View {
         Button{s.playSegment(seg)}label:{
             Image(systemName:active ? "pause.fill":"play.fill").font(.system(size:13,weight:.semibold)).frame(width:34,height:34).foregroundStyle(.white).background(active ? accent:raised,in:Circle())
         }.buttonStyle(.plain).help(t("پخش همین بخش","Play this segment"))
+            .accessibilityLabel(active ? t("مکث قطعه","Pause segment"):t("پخش قطعه","Play segment"))
+            .accessibilityIdentifier("segment-play-"+seg.id).playbackClickProbe("segment-play-"+seg.id)
     }
     func segmentTime(_ seg:LiveSegment)->some View{
         VStack(alignment:.leading,spacing:3){
@@ -5042,15 +5104,16 @@ struct StudioView:View {
     @State private var editorScrubValue:Double?
     @State private var editorScrubWasPlaying=false
     func editorPlaybackControls(_ seg:LiveSegment)->some View{
-        let length=max(0,s.segmentBounds(seg).1-s.segmentBounds(seg).0)
+        let range=s.listeningRange(seg)
+        let length=range.duration
         let position=min(length,max(0,editorScrubValue ?? s.miniPlayerPosition(seg)))
         return VStack(spacing:7){
             HStack(spacing:7){
                 editorIcon("arrow.counterclockwise",t("۳ ثانیه عقب در همین قطعه","Back 3 seconds within segment"),seconds:true){s.skipSegment(seg,-3)}
                 editorIcon(s.isPlayingSegment(seg) ? "pause.fill":"play.fill",t("پخش / مکث قطعه","Play / pause segment"),selected:true){s.playSegment(seg)}
-                    .accessibilityIdentifier("editor-play-toggle").accessibilityValue(s.isPlayingSegment(seg) ? "playing":"paused")
+                    .accessibilityIdentifier("editor-play-toggle").accessibilityValue(s.isPlayingSegment(seg) ? "playing":"paused").playbackClickProbe("editor-play-toggle")
                 editorIcon("arrow.clockwise",t("۳ ثانیه جلو در همین قطعه","Forward 3 seconds within segment"),seconds:true){s.skipSegment(seg,3)}
-                Text(reviewClock(position)).font(uiFont(11,.medium)).monospacedDigit().foregroundStyle(accent)
+                Text(reviewClock((position*1000).rounded()/1000)).font(uiFont(11,.medium)).monospacedDigit().foregroundStyle(accent)
                 Slider(value:Binding(get:{position},set:{value in
                     if editorScrubValue != nil{editorScrubValue=value}
                     else{s.scrubEditor(seg,relative:value,resume:s.playing)}
@@ -5063,11 +5126,13 @@ struct StudioView:View {
                         editorScrubValue=nil;s.scrubEditor(seg,relative:value,resume:editorScrubWasPlaying)
                     }
                 }).accessibilityLabel(t("موقعیت پخش در قطعه","Segment playback position"))
-                    .accessibilityValue(reviewClock(position))
-                Text(reviewClock(length)).font(uiFont(11,.medium)).monospacedDigit().foregroundStyle(.secondary)
+                    .accessibilityValue(reviewClock((position*1000).rounded()/1000))
+                Text(reviewClock((length*1000).rounded()/1000)).font(uiFont(11,.medium)).monospacedDigit().foregroundStyle(.secondary)
             }.environment(\.layoutDirection,.leftToRight)
             HStack(spacing:4){
-                Text(t("میانبر پخش","Playback keys")).font(uiFont(10)).foregroundStyle(.secondary)
+                Text(range.estimated ? t("بازه پخش تخمینی","Estimated listening range"):t("میانبر پخش","Playback keys"))
+                    .font(uiFont(10)).foregroundStyle(.secondary)
+                    .help(range.estimated ? t("زمان خام قطعه مدت معتبر ندارد. بازه شنیدن از زمان‌های مجاور تخمین زده شده و زمان خام تغییر نمی‌کند.","The raw segment has no positive duration. Listening uses an estimated nearby range; original timestamps are unchanged."):"")
                 Spacer(minLength:0)
                 Text("⌥ ←     ⌥ Space     ⌥ →").font(.system(size:10,weight:.medium,design:.monospaced)).foregroundStyle(.secondary).environment(\.layoutDirection,.leftToRight)
             }
@@ -5113,7 +5178,7 @@ struct StudioView:View {
                 Button{s.togglePlayback()}label:{
                     Image(systemName:s.playing ? "pause.fill":"play.fill").font(.system(size:18,weight:.semibold)).foregroundStyle(.white).frame(width:44,height:44).background(actionColor,in:Circle())
                 }.buttonStyle(.plain).accessibilityLabel(s.playing ? t("توقف پخش","Pause playback"):t("پخش","Play"))
-                    .accessibilityIdentifier("main-play-toggle").accessibilityValue(s.playing ? "playing":"paused")
+                    .accessibilityIdentifier("main-play-toggle").accessibilityValue(s.playing ? "playing":"paused").playbackClickProbe("main-play-toggle")
                 Button{s.seek(s.playbackTime+10)}label:{Image(systemName:"goforward.10").font(.system(size:17))}.buttonStyle(.plain)
                 if !s.waveform.isEmpty{
                     GeometryReader{geo in
@@ -6259,7 +6324,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         }
         toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
         window.center()
-        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui") || CommandLine.arguments.contains("--test-word-timing-ui") || CommandLine.arguments.contains("--test-adaptive-v2-ui") || CommandLine.arguments.contains("--test-shared-player-ui") || CommandLine.arguments.contains("--test-loop-toggle") || CommandLine.arguments.contains("--test-notices-integration")){
+        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui") || CommandLine.arguments.contains("--test-word-timing-ui") || CommandLine.arguments.contains("--test-adaptive-v2-ui") || CommandLine.arguments.contains("--test-shared-player-ui") || CommandLine.arguments.contains("--test-loop-toggle") || CommandLine.arguments.contains("--test-notices-integration") || CommandLine.arguments.contains("--test-zero-length-player-ui")){
             window.orderBack(nil);window.contentView?.layoutSubtreeIfNeeded()
         }else{window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true);window.makeFirstResponder(host)}
         if !studio.captureMode{
@@ -6334,6 +6399,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             if CommandLine.arguments.contains("--test-word-timing-ui"){testWordTimingUI(folder);return}
             if CommandLine.arguments.contains("--test-next-edit-ui"){testNextEditUI(folder);return}
             if CommandLine.arguments.contains("--test-project-workspace-ui"){testProjectWorkspaceUI(folder);return}
+            if CommandLine.arguments.contains("--test-zero-length-player-ui"){testZeroLengthPlayerUI(folder);return}
             if CommandLine.arguments.contains("--test-shared-player-ui"){testSharedPlayerUI(folder);return}
             if CommandLine.arguments.contains("--test-editor-miniplayer-ui"){testEditorMiniplayerUI(folder);return}
             if CommandLine.arguments.contains("--test-editor-history-ui"){testEditorHistoryUI(folder);return}
@@ -6915,6 +6981,86 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
                 }
             }
         }
+    }
+    func testZeroLengthPlayerUI(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("zero-length-player-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
+        guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
+        let st=studio
+        st.setAudio(URL(fileURLWithPath:CommandLine.arguments[i+1]));st.changeVolume(0);st.stem=folder.appendingPathComponent("zero-duration-demo")
+        let a=LiveSegment(id:"zero-a",start:90,end:120.04,text:"نمونه قبلی با زمان‌بندی معتبر",language:"fa")
+        let z=LiveSegment(id:"zero-record",start:120.04,end:120.04,text:"زمان شروع و پایان این قطعه برابر است.",language:"fa")
+        let b=LiveSegment(id:"same-start",start:120.04,end:150.04,text:"قطعه بعدی با همان زمان شروع",language:"fa")
+        let c=LiveSegment(id:"later",start:150.18,end:180,text:"بخش بعدی",language:"fa")
+        func after(_ work:@escaping()->Void){DispatchQueue.main.asyncAfter(deadline:.now()+0.55,execute:work)}
+        func check(_ condition:Bool,_ name:String)->Bool{if !condition{report("FAIL "+name+" time="+String(st.playbackTime)+" rate="+String(st.player.rate))};return condition}
+        // Post down/up to this test application's window only. No global
+        // cursor movement or click into the user's running application.
+        func press(_ id:String)->Bool{
+            self.window.contentView?.layoutSubtreeIfNeeded()
+            guard let probe=PlaybackClickProbeView.targets[id],probe.window===self.window,probe.bounds.width>0,probe.bounds.height>0 else{report("FAIL missing UI button "+id);return false}
+            let point=probe.convert(NSPoint(x:probe.bounds.midX,y:probe.bounds.midY),to:nil)
+            guard self.window.contentView?.bounds.contains(self.window.contentView!.convert(point,from:nil))==true else{report("FAIL button outside window "+id);return false}
+            for type in [NSEvent.EventType.leftMouseDown,.leftMouseUp]{
+                guard let e=NSEvent.mouseEvent(with:type,location:point,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:self.window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:type == .leftMouseDown ? 1:0) else{report("FAIL event "+id);return false}
+                NSApp.postEvent(e,atStart:false)
+            }
+            return true
+        }
+        func ready(_ attempts:Int){
+            guard st.duration>185,st.player.currentItem?.status == .readyToPlay else{if attempts>0{after{ready(attempts-1)}}else{report("FAIL media readiness")};return}
+            st.fa=true;st.page = .transcript;st.completed=[a,z,b,c];st.processed=180;st.jobLanguage="fa"
+            st.inspectorVisible=false;st.reviewToolsVisible=false;st.playbackCaptionVisible=false
+            st.loopWhileEditing=true
+            guard check(st.listeningRange(z).estimated && abs(st.listeningRange(z).duration-30)<0.001,"video-equivalent 30-second fallback") else{return}
+            st.seek(100)
+            after{
+                guard press("main-play-toggle") else{return}
+                after{
+                    guard check(st.playing && st.player.rate>0,"actual main button starts playback"),press("segment-play-zero-record") else{return}
+                    after{
+                        guard check(st.playing && st.activeSegmentID==z.id && st.playbackTime>=120.03 && st.playbackTime<123,"zero-duration row starts from original time") else{return}
+                        guard check(st.isPlayingSegment(z) && !st.isPlayingSegment(b),"overlap only one active row"),press("segment-play-same-start") else{return}
+                        after{
+                            guard check(st.playing && st.activeSegmentID==b.id && !st.isPlayingSegment(z),"same-start neighbor takes over") else{return}
+                            guard press("main-play-toggle") else{return}
+                            after{
+                                guard check(!st.playing,"actual main button pauses row playback") else{return}
+                                st.editingID=z.id
+                                after{
+                                    guard check(st.listeningRange(z).duration>0,"mini range enabled for zero duration") else{return}
+                                    self.capture(folder.appendingPathComponent("zero-duration-editor-fa.png"))
+                                    guard press("editor-play-toggle") else{return}
+                                    after{
+                                        guard check(st.playing && st.activeSegmentID==z.id && st.player.rate>0 && st.miniPlayerPosition(z)>0,"actual mini starts audio") else{return}
+                                        guard press("main-play-toggle") else{return}
+                                        after{
+                                            guard check(!st.playing,"main pauses mini"),press("editor-play-toggle") else{return}
+                                            after{
+                                                guard check(st.playing && st.activeSegmentID==z.id,"mini resumes after main pause") else{return}
+                                                st.scrubEditor(z,relative:12,resume:true)
+                                                after{
+                                                    guard check(st.miniPlayerPosition(z)>=11.9 && st.playing,"seek within estimated range") else{return}
+                                                    st.loopWhileEditing=false;st.scrubEditor(z,relative:29.6,resume:true)
+                                                    DispatchQueue.main.asyncAfter(deadline:.now()+1.2){
+                                                        guard check(!st.playing && abs(st.playbackTime-150.04)<0.2,"stops at inferred boundary"),check(st.completed==[a,z,b,c] && st.edits.isEmpty,"raw timestamps and text unchanged") else{return}
+                                                        st.fa=false
+                                                        after{
+                                                            self.capture(folder.appendingPathComponent("zero-duration-editor-en.png"))
+                                                            report("PASS: actual SwiftUI button actions, zero-duration row, overlapping same-start row, main and mini play/pause, estimated scrub and boundary, preserved raw data")
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        after{ready(60)}
     }
     func testSharedPlayerUI(_ folder:URL){
         func report(_ value:String){try? value.write(to:folder.appendingPathComponent("shared-player-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
@@ -8216,6 +8362,24 @@ if CommandLine.arguments.contains("--test-project-workspace"){
     try! fm.removeItem(at:root)
     print("PASS 5000-rule pagination, shortcut guards, bounded project discovery, deduplication and index roundtrip");exit(0)
 }
+if CommandLine.arguments.contains("--test-segment-listening-range"){
+    func seg(_ id:String,_ start:Double,_ end:Double)->LiveSegment{LiveSegment(id:id,start:start,end:end,text:"sample",language:"fa")}
+    let zero=seg("zero",120.04,120.04),same=seg("same",120.04,150.04),later=seg("later",150.18,180)
+    let r=SegmentListeningRange.resolve(zero,neighbors:[zero,same,later],mediaDuration:1987)
+    precondition(r.estimated && r.start==120.04 && r.end==150.04 && r.contains(121) && !r.contains(150.04))
+    precondition(SegmentListeningRange.resolve(same,neighbors:[zero,later],mediaDuration:1987)==SegmentListeningRange(start:120.04,end:150.04,estimated:false))
+    let duplicate=seg("duplicate",120.04,120.04),close=seg("close",124,128)
+    precondition(SegmentListeningRange.resolve(zero,neighbors:[duplicate,same,close],mediaDuration:1987).end==124)
+    precondition(SegmentListeningRange.resolve(zero,neighbors:[],mediaDuration:1987).end==125.04)
+    precondition(abs(SegmentListeningRange.resolve(zero,neighbors:[seg("far",500,600)],mediaDuration:1987).end-150.04)<0.000001)
+    precondition(SegmentListeningRange.resolve(zero,neighbors:[],mediaDuration:122).end==122)
+    precondition(SegmentListeningRange.resolve(seg("end",122,122),neighbors:[],mediaDuration:122)==SegmentListeningRange(start:117,end:122,estimated:true))
+    precondition(SegmentListeningRange.resolve(seg("invalid",12,11),neighbors:[],mediaDuration:122).duration==0)
+    precondition(SegmentListeningRange.resolve(seg("clip",120,124),neighbors:[],mediaDuration:122)==SegmentListeningRange(start:120,end:122,estimated:false))
+    precondition(zero.start==zero.end && zero.validWords.isEmpty)
+    print("PASS listening range: equal timestamps, same-start positive neighbor, duplicate zeros, nearest boundary, bounded fallback, EOF, invalid range, unchanged raw timestamps")
+    exit(0)
+}
 if CommandLine.arguments.contains("--test-editor-rewind"){
     precondition(Studio.clampedEditorRewind(-1)==0)
     precondition(Studio.clampedEditorRewind(5)==5)
@@ -8427,5 +8591,5 @@ if CommandLine.arguments.contains("--test-timecode"){
 let app=NSApplication.shared
 let delegate=AppDelegate()
 app.delegate=delegate
-app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui") || CommandLine.arguments.contains("--test-word-timing-ui") || CommandLine.arguments.contains("--test-adaptive-v2-ui") || CommandLine.arguments.contains("--test-shared-player-ui") || CommandLine.arguments.contains("--test-loop-toggle") || CommandLine.arguments.contains("--test-notices-integration")) ? .accessory:.regular)
+app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui") || CommandLine.arguments.contains("--test-word-timing-ui") || CommandLine.arguments.contains("--test-adaptive-v2-ui") || CommandLine.arguments.contains("--test-shared-player-ui") || CommandLine.arguments.contains("--test-loop-toggle") || CommandLine.arguments.contains("--test-notices-integration") || CommandLine.arguments.contains("--test-zero-length-player-ui")) ? .accessory:.regular)
 app.run()
