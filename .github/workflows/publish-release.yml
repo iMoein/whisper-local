@@ -47,6 +47,7 @@ jobs:
           'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-word-timing
           'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-word-selection
           'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-adaptive-engine
+          'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-adaptive-v2
           'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-dictionary-grid
           bash Scripts/verify-runtime.sh 'build/Whisper Local.app'
       - name: Smoke-test neural engine

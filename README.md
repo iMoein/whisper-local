@@ -6,6 +6,10 @@
 
 Whisper Local converts audio and video speech to timestamped text on your Mac without a cloud transcription service. It has a bilingual, native SwiftUI interface with Persian RTL and English LTR layouts, and uses the Metal-accelerated whisper.cpp engine.
 
+## Version 2.12.0 — Adaptive Engine V2
+
+Local SQLite memory, project domains, conservative Persian spelling/sound candidates, reviewed evidence and user feedback. The learning dashboard measures recorded decisions and evaluates independent approved project segments without importing them. No automatic changes, neural weights or calibrated confidence claims.
+
 ## Version 2.11.0 — Adaptive corrections and word selection
 
 A local nearest-neighbour context model learns from saved correction examples and ranks suggestions; click a timed word to select its uniquely aligned edited text and pause at its audio position. No automatic changes or Whisper weight training.

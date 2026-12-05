@@ -6,6 +6,7 @@ import CoreText
 import AVFoundation
 import Darwin
 import CryptoKit
+import SQLite3
 
 struct PreparationInput: Codable {
     let name:String
@@ -255,6 +256,7 @@ struct TranscriptProject: Codable {
     var editedSRTPath:String?=nil
     var enhancement:AudioEnhancement?=nil
     var enhancementSeconds:Double?=nil
+    var correctionDomain:String?=nil
 }
 // A small local index of project paths, never a copy of the transcript.
 struct RecentProject:Codable,Identifiable,Equatable{
@@ -473,7 +475,6 @@ struct AdaptiveCorrectionExample:Codable,Equatable{
     let features:[String]
 }
 enum AdaptiveCorrectionModel{
-    static let maxObservations=10000
     static func features(_ phrase:String,in text:String)->[String]{
         let matches=CorrectionMemory.ranges(phrase,in:text)
         guard matches.count==1,let span=matches.first else{return []}
@@ -508,10 +509,12 @@ struct CorrectionMemory:Codable{
     // not transcripts. Remember imported revisions even if a rule is deleted.
     var observations:[String:String]?=nil
     var adaptiveExamples:[String:[AdaptiveCorrectionExample]]?=nil
+    var trainingMetadata:[String:AdaptiveTrainingMetadata]?=nil
+    var decisions:[String:AdaptiveDecision]?=nil
+    var manualDomains:[String:String]?=nil
     var adaptiveObservationCount:Int{adaptiveExamples?.values.filter{!$0.isEmpty}.count ?? 0}
     mutating func trainAdaptive(key:String,original:String){
         if adaptiveExamples==nil{adaptiveExamples=[:]}
-        guard (adaptiveExamples?.count ?? 0)<AdaptiveCorrectionModel.maxObservations || adaptiveExamples?[key] != nil else{return}
         let examples=AdaptiveCorrectionModel.examples(original:original,rules:rules,key:key)
         if examples.isEmpty{adaptiveExamples?.removeValue(forKey:key)}
         else{adaptiveExamples?[key]=examples}
@@ -556,7 +559,6 @@ struct CorrectionMemory:Codable{
         }
         let migrateLegacy=observations?[key]==nil
         if observations==nil{observations=[:]}
-        guard (observations?.count ?? 0)<50000 || observations?[key] != nil else{return}
         let changes=Self.changes(original,edited)
         // Replace rather than accumulate earlier drafts from this same segment.
         for i in rules.indices{
@@ -584,8 +586,8 @@ struct CorrectionMemory:Codable{
         guard Self.valid(a,b) else{return}
         if let i=rules.firstIndex(where:{$0.source==a && $0.replacement==b}){
             if manual{rules[i].manual=true;rules[i].enabled=true}
-            if !evidence.isEmpty && !rules[i].evidence.contains(evidence) && rules[i].evidence.count<1000{rules[i].evidence.append(evidence)}
-        }else if rules.count<5000{
+            if !evidence.isEmpty && !rules[i].evidence.contains(evidence){rules[i].evidence.append(evidence)}
+        }else{
             rules.append(CorrectionRule(source:a,replacement:b,evidence:evidence.isEmpty ? []:[evidence],manual:manual))
         }
     }
@@ -656,6 +658,341 @@ struct CorrectionMemory:Codable{
     }
     static func applicableRanges(_ rule:CorrectionRule,in text:String)->[Range<String.Index>]{
         ranges(rule.source,in:text).filter{String(text[$0]) != rule.replacement}
+    }
+}
+// V2 metadata stays separate from original transcripts. Domain labels are
+// explicit user choices, never guessed from confidential file names.
+struct AdaptiveTrainingMetadata:Codable,Equatable{
+    let domain:String
+    let reviewed:Bool
+    let rawDigest:String
+}
+struct AdaptiveDecision:Codable,Equatable{
+    let segment:String
+    let ruleID:UUID
+    let source:String
+    let replacement:String
+    let domain:String
+    let outcome:String // accepted, rejected, reversed
+}
+enum AdaptiveDomain{
+    static let general="general"
+    static func normalize(_ value:String)->String{
+        let v=CorrectionMemory.matchKey(value)
+        return v.isEmpty || v=="عمومی" ? general:String(v.prefix(80))
+    }
+}
+enum AdaptiveV2{
+    static func identity(media:String,seg:LiveSegment)->String{
+        [media,String(seg.start),String(seg.end),seg.text].joined(separator:"\u{001f}")
+    }
+    static func key(media:String,seg:LiveSegment)->String{"v2:"+CorrectionMemory.digest(identity(media:media,seg:seg))}
+    static func decisionKey(_ segment:String,_ rule:CorrectionRule)->String{
+        CorrectionMemory.digest(segment+"|"+rule.id.uuidString+"|"+CorrectionMemory.matchKey(rule.source))
+    }
+    static func soundKey(_ value:String)->String{
+        let groups=["سصث","زذضظ","تط","ح ه".replacingOccurrences(of:" ",with:""),"قغ","ا آ أ إ".replacingOccurrences(of:" ",with:"")]
+        return CorrectionMemory.matchKey(value).folding(options:.diacriticInsensitive,locale:Locale(identifier:"fa")).map{c in
+            if let group=groups.first(where:{$0.contains(c)}),let first=group.first{return String(first)}
+            return String(c)
+        }.joined()
+    }
+    static func distance(_ a:String,_ b:String)->Int{
+        let x=Array(a),y=Array(b)
+        var row=Array(0...y.count)
+        for (i,c) in x.enumerated(){
+            var next=[i+1]
+            for (j,d) in y.enumerated(){next.append(min(next[j]+1,row[j+1]+1,row[j]+(c==d ? 0:1)))}
+            row=next
+        }
+        return row.last ?? x.count
+    }
+    static func similar(_ a:String,_ b:String)->Bool{
+        let x=soundKey(a),y=soundKey(b)
+        guard min(x.count,y.count)>=5,max(x.count,y.count)<=100,abs(x.count-y.count)<=2,
+              x.first==y.first else{return false}
+        let d=distance(x,y),length=max(x.count,y.count)
+        return d<=1 || (length>=12 && d<=2)
+    }
+    static func scope(_ rule:CorrectionRule,_ memory:CorrectionMemory)->Set<String>{
+        var domains=Set(rule.evidence.map{memory.trainingMetadata?[$0]?.domain ?? AdaptiveDomain.general})
+        if rule.manual{domains.insert(memory.manualDomains?[rule.id.uuidString] ?? AdaptiveDomain.general)}
+        return domains
+    }
+    static func reviewed(_ rule:CorrectionRule,_ memory:CorrectionMemory,domain:String)->Int{
+        rule.evidence.filter{key in
+            guard let m=memory.trainingMetadata?[key],m.reviewed else{return false}
+            return m.domain==domain || m.domain==AdaptiveDomain.general
+        }.count
+    }
+    static func rank(_ rule:CorrectionRule,_ memory:CorrectionMemory,domain:String,feedback:[AdaptiveDecision])->Int{
+        let accepted=feedback.filter{$0.ruleID==rule.id && $0.outcome=="accepted"}.count
+        let rejected=feedback.filter{$0.ruleID==rule.id && $0.outcome != "accepted"}.count
+        let scoped=scope(rule,memory).contains(domain) && domain != AdaptiveDomain.general
+        return min(30,reviewed(rule,memory,domain:domain)*3)+(scoped ? 8:0)+(rule.manual ? 3:0)+min(10,accepted)-min(20,rejected*3)
+    }
+    static func suggestions(_ memory:CorrectionMemory,text:String,domain:String,segment:String,adaptive:Bool)->[CorrectionRule]{
+        let domain=AdaptiveDomain.normalize(domain)
+        func dismissed(_ r:CorrectionRule)->Bool{
+            guard let decision=memory.decisions?[decisionKey(segment,r)],decision.domain==domain else{return false}
+            return decision.outcome != "accepted"
+        }
+        let feedback=(memory.decisions ?? [:]).values.filter{$0.domain==domain || $0.domain==AdaptiveDomain.general}
+        func allowed(_ r:CorrectionRule)->Bool{
+            let d=scope(r,memory)
+            return r.enabled && (d.contains(AdaptiveDomain.general) || d.contains(domain))
+        }
+        // Scope before running the V1 context conflict resolver; preserve general rules.
+        var scoped=memory
+        scoped.rules=memory.rules.filter(allowed).map{rule in
+            var r=rule
+            r.evidence=rule.evidence.filter{key in
+                let d=memory.trainingMetadata?[key]?.domain ?? AdaptiveDomain.general
+                return d==domain || d==AdaptiveDomain.general
+            }
+            if r.manual,let d=memory.manualDomains?[r.id.uuidString],d != domain && d != AdaptiveDomain.general{r.manual=false}
+            return r
+        }
+        let exact=scoped.suggestions(text,adaptive:adaptive)
+        if !adaptive{return exact.filter{!dismissed($0)}}
+        var result=exact.filter{!dismissed($0)}
+        let tokens=TimedTextAlignment.tokens(text)
+        guard tokens.count<=512 else{return result}
+        // Conservative spelling/sound candidates. Only reviewed evidence,
+        // known context, unique replacement, and an exact range in the editor.
+        let exactKeys=Set(scoped.rules.map{CorrectionMemory.matchKey($0.source)})
+        let candidates=scoped.rules.filter{r in
+            reviewed(r,memory,domain:domain)>=2 && !r.evidence.isEmpty &&
+            CorrectionMemory.tokens(r.source).count<=3
+        }
+        struct Candidate{let rule:CorrectionRule;let sound:String}
+        var buckets:[String:[Candidate]]=[:]
+        for r in candidates{
+            let sound=soundKey(r.source)
+            guard let first=sound.first else{continue}
+            let bucket=String(CorrectionMemory.tokens(r.source).count)+":"+String(first)+":"+String(sound.count)
+            buckets[bucket,default:[]].append(Candidate(rule:r,sound:sound))
+        }
+        let knownTargets=Set(scoped.rules.map{CorrectionMemory.matchKey($0.replacement)})
+        var fuzzy:[String:[CorrectionRule]]=[:]
+        let ns=text as NSString
+        for i in tokens.indices{
+            for length in 1...min(3,tokens.count-i){
+                let lo=tokens[i].range.location,hi=NSMaxRange(tokens[i+length-1].range)
+                let surface=ns.substring(with:NSRange(location:lo,length:hi-lo))
+                let key=CorrectionMemory.matchKey(surface)
+                guard !exactKeys.contains(key),!knownTargets.contains(key),key.count>=5 else{continue}
+                let sound=soundKey(key)
+                guard let first=sound.first else{continue}
+                let nearby=(max(5,sound.count-2)...max(5,sound.count+2)).flatMap{buckets[String(length)+":"+String(first)+":"+String($0)] ?? []}
+                let matches=nearby.filter{candidate in
+                    let d=distance(sound,candidate.sound)
+                    return d<=1 || (max(sound.count,candidate.sound.count)>=12 && d<=2)
+                }
+                guard !matches.isEmpty else{continue}
+                let features=AdaptiveCorrectionModel.features(surface,in:text)
+                guard features.count>=2 else{continue}
+                for candidate in matches{
+                    let r=candidate.rule
+                    guard CorrectionMemory.matchKey(r.replacement) != key,
+                          CorrectionMemory.ranges(surface,in:text).count==1 else{continue}
+                    let examples=r.evidence.compactMap{e -> [AdaptiveCorrectionExample]? in
+                        guard let m=memory.trainingMetadata?[e],m.reviewed,(m.domain==domain || m.domain==AdaptiveDomain.general) else{return nil}
+                        return memory.adaptiveExamples?[e]?.filter{$0.ruleID==r.id}
+                    }.flatMap{$0}
+                    guard AdaptiveCorrectionModel.support(features,examples:examples)>=2 else{continue}
+                    let rejects=feedback.filter{$0.ruleID==r.id && $0.outcome != "accepted"}.count
+                    let accepts=feedback.filter{$0.ruleID==r.id && $0.outcome=="accepted"}.count
+                    guard rejects<=accepts else{continue}
+                    var proposal=r;proposal.source=surface
+                    if !dismissed(proposal){fuzzy[key,default:[]].append(proposal)}
+                }
+            }
+        }
+        var ids=Set(result.map(\.id))
+        for key in fuzzy.keys.sorted(){
+            guard let group=fuzzy[key],Set(group.map(\.replacement)).count==1,
+                  let rule=group.sorted(by:{$0.id.uuidString<$1.id.uuidString}).first,ids.insert(rule.id).inserted else{continue}
+            result.append(rule)
+        }
+        let exactIDs=Set(exact.map(\.id))
+        return result.sorted{a,b in
+            let x=(exactIDs.contains(a.id) ? 100:0)+rank(a,memory,domain:domain,feedback:feedback)
+            let y=(exactIDs.contains(b.id) ? 100:0)+rank(b,memory,domain:domain,feedback:feedback)
+            return x==y ? a.id.uuidString<b.id.uuidString:x>y
+        }
+    }
+}
+struct AdaptiveStoreError:LocalizedError{
+    let detail:String
+    var errorDescription:String?{detail}
+}
+final class AdaptiveSQLiteStore{
+    private var db:OpaquePointer?
+    private var previous:[String:Data]=[:]
+    private var dataVersion:Int?
+    private let encoder=JSONEncoder()
+    private let decoder=JSONDecoder()
+    init(_ url:URL)throws{
+        var handle:OpaquePointer?
+        let status=sqlite3_open_v2(url.path,&handle,SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_FULLMUTEX,nil)
+        guard status==SQLITE_OK,let handle=handle else{if let h=handle{sqlite3_close(h)};throw AdaptiveStoreError(detail:"Cannot open adaptive SQLite store")}
+        db=handle
+        encoder.outputFormatting=[.sortedKeys]
+        do{
+            sqlite3_busy_timeout(handle,3000)
+            try exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")
+            let version=try scalar("PRAGMA user_version")
+            guard version==0 || version==1 else{throw AdaptiveStoreError(detail:"Unsupported adaptive database schema")}
+            if version==0{
+                try exec("BEGIN IMMEDIATE")
+                do{
+                    try exec("CREATE TABLE IF NOT EXISTS records (key TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL); PRAGMA user_version=1;")
+                    try exec("COMMIT")
+                }catch{try? exec("ROLLBACK");throw error}
+            }
+            try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:url.path)
+        }catch{sqlite3_close(handle);db=nil;throw error}
+    }
+    deinit{if let db=db{sqlite3_close(db)}}
+    private func fail()->AdaptiveStoreError{AdaptiveStoreError(detail:db.map{String(cString:sqlite3_errmsg($0))} ?? "Database closed")}
+    private func exec(_ sql:String)throws{
+        guard sqlite3_exec(db,sql,nil,nil,nil)==SQLITE_OK else{throw fail()}
+    }
+    private func statement(_ sql:String)throws->OpaquePointer{
+        var st:OpaquePointer?
+        guard sqlite3_prepare_v2(db,sql,-1,&st,nil)==SQLITE_OK,let st=st else{throw fail()}
+        return st
+    }
+    private func scalar(_ sql:String)throws->Int{
+        let st=try statement(sql);defer{sqlite3_finalize(st)}
+        guard sqlite3_step(st)==SQLITE_ROW else{throw fail()}
+        return Int(sqlite3_column_int(st,0))
+    }
+    private func rows()throws->[String:Data]{
+        let st=try statement("SELECT key,payload FROM records");defer{sqlite3_finalize(st)}
+        var result:[String:Data]=[:]
+        while true{
+            let status=sqlite3_step(st)
+            if status==SQLITE_DONE{return result}
+            guard status==SQLITE_ROW,let k=sqlite3_column_text(st,0),let b=sqlite3_column_blob(st,1) else{throw fail()}
+            result[String(cString:k)]=Data(bytes:b,count:Int(sqlite3_column_bytes(st,1)))
+        }
+    }
+    struct Header:Codable{let order:[UUID];let flags:[Bool]}
+    private func encoded(_ m:CorrectionMemory)throws->[String:Data]{
+        var rows:[String:Data]=[:]
+        rows["header"]=try encoder.encode(Header(order:m.rules.map(\.id),flags:[m.observations != nil,m.adaptiveExamples != nil,m.trainingMetadata != nil,m.decisions != nil,m.manualDomains != nil]))
+        for rule in m.rules{rows["r:"+rule.id.uuidString]=try encoder.encode(rule)}
+        for (k,v) in m.observations ?? [:]{rows["o:"+k]=try encoder.encode(v)}
+        for (k,v) in m.adaptiveExamples ?? [:]{rows["a:"+k]=try encoder.encode(v)}
+        for (k,v) in m.trainingMetadata ?? [:]{rows["m:"+k]=try encoder.encode(v)}
+        for (k,v) in m.decisions ?? [:]{rows["d:"+k]=try encoder.encode(v)}
+        for (k,v) in m.manualDomains ?? [:]{rows["s:"+k]=try encoder.encode(v)}
+        return rows
+    }
+    func load(legacy:URL?)throws->CorrectionMemory{
+        try exec("BEGIN")
+        let data:[String:Data]
+        do{dataVersion=try scalar("PRAGMA data_version");data=try rows();try exec("COMMIT")}
+        catch{try? exec("ROLLBACK");throw error}
+        if data.isEmpty{
+            let m:CorrectionMemory
+            if let legacy=legacy,FileManager.default.fileExists(atPath:legacy.path){m=try decoder.decode(CorrectionMemory.self,from:Data(contentsOf:legacy))}
+            else{m=CorrectionMemory()}
+            try save(m);return m
+        }
+        guard let h=data["header"] else{throw AdaptiveStoreError(detail:"Missing adaptive store header")}
+        let header=try decoder.decode(Header.self,from:h)
+        guard header.flags.count==5,Set(header.order).count==header.order.count else{throw AdaptiveStoreError(detail:"Invalid adaptive store header")}
+        var m=CorrectionMemory()
+        m.rules=try header.order.map{id in
+            guard let bytes=data["r:"+id.uuidString] else{throw AdaptiveStoreError(detail:"Missing rule")}
+            return try decoder.decode(CorrectionRule.self,from:bytes)
+        }
+        func dictionary<T:Decodable>(_ prefix:String,_ type:T.Type)throws->[String:T]{
+            var output:[String:T]=[:]
+            for (key,value) in data where key.hasPrefix(prefix){output[String(key.dropFirst(2))]=try decoder.decode(type,from:value)}
+            return output
+        }
+        if header.flags[0]{m.observations=try dictionary("o:",String.self)}
+        if header.flags[1]{m.adaptiveExamples=try dictionary("a:",[AdaptiveCorrectionExample].self)}
+        if header.flags[2]{m.trainingMetadata=try dictionary("m:",AdaptiveTrainingMetadata.self)}
+        if header.flags[3]{m.decisions=try dictionary("d:",AdaptiveDecision.self)}
+        if header.flags[4]{m.manualDomains=try dictionary("s:",String.self)}
+        previous=data;return m
+    }
+    func save(_ m:CorrectionMemory)throws{
+        let next=try encoded(m)
+        try exec("BEGIN IMMEDIATE")
+        do{
+            let version=try scalar("PRAGMA data_version")
+            if let previousVersion=dataVersion,version != previousVersion{throw AdaptiveStoreError(detail:"Learning database changed in another instance; reopen before saving")}
+            let put=try statement("INSERT OR REPLACE INTO records(key,payload) VALUES(?,?)")
+            defer{sqlite3_finalize(put)}
+            let del=try statement("DELETE FROM records WHERE key=?")
+            defer{sqlite3_finalize(del)}
+            let transient=unsafeBitCast(-1,to:sqlite3_destructor_type.self)
+            for (key,value) in next where previous[key] != value{
+                sqlite3_reset(put);sqlite3_clear_bindings(put)
+                guard sqlite3_bind_text(put,1,key,-1,transient)==SQLITE_OK,
+                      value.withUnsafeBytes({sqlite3_bind_blob(put,2,$0.baseAddress,Int32($0.count),transient)})==SQLITE_OK,
+                      sqlite3_step(put)==SQLITE_DONE else{throw fail()}
+            }
+            for key in previous.keys where next[key]==nil{
+                sqlite3_reset(del);sqlite3_clear_bindings(del)
+                guard sqlite3_bind_text(del,1,key,-1,transient)==SQLITE_OK,sqlite3_step(del)==SQLITE_DONE else{throw fail()}
+            }
+            try exec("COMMIT");previous=next;dataVersion=version
+        }catch{try? exec("ROLLBACK");throw error}
+    }
+}
+struct AdaptiveEvaluation:Equatable{
+    var segments=0,skipped=0,correct=0,proposed=0,expected=0
+    var baselineCorrect=0,baselineProposed=0
+    var rawErrors=0,simulatedErrors=0,baselineErrors=0,referenceWords=0
+    var rawCharacterErrors=0,simulatedCharacterErrors=0,referenceCharacters=0
+    static func evaluate(_ project:TranscriptProject,memory:CorrectionMemory)->AdaptiveEvaluation{
+        var report=AdaptiveEvaluation()
+        let approved=Set(project.approvedIDs ?? []),excluded=Set(project.excludedIDs ?? [])
+        let rawHashes=Set((memory.trainingMetadata ?? [:]).values.map(\.rawDigest))
+        let feedbackKeys=Set((memory.decisions ?? [:]).values.map(\.segment))
+        for seg in project.segments where approved.contains(seg.id) && !excluded.contains(seg.id){
+            let key=AdaptiveV2.key(media:project.mediaPath,seg:seg)
+            if memory.observations?[key] != nil || feedbackKeys.contains(key) || rawHashes.contains(CorrectionMemory.digest(CorrectionMemory.matchKey(seg.text))){report.skipped+=1;continue}
+            let reference=project.edits[seg.id] ?? seg.text
+            let expected=Set(CorrectionMemory.changes(seg.text,reference).map{CorrectionMemory.matchKey($0.0)+"\u{001f}"+$0.1})
+            let baseline=memory.suggestions(seg.text,adaptive:true)
+            let current=AdaptiveV2.suggestions(memory,text:seg.text,domain:project.correctionDomain ?? AdaptiveDomain.general,segment:key,adaptive:true)
+            func pair(_ r:CorrectionRule)->String{CorrectionMemory.matchKey(r.source)+"\u{001f}"+r.replacement}
+            report.segments+=1;report.expected+=expected.count
+            let currentPairs=Set(current.map(pair)),baselinePairs=Set(baseline.map(pair))
+            report.proposed+=currentPairs.count;report.correct+=currentPairs.intersection(expected).count
+            report.baselineProposed+=baselinePairs.count;report.baselineCorrect+=baselinePairs.intersection(expected).count
+            var simulated=seg.text
+            for r in current{if let span=CorrectionMemory.applicableRanges(r,in:simulated).first{simulated.replaceSubrange(span,with:r.replacement)}}
+            let ref=CorrectionMemory.tokens(CorrectionMemory.matchKey(reference))
+            report.referenceWords+=ref.count
+            report.rawErrors+=wordDistance(CorrectionMemory.tokens(CorrectionMemory.matchKey(seg.text)),ref)
+            report.simulatedErrors+=wordDistance(CorrectionMemory.tokens(CorrectionMemory.matchKey(simulated)),ref)
+            var baselineText=seg.text
+            for r in baseline{if let span=CorrectionMemory.applicableRanges(r,in:baselineText).first{baselineText.replaceSubrange(span,with:r.replacement)}}
+            report.baselineErrors+=wordDistance(CorrectionMemory.tokens(CorrectionMemory.matchKey(baselineText)),ref)
+            let referenceChars=CorrectionMemory.matchKey(reference).map(String.init)
+            report.referenceCharacters+=referenceChars.count
+            report.rawCharacterErrors+=wordDistance(CorrectionMemory.matchKey(seg.text).map(String.init),referenceChars)
+            report.simulatedCharacterErrors+=wordDistance(CorrectionMemory.matchKey(simulated).map(String.init),referenceChars)
+        }
+        return report
+    }
+    static func wordDistance(_ a:[String],_ b:[String])->Int{
+        var row=Array(0...b.count)
+        for (i,x) in a.enumerated(){
+            var next=[i+1]
+            for (j,y) in b.enumerated(){next.append(min(next[j]+1,row[j+1]+1,row[j]+(x==y ? 0:1)))}
+            row=next
+        }
+        return row.last ?? a.count
     }
 }
 // Keep search ranges in the original string, including mixed-direction text.
@@ -772,7 +1109,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.11.0"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.12.0"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -1059,7 +1396,7 @@ final class Studio: ObservableObject {
     }
     func toggleApproval(_ seg:LiveSegment){
         guard completed.contains(where:{$0.id==seg.id}),!excludedIDs.contains(seg.id) else{return}
-        if approvedIDs.contains(seg.id){approvedIDs.remove(seg.id);if lastApprovedID==seg.id{lastApprovedID=nil}}
+        if approvedIDs.contains(seg.id){approvedIDs.remove(seg.id);if lastApprovedID==seg.id{lastApprovedID=nil};if correctionLearning,edits[seg.id] != nil{correctionDirty.insert(seg.id)}}
         else{
             approvedIDs.insert(seg.id);lastApprovedID=seg.id
             if correctionLearning,edits[seg.id] != nil{
@@ -1288,11 +1625,12 @@ final class Studio: ObservableObject {
     func segmentText(_ seg:LiveSegment)->String{TranscriptExport.text(seg,edits)}
     func edit(_ seg:LiveSegment,_ value:String){
         guard completed.contains(where:{$0.id==seg.id}) else{return}
-        guard value != segmentText(seg) else{return}
-        if editingID==seg.id && !applyingHistory{editorHistory.record(segmentText(seg))}
+        let previous=segmentText(seg)
+        guard value != previous else{return}
+        if editingID==seg.id && !applyingHistory{editorHistory.record(previous)}
         approvedIDs.remove(seg.id);if lastApprovedID==seg.id{lastApprovedID=nil};lastEditedID=seg.id
         if value==seg.text{edits.removeValue(forKey:seg.id)}else{edits[seg.id]=value}
-        if correctionLearning{correctionDirty.insert(seg.id)}
+        if correctionLearning{correctionDirty.insert(seg.id);reconcileDecisions(seg,previous:previous,edited:value)}
         scheduleSave()
     }
     func scheduleSave(){
@@ -1313,8 +1651,9 @@ final class Studio: ObservableObject {
         }
         do{
             let project=TranscriptProject(schema:jobEnhancement.enabled ? 2:1,mediaPath:audio.path,duration:duration,start:jobStart,language:jobLanguage,segments:completed,edits:edits,processed:processed,finished:state == .done,elapsed:elapsed,detectedLanguage:detectedLanguage,modelID:jobModelID,lastRunPath:lastRun?.path,sourceSize:sourceSize,sourceModified:sourceModified,approvedIDs:approvedIDs.sorted(),excludedIDs:excludedIDs.sorted(),lastEditedID:lastEditedID,lastApprovedID:lastApprovedID,manualLocationChosen:manualLocationChosen,rawStemPath:stem?.path,editedTXTPath:editedTXT?.path,editedSRTPath:editedSRT?.path,enhancement:jobEnhancement,enhancementSeconds:enhancementSeconds)
+            var savedProject=project;savedProject.correctionDomain=correctionDomain
             let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
-            try encoder.encode(project).write(to:url,options:.atomic)
+            try encoder.encode(savedProject).write(to:url,options:.atomic)
             saveFailed=false;saveStatus=tr("پروژه ذخیره شد","Project saved")
             projectSaveState = .saved;lastSavedAt=Date();projectSaveError="";notices.removeAll{$0.source == .save && $0.kind == .error}
             if manual{clearNotice(.action);notify(.success,.save,tr("پروژه ذخیره شد","Project saved"),url.lastPathComponent)}
@@ -1371,6 +1710,7 @@ final class Studio: ObservableObject {
                 saveFailed=true;saveStatus=tr("فایل صوتی پس از ذخیره پروژه تغییر کرده است.","The media has changed since this project was saved.");return false
             }
             setAudio(source)
+            correctionDomain=AdaptiveDomain.normalize(project.correctionDomain ?? AdaptiveDomain.general)
             stem=project.rawStemPath.map{URL(fileURLWithPath:$0)}
             if stem==nil && project.manualLocationChosen==nil{stem=URL(fileURLWithPath:String(url.path.dropLast(".whisper.json".count)))}
             projectLocation=url;manualLocationChosen=project.manualLocationChosen ?? false
@@ -1468,52 +1808,133 @@ final class Studio: ObservableObject {
         else if !excludedIDs.contains(seg.id){toggleExclusion(seg)}
     }
     @Published var correctionLearning=UserDefaults.standard.object(forKey:"correctionLearning") as? Bool ?? true{
-        didSet{if !captureMode{UserDefaults.standard.set(correctionLearning,forKey:"correctionLearning")};if !correctionLearning{correctionDirty.removeAll()}}
+        didSet{if !captureMode{UserDefaults.standard.set(correctionLearning,forKey:"correctionLearning")};if !correctionLearning{correctionDirty.removeAll();pendingAdaptiveDecisions.removeAll();correctionSuggestionCache=nil}}
     }
     @Published var correctionSuggestionsEnabled=UserDefaults.standard.object(forKey:"correctionSuggestionsEnabled") as? Bool ?? true{
         didSet{if !captureMode{UserDefaults.standard.set(correctionSuggestionsEnabled,forKey:"correctionSuggestionsEnabled")}}
     }
     private var correctionDirty=Set<String>()
+    @Published var correctionDomain=AdaptiveDomain.general{didSet{correctionSuggestionCache=nil}}
+    @Published var adaptiveEvaluation:AdaptiveEvaluation?
+    @Published var adaptiveEvaluating=false
+    @Published var adaptiveEvaluationError=""
+    private var adaptiveStore:AdaptiveSQLiteStore?
+    @Published private var pendingAdaptiveDecisions:[String:AdaptiveDecision]=[:]
+    func setCorrectionDomain(_ value:String){
+        guard audio != nil else{return}
+        correctionDomain=AdaptiveDomain.normalize(value)
+        if correctionLearning{correctionDirty.formUnion(edits.keys)}
+        _=saveProject()
+    }
+    func evaluateAdaptiveProject(){
+        guard !adaptiveEvaluating else{return}
+        let panel=NSOpenPanel();panel.canChooseDirectories=false;panel.canChooseFiles=true;panel.allowsMultipleSelection=false
+        choosePanel(panel){[weak self] url in
+            guard let self=self else{return}
+            self.adaptiveEvaluation=nil;self.adaptiveEvaluationError="";self.adaptiveEvaluating=true
+            let memory=self.correctionMemory
+            DispatchQueue.global(qos:.utility).async{
+                do{
+                    guard url.lastPathComponent.hasSuffix(".whisper.json") else{throw AdaptiveStoreError(detail:"Expected .whisper.json")}
+                    let project=try JSONDecoder().decode(TranscriptProject.self,from:Data(contentsOf:url))
+                    _=try ProjectValidation.canonicalDuration(project)
+                    let result=AdaptiveEvaluation.evaluate(project,memory:memory)
+                    DispatchQueue.main.async{self.adaptiveEvaluation=result;self.adaptiveEvaluating=false}
+                }catch{DispatchQueue.main.async{self.adaptiveEvaluationError=error.localizedDescription;self.adaptiveEvaluating=false}}
+            }
+        }
+    }
+    func decisionSegment(_ seg:LiveSegment)->String{
+        AdaptiveV2.key(media:audio?.path ?? "",seg:seg)
+    }
+    func recordDecision(_ rule:CorrectionRule,seg:LiveSegment,outcome:String){
+        guard correctionLearning else{return}
+        let key=decisionSegment(seg)
+        pendingAdaptiveDecisions[AdaptiveV2.decisionKey(key,rule)]=AdaptiveDecision(segment:key,ruleID:rule.id,source:rule.source,replacement:rule.replacement,domain:correctionDomain,outcome:outcome)
+        correctionSuggestionCache=nil
+    }
+    func rejectCorrection(_ rule:CorrectionRule,to seg:LiveSegment){
+        guard editingID==seg.id,correctionLearning,suggestionsForEditor(seg).contains(rule) else{return}
+        recordDecision(rule,seg:seg,outcome:"rejected")
+        _=saveProject()
+    }
+    func reconcileDecisions(_ seg:LiveSegment,previous:String,edited:String){
+        guard correctionLearning else{return}
+        let key=decisionSegment(seg)
+        let known=(correctionMemory.decisions ?? [:]).merging(pendingAdaptiveDecisions){_,new in new}
+        for (id,d) in known where d.segment==key && d.outcome != "rejected"{
+            let oldTarget=CorrectionMemory.ranges(d.replacement,in:previous).count
+            let newTarget=CorrectionMemory.ranges(d.replacement,in:edited).count
+            let oldSource=CorrectionMemory.ranges(d.source,in:previous).count
+            let newSource=CorrectionMemory.ranges(d.source,in:edited).count
+            let outcome=d.outcome=="accepted" && newTarget<oldTarget && newSource>oldSource ? "reversed":d.outcome=="reversed" && applyingHistory && newTarget>oldTarget && newSource<oldSource ? "accepted":d.outcome
+            if outcome != d.outcome{
+                correctionSuggestionCache=nil
+                pendingAdaptiveDecisions[id]=AdaptiveDecision(segment:d.segment,ruleID:d.ruleID,source:d.source,replacement:d.replacement,domain:d.domain,outcome:outcome)
+            }
+        }
+    }
     @Published var correctionMemory=CorrectionMemory(){didSet{correctionSuggestionCache=nil}}
     @Published var adaptiveSuggestionsEnabled=UserDefaults.standard.object(forKey:"adaptiveSuggestionsEnabled") as? Bool ?? true{
         didSet{correctionSuggestionCache=nil;if !captureMode{UserDefaults.standard.set(adaptiveSuggestionsEnabled,forKey:"adaptiveSuggestionsEnabled")}}
     }
-    private var correctionSuggestionCache:(text:String,rules:[CorrectionRule])?
+    private var correctionSuggestionCache:(text:String,segment:String,rules:[CorrectionRule])?
     func suggestionsForEditor(_ seg:LiveSegment)->[CorrectionRule]{
         guard correctionSuggestionsEnabled,!excludedIDs.contains(seg.id) else{return []}
         let text=segmentText(seg)
-        if let cache=correctionSuggestionCache,cache.text==text{return cache.rules}
-        let rules=correctionMemory.suggestions(text,adaptive:adaptiveSuggestionsEnabled)
-        correctionSuggestionCache=(text,rules)
+        let key=decisionSegment(seg)
+        if let cache=correctionSuggestionCache,cache.text==text,cache.segment==key{return cache.rules}
+        var memory=correctionMemory
+        if !pendingAdaptiveDecisions.isEmpty{memory.decisions=(memory.decisions ?? [:]).merging(pendingAdaptiveDecisions){_,new in new}}
+        let rules=AdaptiveV2.suggestions(memory,text:text,domain:correctionDomain,segment:key,adaptive:adaptiveSuggestionsEnabled)
+        correctionSuggestionCache=(text,key,rules)
         return rules
     }
     @Published var correctionError=""
     private var correctionFile:URL{URL(fileURLWithPath:Self.root).appendingPathComponent("correction-memory-v1.json")}
     func loadCorrections(){
-        guard !captureMode,FileManager.default.fileExists(atPath:correctionFile.path) else{return}
-        do{correctionMemory=try JSONDecoder().decode(CorrectionMemory.self,from:Data(contentsOf:correctionFile))}
-        catch{correctionError=tr("خواندن فرهنگ اصلاحات ناموفق بود؛ فایل دست‌نخورده باقی ماند.","Could not read the correction dictionary; file preserved.")}
+        guard !captureMode else{return}
+        do{
+            let url=URL(fileURLWithPath:Self.root).appendingPathComponent("adaptive-memory-v2.sqlite3")
+            let store=try AdaptiveSQLiteStore(url)
+            correctionMemory=try store.load(legacy:correctionFile);adaptiveStore=store
+        }catch{correctionError=tr("خواندن حافظه یادگیری ناموفق بود؛ داده‌های قبلی محفوظ‌اند. ","Could not load learning memory; previous data preserved. ")+error.localizedDescription}
     }
-    func updateCorrections(_ memory:CorrectionMemory){
+    func updateCorrections(_ input:CorrectionMemory){
         guard correctionError.isEmpty else{return}
+        var memory=input
+        let valid=Dictionary(memory.rules.map{($0.id,Set($0.evidence))},uniquingKeysWith:{a,b in a.union(b)})
+        if let examples=memory.adaptiveExamples{
+            memory.adaptiveExamples=examples.compactMapValues{_ in []}
+            for (key,items) in examples{
+                let kept=items.filter{valid[$0.ruleID]?.contains(key)==true}
+                if kept.isEmpty{memory.adaptiveExamples?.removeValue(forKey:key)}else{memory.adaptiveExamples?[key]=kept}
+            }
+        }
+        if let domains=memory.manualDomains{
+            let ids=Set(memory.rules.filter(\.manual).map{$0.id.uuidString})
+            memory.manualDomains=domains.filter{ids.contains($0.key)}
+        }
         if captureMode{correctionMemory=memory;return}
         do{
-            let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
-            try encoder.encode(memory).write(to:correctionFile,options:.atomic)
-            try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:correctionFile.path)
-            correctionMemory=memory
+            guard let store=adaptiveStore else{throw AdaptiveStoreError(detail:"Adaptive store unavailable")}
+            try store.save(memory);correctionMemory=memory
         }catch{correctionError=error.localizedDescription}
     }
     func learnSavedCorrections(){
-        guard correctionLearning,!correctionDirty.isEmpty,let media=audio,correctionError.isEmpty else{return}
+        guard correctionLearning,(!correctionDirty.isEmpty || !pendingAdaptiveDecisions.isEmpty),let media=audio,correctionError.isEmpty else{return}
         var memory=correctionMemory
         for seg in completed where correctionDirty.contains(seg.id){
-            let identity=[media.path,String(seg.start),String(seg.end),seg.text].joined(separator:"\u{001f}")
+            let identity=AdaptiveV2.identity(media:media.path,seg:seg)
+            let key=AdaptiveV2.key(media:media.path,seg:seg)
             let edited=excludedIDs.contains(seg.id) ? seg.text:(edits[seg.id] ?? seg.text)
             memory.observe(identity:identity,original:seg.text,edited:edited,legacyPrefix:identity)
+            if memory.trainingMetadata==nil{memory.trainingMetadata=[:]}
+            memory.trainingMetadata?[key]=AdaptiveTrainingMetadata(domain:correctionDomain,reviewed:approvedIDs.contains(seg.id) && !excludedIDs.contains(seg.id),rawDigest:CorrectionMemory.digest(CorrectionMemory.matchKey(seg.text)))
         }
-        if memory.rules != correctionMemory.rules || memory.observations != correctionMemory.observations || memory.adaptiveExamples != correctionMemory.adaptiveExamples{updateCorrections(memory)}
-        if correctionError.isEmpty{correctionDirty.removeAll()}
+        if !pendingAdaptiveDecisions.isEmpty{memory.decisions=(memory.decisions ?? [:]).merging(pendingAdaptiveDecisions){_,new in new}}
+        if memory.rules != correctionMemory.rules || memory.observations != correctionMemory.observations || memory.adaptiveExamples != correctionMemory.adaptiveExamples || memory.trainingMetadata != correctionMemory.trainingMetadata || memory.decisions != correctionMemory.decisions{updateCorrections(memory)}
+        if correctionError.isEmpty{correctionDirty.removeAll();pendingAdaptiveDecisions.removeAll()}
     }
     func importCurrentCorrections(){
         guard correctionLearning,!edits.isEmpty else{return}
@@ -1532,7 +1953,8 @@ final class Studio: ObservableObject {
         guard editingID==seg.id,correctionSuggestionsEnabled,!excludedIDs.contains(seg.id),
               let current=suggestionsForEditor(seg).first(where:{$0.id==rule.id}),
               current==rule,let range=CorrectionMemory.applicableRanges(current,in:text).first else{return}
-        var revised=text;revised.replaceSubrange(range,with:rule.replacement);edit(seg,revised)
+        var revised=text;revised.replaceSubrange(range,with:rule.replacement)
+        edit(seg,revised);recordDecision(rule,seg:seg,outcome:"accepted")
     }
     func resumeAfterEditorClick(_ seg:LiveSegment){
         guard autoResumeEditor,pauseOnEditorClick,editorPausedID==seg.id,editingID==seg.id,!playing,audio != nil,page == .transcript,!dialogOpen else{return}
@@ -1623,7 +2045,7 @@ final class Studio: ObservableObject {
         return String(format:"%02d:%02d:%02d",n/3600,n/60%60,n%60)
     }
     func resetTranscript(){
-        correctionDirty.removeAll()
+        correctionDirty.removeAll();pendingAdaptiveDecisions.removeAll();correctionDomain=AdaptiveDomain.general
         saveWork?.cancel();saveWork=nil;projectSaveState = .none;lastSavedAt=nil;projectSaveError="";clearNotice(.save);clearNotice(.action);clearNotice(.playback);clearNotice(.transcription);clearNotice(.export);edits=[:];approvedIDs=[];excludedIDs=[];lastEditedID=nil;lastApprovedID=nil;editedTXT=nil;editedSRT=nil;readingSegmentID=nil;editingID=nil;saveStatus="";saveFailed=false;completed=[];provisional=[];processed=0;processingSeconds=0;detectedLanguage="";jobLanguage="";jobStart=0;jobEnhancement = .simple;enhancementSeconds=0;enhancementStage=false;enhancementFraction=0
     }
     func copyTranscript(){
@@ -4544,6 +4966,15 @@ struct StudioView:View {
                         Text(rule.replacement).font(uiFont(12,.semibold)).foregroundStyle(.green).fixedSize(horizontal:false,vertical:true)
                         Spacer(minLength:2)
                         if count>1{Text(localizedDigits(String(count))+t(" مورد"," matches")).font(uiFont(10)).foregroundStyle(.secondary)}
+                        if s.adaptiveSuggestionsEnabled{
+                            let reviewed=AdaptiveV2.reviewed(rule,s.correctionMemory,domain:s.correctionDomain)
+                            let original=s.correctionMemory.rules.first(where:{$0.id==rule.id})?.source ?? rule.source
+                            VStack(alignment:.leading,spacing:2){
+                                Text(original==rule.source ? t("تطبیق دقیق","Exact match"):t("مشابه نوشتاری/آوایی","Spelling/sound match"))
+                                Text(localizedDigits(String(reviewed))+t(" تاییدشده"," reviewed"))
+                            }.font(uiFont(10)).foregroundStyle(.secondary)
+                        }
+                        Button(t("رد","Dismiss")){s.rejectCorrection(rule,to:seg)}.buttonStyle(.bordered).disabled(!s.correctionLearning)
                         Button(t("جایگزین کن","Replace")){s.applyCorrection(rule,to:seg)}
                             .buttonStyle(.bordered).help(t("فقط اولین مورد باقی‌مانده را جایگزین می‌کند.","Replace only the first remaining occurrence."))
                             .accessibilityIdentifier("apply-correction-"+rule.id.uuidString)
@@ -4743,6 +5174,7 @@ struct StudioView:View {
         let q=CorrectionMemory.matchKey(correctionSearch)
         let rows=s.correctionMemory.rules.filter{r in
             (q.isEmpty || CorrectionMemory.matchKey(r.source).contains(q) || CorrectionMemory.matchKey(r.replacement).contains(q)) &&
+            (dictionaryDomainFilter=="all" || AdaptiveV2.scope(r,s.correctionMemory).contains(dictionaryDomainFilter)) &&
             (correctionFilter=="all" || (correctionFilter=="active" && r.enabled) || (correctionFilter=="inactive" && !r.enabled) || (correctionFilter=="learned" && !r.evidence.isEmpty) || (correctionFilter=="manual" && r.manual))
         }
         if correctionSort=="frequent"{return rows.sorted{$0.evidence.count>$1.evidence.count}}
@@ -4754,6 +5186,10 @@ struct StudioView:View {
         let a=correctionSource.trimmingCharacters(in:.whitespacesAndNewlines),b=correctionReplacement.trimmingCharacters(in:.whitespacesAndNewlines)
         guard CorrectionMemory.valid(a,b) else{return}
         var m=s.correctionMemory;m.learn(a,b,evidence:"",manual:true)
+        if let rule=m.rules.first(where:{$0.source==a && $0.replacement==b}){
+            if m.manualDomains==nil{m.manualDomains=[:]}
+            m.manualDomains?[rule.id.uuidString]=manualCorrectionInDomain ? s.correctionDomain:AdaptiveDomain.general
+        }
         s.updateCorrections(m);if s.correctionError.isEmpty{clearCorrectionForm()}
     }
     func saveDictionaryEdit(){
@@ -4763,9 +5199,14 @@ struct StudioView:View {
         guard let i=m.rules.firstIndex(where:{$0.id==id}) else{correctionEditOpen=false;return}
         if m.rules[i].source != a || m.rules[i].replacement != b{
             let enabled=m.rules[i].enabled
+            let domain=m.manualDomains?[id.uuidString]
+            m.manualDomains?.removeValue(forKey:id.uuidString)
             m.rules.remove(at:i)
             m.learn(a,b,evidence:"",manual:true)
-            if let j=m.rules.firstIndex(where:{$0.source==a && $0.replacement==b}){m.rules[j].enabled=enabled}
+            if let j=m.rules.firstIndex(where:{$0.source==a && $0.replacement==b}){
+                m.rules[j].enabled=enabled
+                if let domain=domain{if m.manualDomains==nil{m.manualDomains=[:]};m.manualDomains?[m.rules[j].id.uuidString]=domain}
+            }
         }
         s.updateCorrections(m)
         if s.correctionError.isEmpty{correctionEditOpen=false}
@@ -4802,6 +5243,7 @@ struct StudioView:View {
                     Text(rule.manual && !rule.evidence.isEmpty ? t("دستی و آموخته‌شده","Manual & learned") : rule.manual ? t("دستی","Manual"):t("آموخته‌شده","Learned"))
                         .font(uiFont(10,.medium)).foregroundStyle(rule.manual ? accent:Color.green)
                         .lineLimit(1).minimumScaleFactor(0.75)
+                    Text(AdaptiveV2.scope(rule,s.correctionMemory).sorted().map{$0==AdaptiveDomain.general ? t("عمومی","General"):$0}.joined(separator:" · ")).font(uiFont(10)).lineLimit(1).foregroundStyle(.secondary)
                     Text(t("نمونه‌ها: ","Examples: ")+localizedDigits(String(rule.evidence.count)))
                         .font(uiFont(10)).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -4863,6 +5305,91 @@ struct StudioView:View {
             Button{correctionPageIndex=min(pageCount-1,page+1)}label:{Image(systemName:s.fa ? "chevron.left":"chevron.right").frame(width:24,height:22)}.buttonStyle(.bordered).disabled(page>=pageCount-1).help(t("صفحه بعد","Next page"))
         }.padding(.vertical,3)
     }
+    @State private var adaptiveDashboardExpanded=CommandLine.arguments.contains("--test-adaptive-v2-ui")
+    @State private var dictionaryDomainFilter="all"
+    var dictionaryDomains:[String]{
+        let observed=(s.correctionMemory.trainingMetadata ?? [:]).values.map(\.domain)
+        let manual=Array((s.correctionMemory.manualDomains ?? [:]).values)
+        return Array(Set(observed+manual+[AdaptiveDomain.general])).sorted()
+    }
+    var dictionaryDomainPicker:some View{
+        let items=[ChoiceItem(id:"all",title:t("تمام حوزه‌ها","All domains"))]+dictionaryDomains.map{ChoiceItem(id:$0,title:$0==AdaptiveDomain.general ? t("عمومی","General"):$0)}
+        return ChoiceRow(title:t("حوزه تخصصی","Domain"),icon:"folder",value:items.first(where:{$0.id==dictionaryDomainFilter})?.title ?? items[0].title,items:items,selection:dictionaryDomainFilter,fa:s.fa,enabled:true,searchable:true,matchTriggerWidth:true){dictionaryDomainFilter=$0}.frame(minWidth:160)
+    }
+    @State private var manualCorrectionInDomain=false
+    @State private var domainDraft=""
+    func adaptivePercent(_ numerator:Int,_ denominator:Int)->String{
+        denominator>0 ? localizedDigits(String(format:"%.1f",100*Double(numerator)/Double(denominator)))+"%":"—"
+    }
+    var adaptiveDashboard:some View{
+        let decisions=Array((s.correctionMemory.decisions ?? [:]).values)
+        let accepted=decisions.filter{$0.outcome=="accepted"}.count
+        let negative=decisions.count-accepted
+        let reviewed=(s.correctionMemory.trainingMetadata ?? [:]).values.filter{$0.reviewed}.count
+        let domains=Set((s.correctionMemory.trainingMetadata ?? [:]).values.map(\.domain)).union((s.correctionMemory.manualDomains ?? [:]).values)
+        return Panel{
+            VStack(alignment:.leading,spacing:10){
+                groupTitle(t("موتور تطبیقی V2","Adaptive Engine V2"),"brain.head.profile")
+                Text(t("یادگیری محلی؛ امتیاز مبتنی بر شواهد است، نه احتمال کالیبره‌شده.","Local learning; scores are evidence-based, not calibrated probabilities.")).font(uiFont(11)).foregroundStyle(.secondary)
+                ViewThatFits(in:.horizontal){
+                    HStack(spacing:8){
+                        dictionaryMetric(t("نمونه زمینه‌ای","Context examples"),s.correctionMemory.adaptiveObservationCount,"sparkles",accent).frame(minWidth:130)
+                        dictionaryMetric(t("بازبینی‌شده","Reviewed observations"),reviewed,"checkmark.seal",.green).frame(minWidth:130)
+                        dictionaryMetric(t("پذیرفته‌شده","Accepted"),accepted,"checkmark.circle",.green).frame(minWidth:130)
+                        dictionaryMetric(t("رد / بازگردانی","Rejected / reversed"),negative,"arrow.uturn.backward",.orange).frame(minWidth:130)
+                    }
+                    VStack(spacing:8){
+                        HStack(spacing:8){
+                            dictionaryMetric(t("نمونه زمینه‌ای","Context examples"),s.correctionMemory.adaptiveObservationCount,"sparkles",accent)
+                            dictionaryMetric(t("بازبینی‌شده","Reviewed observations"),reviewed,"checkmark.seal",.green)
+                        }
+                        HStack(spacing:8){
+                            dictionaryMetric(t("پذیرفته‌شده","Accepted"),accepted,"checkmark.circle",.green)
+                            dictionaryMetric(t("رد / بازگردانی","Rejected / reversed"),negative,"arrow.uturn.backward",.orange)
+                        }
+                    }
+                }
+                HStack{Text(t("نرخ پذیرش ثبت‌شده","Recorded acceptance rate")).font(uiFont(12));Spacer();Text(adaptivePercent(accepted,decisions.count)).font(uiFont(14,.semibold)).foregroundStyle(accent)}
+                Text(t("این نرخ دقت مدل نیست؛ فقط تصمیم‌های ثبت‌شده کاربر را نشان می‌دهد.","This is not model accuracy; it reflects recorded user decisions only.")).font(uiFont(10)).foregroundStyle(.secondary)
+                Divider()
+                groupTitle(t("حوزه تخصصی پروژه جاری","Active project domain"),"folder")
+                HStack{
+                    Text(s.correctionDomain==AdaptiveDomain.general ? t("عمومی","General"):s.correctionDomain).font(uiFont(13,.medium))
+                    Spacer()
+                    Text(localizedDigits(String(domains.count))+t(" حوزه آموخته‌شده"," learned domains")).font(uiFont(11)).foregroundStyle(.secondary)
+                }
+                ViewThatFits(in:.horizontal){
+                    HStack{dictionaryField("",t("مثلا مدار منطقی","e.g. digital logic"),$domainDraft);Button(t("ذخیره حوزه","Save domain")){s.setCorrectionDomain(domainDraft)}.buttonStyle(.bordered)}
+                    VStack{dictionaryField("",t("مثلا مدار منطقی","e.g. digital logic"),$domainDraft);Button(t("ذخیره حوزه","Save domain")){s.setCorrectionDomain(domainDraft)}.buttonStyle(.bordered)}
+                }.disabled(s.audio==nil)
+                if !domains.isEmpty{
+                    Menu(t("حوزه‌های آموخته‌شده","Learned domains")){
+                        Button(t("عمومی","General")){s.setCorrectionDomain(AdaptiveDomain.general)}
+                        ForEach(domains.sorted().filter{$0 != AdaptiveDomain.general},id:\.self){domain in Button(domain){s.setCorrectionDomain(domain)}}
+                    }.disabled(s.audio==nil)
+                }
+                Divider()
+                HStack{
+                    groupTitle(t("ارزیابی مستقل","Held-out evaluation"),"chart.bar.xaxis")
+                    Spacer()
+                    Button(t("انتخاب پروژه آزمون","Choose test project")){s.evaluateAdaptiveProject()}.buttonStyle(.bordered).disabled(s.adaptiveEvaluating)
+                }
+                Text(t("فقط قطعه‌های تاییدشده‌ای که در داده آموزشی شناخته نشده‌اند بررسی می‌شوند؛ فایل آزمون وارد آموزش نمی‌شود.","Only approved segments not known to training are evaluated; the test file is never imported into training.")).font(uiFont(11)).foregroundStyle(.secondary)
+                if s.adaptiveEvaluating{ProgressView().controlSize(.small)}
+                if !s.adaptiveEvaluationError.isEmpty{Text(s.adaptiveEvaluationError).font(uiFont(11)).foregroundStyle(.red)}
+                if let r=s.adaptiveEvaluation{
+                    Text(localizedDigits(String(r.segments))+t(" قطعه آزمون، "," test segments, ")+localizedDigits(String(r.skipped))+t(" همپوشان حذف‌شده"," overlapping skipped")).font(uiFont(11))
+                    if r.segments>0{
+                        HStack{Text(t("Precision V1 / V2","Precision V1 / V2"));Spacer();Text(adaptivePercent(r.baselineCorrect,r.baselineProposed)+" / "+adaptivePercent(r.correct,r.proposed))}
+                        HStack{Text(t("Recall V1 / V2","Recall V1 / V2"));Spacer();Text(adaptivePercent(r.baselineCorrect,r.expected)+" / "+adaptivePercent(r.correct,r.expected))}
+                        HStack{Text(t("WER خام / V1 / V2","Raw / V1 / V2 WER"));Spacer();Text(adaptivePercent(r.rawErrors,r.referenceWords)+" / "+adaptivePercent(r.baselineErrors,r.referenceWords)+" / "+adaptivePercent(r.simulatedErrors,r.referenceWords))}
+                        HStack{Text(t("CER خام / V2","Raw / V2 CER"));Spacer();Text(adaptivePercent(r.rawCharacterErrors,r.referenceCharacters)+" / "+adaptivePercent(r.simulatedCharacterErrors,r.referenceCharacters))}
+                        Text(t("WER شبیه‌سازی با اعمال فرضی پیشنهادهاست؛ متن واقعی تغییر نمی‌کند.","Simulated WER assumes suggested replacements; actual text remains unchanged.")).font(uiFont(10)).foregroundStyle(.secondary)
+                    }else{Text(t("نمونه مستقل تاییدشده موجود نیست.","No independent approved test segments.")).foregroundStyle(.secondary)}
+                }
+            }.font(uiFont(12))
+        }
+    }
     func dictionaryPage(_ detail:CGFloat)->some View{
         let filtered=filteredCorrections
         let pageCount=CorrectionPage.count(filtered.count)
@@ -4878,6 +5405,8 @@ struct StudioView:View {
                         HStack(spacing:10){dictionaryLearnedMetric;dictionaryManualMetric}
                     }
                 }
+                dictionaryDisclosure(t("موتور تطبیقی و ارزیابی","Adaptive engine & evaluation"),"brain.head.profile",expanded:$adaptiveDashboardExpanded)
+                if adaptiveDashboardExpanded{adaptiveDashboard}
                 HStack(spacing:10){
                     dictionaryDisclosure(t("یادگیری و پیشنهاد","Learning & suggestions"),"sparkles",expanded:$dictionaryLearningExpanded)
                     dictionaryDisclosure(t("افزودن عبارت","Add phrase"),"plus.circle",expanded:$dictionaryAddExpanded)
@@ -4912,6 +5441,7 @@ struct StudioView:View {
                             HStack(spacing:12){dictionaryField(t("عبارت اصلی","Original phrase"),t("عبارت اشتباه","Original phrase"),$correctionSource).frame(minWidth:180);dictionaryField(t("عبارت اصلاح‌شده","Replacement"),t("اصلاح پیشنهادی","Replacement"),$correctionReplacement).frame(minWidth:180)}
                             VStack(spacing:10){dictionaryField(t("عبارت اصلی","Original phrase"),t("عبارت اشتباه","Original phrase"),$correctionSource);dictionaryField(t("عبارت اصلاح‌شده","Replacement"),t("اصلاح پیشنهادی","Replacement"),$correctionReplacement)}
                         }
+                        Toggle(t("اختصاص به حوزه پروژه جاری","Scope to active project domain"),isOn:$manualCorrectionInDomain).disabled(s.audio==nil || s.correctionDomain==AdaptiveDomain.general)
                         HStack{
                             Text(t("حداکثر چهار کلمه برای هر عبارت","Up to four words per phrase")).font(uiFont(11)).foregroundStyle(.secondary)
                             Spacer()
@@ -4927,8 +5457,8 @@ struct StudioView:View {
                         HStack{groupTitle(t("عبارت‌های ثبت‌شده","Saved phrases"),"list.bullet");Spacer();Text(localizedDigits(String(filtered.count))).foregroundStyle(.secondary)}
                         dictionaryField("",t("جستجوی عبارت‌ها","Search phrases"),$correctionSearch,icon:"magnifyingglass")
                         ViewThatFits(in:.horizontal){
-                            HStack(spacing:12){dictionaryFilterPicker;dictionarySortPicker}
-                            VStack(alignment:.leading,spacing:8){dictionaryFilterPicker;dictionarySortPicker}
+                            HStack(spacing:12){dictionaryFilterPicker;dictionarySortPicker;dictionaryDomainPicker}
+                            VStack(alignment:.leading,spacing:8){dictionaryFilterPicker;dictionarySortPicker;dictionaryDomainPicker}
                         }
                         if filtered.isEmpty{
                             VStack(spacing:8){
@@ -4950,6 +5480,7 @@ struct StudioView:View {
         .environment(\.layoutDirection,s.fa ? .rightToLeft:.leftToRight)
         .onChange(of:correctionSearch){_,_ in correctionPageIndex=0}
         .onChange(of:correctionFilter){_,_ in correctionPageIndex=0}
+        .onChange(of:dictionaryDomainFilter){_,_ in correctionPageIndex=0}
         .onChange(of:correctionSort){_,_ in correctionPageIndex=0}
         .onChange(of:filtered.count){_,count in correctionPageIndex=min(correctionPageIndex,CorrectionPage.count(count)-1)}
         .sheet(isPresented:$correctionEditOpen,onDismiss:{correctionEditing=nil;correctionEditSource="";correctionEditReplacement=""}){
@@ -5679,7 +6210,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         }
         toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
         window.center()
-        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui") || CommandLine.arguments.contains("--test-word-timing-ui")){
+        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui") || CommandLine.arguments.contains("--test-word-timing-ui") || CommandLine.arguments.contains("--test-adaptive-v2-ui")){
             window.orderBack(nil);window.contentView?.layoutSubtreeIfNeeded()
         }else{window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true);window.makeFirstResponder(host)}
         if !studio.captureMode{
@@ -5750,6 +6281,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             if CommandLine.arguments.contains("--test-workflow-integration"){
                 testWorkflow(folder);return
             }
+            if CommandLine.arguments.contains("--test-adaptive-v2-ui"){testAdaptiveV2UI(folder);return}
             if CommandLine.arguments.contains("--test-word-timing-ui"){testWordTimingUI(folder);return}
             if CommandLine.arguments.contains("--test-next-edit-ui"){testNextEditUI(folder);return}
             if CommandLine.arguments.contains("--test-project-workspace-ui"){testProjectWorkspaceUI(folder);return}
@@ -6091,6 +6623,53 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             }
         }
         DispatchQueue.main.asyncAfter(deadline:.now()+0.5){waitForMedia(30)}
+    }
+    func testAdaptiveV2UI(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("adaptive-v2-ui-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
+        guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
+        let media=URL(fileURLWithPath:CommandLine.arguments[i+1])
+        studio.setAudio(media);studio.changeVolume(0);studio.stem=folder.appendingPathComponent("adaptive-demo")
+        let a=LiveSegment(id:"train-a",start:0.5,end:2,text:"مدار منطقی فیلی فلاپ ورودی خروجی",language:"fa")
+        let b=LiveSegment(id:"train-b",start:2,end:4,text:"مدار منطقی فیلی فلاپ ورودی خروجی",language:"fa")
+        let c=LiveSegment(id:"query",start:4,end:10,text:"امروز مدار منطقی فیلی فلاپپ ورودی خروجی",language:"fa")
+        func ready(_ attempts:Int){
+            guard self.studio.duration>10 else{if attempts>0{DispatchQueue.main.asyncAfter(deadline:.now()+0.3){ready(attempts-1)}}else{report("FAIL duration")};return}
+            self.studio.fa=true;self.studio.page = .transcript;self.studio.jobLanguage="fa"
+            self.studio.completed=[a,b,c];self.studio.processed=10;self.studio.correctionMemory=CorrectionMemory()
+            self.studio.correctionLearning=true;self.studio.correctionSuggestionsEnabled=true;self.studio.adaptiveSuggestionsEnabled=true
+            self.studio.setCorrectionDomain("مدار منطقی")
+            let replacement="مدار منطقی Flip-Flop ورودی خروجی"
+            self.studio.edit(a,replacement);self.studio.edit(b,replacement)
+            guard self.studio.saveProject(),self.studio.suggestionsForEditor(c).isEmpty else{report("FAIL unreviewed safety");return}
+            self.studio.toggleApproval(a);self.studio.toggleApproval(b)
+            guard let rule=self.studio.suggestionsForEditor(c).first,rule.source=="فیلی فلاپپ",
+                  rule.replacement=="Flip-Flop" else{report("FAIL learned fuzzy suggestion");return}
+            self.studio.editingID=c.id;self.studio.applyCorrection(rule,to:c)
+            guard self.studio.saveProject(),self.studio.segmentText(c).contains("Flip-Flop"),
+                  self.studio.correctionMemory.decisions?.values.first?.outcome=="accepted" else{report("FAIL acceptance");return}
+            self.studio.undoEditor()
+            guard self.studio.saveProject(),self.studio.segmentText(c)==c.text,
+                  self.studio.correctionMemory.decisions?.values.first?.outcome=="reversed",self.studio.suggestionsForEditor(c).isEmpty else{report("FAIL reversal");return}
+            self.studio.redoEditor()
+            guard self.studio.saveProject(),self.studio.correctionMemory.decisions?.values.first?.outcome=="accepted" else{report("FAIL redo feedback");return}
+            guard self.studio.finishEditing(),let path=self.studio.projectURL,
+                  let saved=try? JSONDecoder().decode(TranscriptProject.self,from:Data(contentsOf:path)),
+                  saved.correctionDomain=="مدار منطقی",saved.segments==[a,b,c] else{report("FAIL project domain/raw preservation");return}
+            self.studio.page = .dictionary
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.6){
+                self.capture(folder.appendingPathComponent("adaptive-dashboard-fa.png"))
+                self.studio.fa=false
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.45){
+                    self.capture(folder.appendingPathComponent("adaptive-dashboard-en.png"))
+                    self.window.setContentSize(NSSize(width:800,height:620))
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.45){
+                        self.capture(folder.appendingPathComponent("adaptive-dashboard-narrow.png"))
+                        report("PASS: actual saved edits, review promotion, learned fuzzy candidate, accept/undo/redo feedback, project domain persistence, raw preservation and bilingual dashboard")
+                    }
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.5){ready(30)}
     }
     func testWordTimingUI(_ folder:URL){
         func report(_ value:String){try? value.write(to:folder.appendingPathComponent("word-timing-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
@@ -7341,6 +7920,71 @@ if CommandLine.arguments.contains("--test-dictionary-grid"){
     precondition(StudioView.dictionaryColumns(1604)==4)
     print("PASS dictionary grid: 1–4 columns at responsive breakpoints");exit(0)
 }
+if CommandLine.arguments.contains("--test-adaptive-v2"){
+    let a="مدار منطقی فیلی فلاپ ورودی خروجی",target="مدار منطقی Flip-Flop ورودی خروجی"
+    let domain="مدار منطقی"
+    var m=CorrectionMemory()
+    for i in 0..<2{
+        let identity="fixture-"+String(i),key="v2:"+CorrectionMemory.digest(identity)
+        m.observe(identity:identity,original:a,edited:target,legacyPrefix:identity)
+        if m.trainingMetadata==nil{m.trainingMetadata=[:]}
+        m.trainingMetadata?[key]=AdaptiveTrainingMetadata(domain:domain,reviewed:true,rawDigest:CorrectionMemory.digest(CorrectionMemory.matchKey(a)))
+    }
+    let variant="امروز مدار منطقی فیلی فلاپپ ورودی خروجی"
+    let result=AdaptiveV2.suggestions(m,text:variant,domain:domain,segment:"heldout",adaptive:true)
+    precondition(result.count==1 && result[0].source=="فیلی فلاپپ" && result[0].replacement=="Flip-Flop")
+    precondition(m.suggestions(variant,adaptive:true).isEmpty)
+    precondition(AdaptiveV2.suggestions(m,text:variant,domain:"عمومی",segment:"heldout",adaptive:true).isEmpty)
+    precondition(AdaptiveV2.suggestions(m,text:"فیلی فلاپپ چیز دیگری است",domain:domain,segment:"heldout",adaptive:true).isEmpty)
+    precondition(AdaptiveV2.suggestions(m,text:a,domain:"دیتابیس",segment:"heldout",adaptive:true).isEmpty)
+    let rule=result[0],key=AdaptiveV2.decisionKey("heldout",rule)
+    m.decisions=[key:AdaptiveDecision(segment:"heldout",ruleID:rule.id,source:rule.source,replacement:rule.replacement,domain:domain,outcome:"rejected")]
+    precondition(AdaptiveV2.suggestions(m,text:variant,domain:domain,segment:"heldout",adaptive:true).isEmpty)
+    m.decisions=nil
+    let seg=LiveSegment(id:"hold",start:0,end:3,text:variant,language:"fa")
+    var project=TranscriptProject(schema:1,mediaPath:"/fixture/test.wav",duration:3,start:0,language:"fa",segments:[seg],edits:[seg.id:"امروز مدار منطقی Flip-Flop ورودی خروجی"],approvedIDs:[seg.id])
+    project.correctionDomain=domain
+    let evaluation=AdaptiveEvaluation.evaluate(project,memory:m)
+    precondition(evaluation.segments==1 && evaluation.correct==1 && evaluation.proposed==1 && evaluation.expected==1 && evaluation.baselineProposed==0 && evaluation.simulatedErrors==0 && evaluation.rawErrors>0)
+    // Legacy migration, transaction persistence, delete, external-write guard.
+    let fm=FileManager.default,dir=fm.temporaryDirectory.appendingPathComponent("adaptive-v2-"+UUID().uuidString)
+    try! fm.createDirectory(at:dir,withIntermediateDirectories:true)
+    let legacy=dir.appendingPathComponent("legacy.json"),db=dir.appendingPathComponent("adaptive.sqlite3")
+    let bytes=try! JSONEncoder().encode(m);try! bytes.write(to:legacy)
+    do{
+        let store=try! AdaptiveSQLiteStore(db),loaded=try! store.load(legacy:legacy)
+        precondition(loaded.rules==m.rules && loaded.trainingMetadata==m.trainingMetadata && loaded.adaptiveExamples==m.adaptiveExamples)
+        precondition((try! Data(contentsOf:legacy))==bytes)
+        let second=try! AdaptiveSQLiteStore(db);_ = try! second.load(legacy:nil)
+        var expanded=loaded
+        for i in 0..<5100{expanded.rules.append(CorrectionRule(source:"غلط"+String(i),replacement:"درست"+String(i),manual:true))}
+        for i in 0..<10100{
+            let key="scale-"+String(i),index=1+i%5100
+            expanded.rules[index].evidence.append(key)
+            expanded.adaptiveExamples?[key]=[AdaptiveCorrectionExample(ruleID:expanded.rules[index].id,features:["fixture-left","fixture-right"])]
+        }
+        expanded.learn("عبارت جدید","New phrase",evidence:"",manual:true)
+        precondition(expanded.rules.count==5102)
+        let extraIdentity="extra-observation"
+        expanded.observe(identity:extraIdentity,original:a,edited:target,legacyPrefix:extraIdentity)
+        precondition(expanded.adaptiveObservationCount==10103)
+        expanded.rules[0].evidence += (0..<1001).map{"additional-"+String($0)}
+        let previousCount=expanded.rules[0].evidence.count
+        expanded.learn(expanded.rules[0].source,expanded.rules[0].replacement,evidence:"beyond-old-cap")
+        precondition(expanded.rules[0].evidence.count==previousCount+1)
+        try! store.save(expanded)
+        do{try second.save(loaded);fatalError("stale writer succeeded")}catch{}
+        let reopened=try! AdaptiveSQLiteStore(db)
+        var roundtrip=try! reopened.load(legacy:nil)
+        precondition(roundtrip.rules.count==5102 && roundtrip.adaptiveObservationCount==10103)
+        roundtrip.rules.removeLast()
+        try! reopened.save(roundtrip)
+        let again=try! AdaptiveSQLiteStore(db);let saved=try! again.load(legacy:nil)
+        precondition(saved.rules==roundtrip.rules)
+    }
+    try! fm.removeItem(at:dir)
+    print("PASS V2 fuzzy/context/domain guards, rejection, held-out evaluation, SQLite migration, 5102 rules and 10103 populated observations, transaction roundtrip, stale-writer protection");exit(0)
+}
 if CommandLine.arguments.contains("--test-adaptive-engine"){
     let a="مدار منطقی لش ورودی خروجی",b="گفتگوی عمومی لش برای نمونه"
     var m=CorrectionMemory()
@@ -7644,5 +8288,5 @@ if CommandLine.arguments.contains("--test-timecode"){
 let app=NSApplication.shared
 let delegate=AppDelegate()
 app.delegate=delegate
-app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui") || CommandLine.arguments.contains("--test-word-timing-ui")) ? .accessory:.regular)
+app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui") || CommandLine.arguments.contains("--test-word-timing-ui") || CommandLine.arguments.contains("--test-adaptive-v2-ui")) ? .accessory:.regular)
 app.run()

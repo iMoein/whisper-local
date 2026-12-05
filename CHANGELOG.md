@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.12.0 — Adaptive Engine V2
+
+- Migrate local correction memory into transactional SQLite records; keep the legacy JSON unchanged. Remove the fixed rule, observation and per-rule evidence count caps (the in-memory working set still scales with data size).
+- Add explicit project domains, review-weighted ranking, conservative Persian spelling/phonetic matching with two reviewed contextual examples, and accept/dismiss/reversal feedback. Never auto-replace text.
+- Add a collapsible learning dashboard and held-out project evaluation with proposal precision/recall, simulated WER and CER; report known overlap and do not train on the selected evaluation file. Scores are not calibrated probabilities.
+
 ## 2.11.0 — Adaptive corrections and timed word selection
 
 - Select a uniquely aligned word or phrase in the native editor when clicking its original timestamp, and pause at its audio position. Safely decline ambiguous or deleted matches.
