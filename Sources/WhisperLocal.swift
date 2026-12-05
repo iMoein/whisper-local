@@ -224,6 +224,17 @@ enum PlaybackShortcut{
         switch key{case 49:return .toggle;case 123:return .back;case 124:return .forward;default:return nil}
     }
 }
+enum NextEditSegment{
+    static func find(after id:String,in segments:[LiveSegment],excluded:Set<String>)->LiveSegment?{
+        let ordered=segments.sorted{a,b in
+            if a.start != b.start{return a.start<b.start}
+            if a.end != b.end{return a.end<b.end}
+            return a.id<b.id
+        }
+        guard let i=ordered.firstIndex(where:{$0.id==id}) else{return nil}
+        return ordered.dropFirst(i+1).first{!excluded.contains($0.id)}
+    }
+}
 enum ProjectValidationError:Error {
     case extensionMismatch,unsupportedSchema,invalidTimeline,duplicateIDs,invalidSegment(Int),invalidCheckpoint,invalidEnhancement
 }
@@ -598,7 +609,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.10.0"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.10.1"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -864,6 +875,19 @@ final class Studio: ObservableObject {
         editingID=nil
         return true
     }
+    func nextEditableSegment(after id:String)->LiveSegment?{
+        NextEditSegment.find(after:id,in:completed,excluded:excludedIDs)
+    }
+    @discardableResult func saveAndEditNext()->Bool{
+        guard let id=editingID,let next=nextEditableSegment(after:id) else{return false}
+        guard finishEditing() else{return false}
+        cancelEditorAutoResume()
+        reviewQuery="";reviewModeContinuous=false
+        if reviewFilterSelection == .excluded || !TranscriptReview.matches(reviewFilterSelection,id:next.id,edits:edits,approved:approvedIDs){reviewFilterSelection = .all}
+        editingID=next.id
+        seekSegment(next,to:next.start,resume:true)
+        return true
+    }
     @Published private(set) var readingSegmentID:String?
     var readingSegment:LiveSegment?{guard let id=readingSegmentID else{return nil};return includedSegments.first{$0.id==id}}
     func refreshReadingSegment(){
@@ -970,6 +994,38 @@ final class Studio: ObservableObject {
     func openRecentProject(_ entry:RecentProject){
         guard !busy,!autoStarting,!dialogOpen else{return}
         if !loadProject(URL(fileURLWithPath:entry.path)){showActionError(saveStatus)}
+    }
+    // Only the explicitly selected project file can be trashed. Never
+    // delete media, exports, directories, or the active project.
+    @discardableResult func removeRecentProject(_ entry:RecentProject,confirmed:Bool)->Bool{
+        guard confirmed,!busy,!autoStarting,!dialogOpen,recentProjects.contains(where:{$0.path==entry.path}) else{return false}
+        let url=URL(fileURLWithPath:entry.path)
+        guard url.lastPathComponent.hasSuffix(".whisper.json"),
+              RecentProject.canonical(url)==entry.path,
+              !protectedPaths().contains(where:{sameFile(url,$0)}) else{
+            showActionError(tr("این پروژه فعال است یا مسیر آن معتبر نیست.","This project is active or its path is invalid."));return false
+        }
+        do{
+            let info=try url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey])
+            guard info.isRegularFile==true,info.isSymbolicLink != true else{
+                showActionError(tr("فقط فایل پروژه قابل حذف است.","Only a regular project file can be removed."));return false
+            }
+            try FileManager.default.trashItem(at:url,resultingItemURL:nil)
+        }catch{
+            showActionError(tr("انتقال پروژه به سطل زباله ناموفق بود: ","Could not move project to Trash: ")+error.localizedDescription)
+            return false
+        }
+        recentScanGeneration+=1;recentScanning=false
+        recentProjects.removeAll{$0.path==entry.path};persistRecentProjects()
+        notify(.success,.action,tr("پروژه به سطل زباله منتقل شد","Project moved to Trash"),entry.title)
+        return true
+    }
+    // A disconnected disk or missing file can be removed from the local list
+    // without deleting anything. A later discovery can find it again.
+    func removeMissingRecentProject(_ entry:RecentProject){
+        guard !FileManager.default.fileExists(atPath:entry.path) else{return}
+        recentScanGeneration+=1;recentScanning=false
+        recentProjects.removeAll{$0.path==entry.path};persistRecentProjects()
     }
     func sameFile(_ a:URL,_ b:URL)->Bool{
         let x=a.standardizedFileURL.resolvingSymlinksInPath(),y=b.standardizedFileURL.resolvingSymlinksInPath()
@@ -3718,6 +3774,43 @@ struct StudioView:View {
             .overlay(RoundedRectangle(cornerRadius:13).strokeBorder(outline))
     }
     @State private var showAllRecent=false
+    @State private var recentDelete:RecentProject?
+    func recentProjectRow(_ entry:RecentProject)->some View{
+        let available=FileManager.default.fileExists(atPath:entry.path)
+        return HStack(spacing:8){
+            Button{s.openRecentProject(entry)}label:{
+                HStack(spacing:10){
+                    Image(systemName:available ? "doc.text":"externaldrive.badge.exclamationmark").font(.system(size:17))
+                        .foregroundStyle(available ? accent:Color.orange).frame(width:34,height:34).background(accent.opacity(0.10),in:RoundedRectangle(cornerRadius:8))
+                    VStack(alignment:.leading,spacing:4){
+                        Text(entry.title).font(uiFont(13,.semibold)).lineLimit(1).truncationMode(.middle)
+                        HStack(spacing:5){
+                            Text(!available ? t("در دسترس نیست","Unavailable"):entry.finished==true ? t("تکمیل‌شده","Completed"):entry.finished==false ? t("ذخیره‌شده","Saved"):t("پروژه ذخیره‌شده","Saved project"))
+                            if let duration=entry.duration{Text("· "+reviewClock(duration))}
+                            Text("· "+entry.date.formatted(date:.abbreviated,time:.shortened))
+                        }.font(uiFont(10)).foregroundStyle(.secondary).lineLimit(1)
+                        HStack(spacing:4){
+                            Image(systemName:"folder").font(.system(size:10)).foregroundStyle(.secondary)
+                            Text(entry.path).font(.system(size:11,design:.monospaced)).foregroundStyle(.secondary)
+                                .lineLimit(2).truncationMode(.middle).environment(\.layoutDirection,.leftToRight)
+                        }.frame(maxWidth:.infinity,alignment:.leading)
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                    Image(systemName:s.fa ? "chevron.left":"chevron.right").foregroundStyle(.secondary)
+                }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(!available).help(entry.path)
+            editorIcon("folder",t("نمایش در Finder","Show in Finder")){
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:entry.path)])
+            }.disabled(!available).opacity(available ? 1:0.4)
+            editorIcon("trash",t("حذف پروژه","Remove project"),color:.red){recentDelete=entry}
+        }.padding(9).background(raised,in:RoundedRectangle(cornerRadius:9))
+            .contextMenu{
+                Button(t("کپی مسیر پروژه","Copy project path")){
+                    NSPasteboard.general.clearContents();NSPasteboard.general.setString(entry.path,forType:.string)
+                }
+                if available{Button(t("نمایش در Finder","Show in Finder")){NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:entry.path)])}}
+                Button(t("حذف پروژه","Remove project"),role:.destructive){recentDelete=entry}
+            }
+    }
     var welcomeWorkspace:some View{
         ScrollView{
             VStack(alignment:.leading,spacing:16){
@@ -3746,22 +3839,7 @@ struct StudioView:View {
                             Text(t("هنوز پروژه‌ای در فهرست نیست. یک پروژه ذخیره‌شده را باز کنید.","No recent projects yet. Open a saved project to add it.")).font(uiFont(12)).foregroundStyle(.secondary).padding(.vertical,16)
                         }else{
                             ForEach(Array(s.recentProjects.prefix(showAllRecent ? RecentProject.limit:8))){entry in
-                                Button{s.openRecentProject(entry)}label:{
-                                    HStack(spacing:10){
-                                        Image(systemName:"doc.text").font(.system(size:17)).foregroundStyle(accent).frame(width:34,height:34).background(accent.opacity(0.10),in:RoundedRectangle(cornerRadius:8))
-                                        VStack(alignment:.leading,spacing:4){
-                                            Text(entry.title).font(uiFont(13,.semibold)).lineLimit(1).truncationMode(.middle)
-                                            HStack(spacing:5){
-                                                Text(entry.finished==true ? t("تکمیل‌شده","Completed"):entry.finished==false ? t("ذخیره‌شده","Saved"):t("پروژه ذخیره‌شده","Saved project"))
-                                                if let duration=entry.duration{Text("· "+reviewClock(duration))}
-                                                Text("· "+entry.date.formatted(date:.abbreviated,time:.shortened))
-                                            }.font(uiFont(10)).foregroundStyle(.secondary).lineLimit(1)
-                                        }
-                                        Spacer(minLength:0)
-                                        Image(systemName:s.fa ? "chevron.left":"chevron.right").foregroundStyle(.secondary)
-                                    }.padding(9).frame(maxWidth:.infinity,alignment:.leading).background(raised,in:RoundedRectangle(cornerRadius:9)).contentShape(Rectangle())
-                                }.buttonStyle(.plain).help(entry.path)
-
+                                recentProjectRow(entry)
                             }
                             if s.recentProjects.count>8{
                                 Button(showAllRecent ? t("نمایش کمتر","Show less"):t("نمایش پروژه‌های بیشتر","Show more projects")){showAllRecent.toggle()}.buttonStyle(.plain).foregroundStyle(accent)
@@ -3770,6 +3848,20 @@ struct StudioView:View {
                     }
                 }
             }.padding(10).frame(maxWidth:.infinity,alignment:.leading)
+        }
+        .alert(t("حذف پروژه؟","Remove project?"),isPresented:Binding(get:{recentDelete != nil},set:{if !$0{recentDelete=nil}}),presenting:recentDelete){entry in
+            Button(t("انصراف","Cancel"),role:.cancel){recentDelete=nil}
+            if FileManager.default.fileExists(atPath:entry.path){
+                Button(t("انتقال به سطل زباله","Move to Trash"),role:.destructive){
+                    _=s.removeRecentProject(entry,confirmed:true);recentDelete=nil
+                }
+            }else{
+                Button(t("حذف از فهرست اخیر","Remove from recent list"),role:.destructive){
+                    s.removeMissingRecentProject(entry);recentDelete=nil
+                }
+            }
+        }message:{entry in
+            Text(entry.title+"\n"+entry.path+"\n\n"+t("فقط فایل پروژه به سطل زباله منتقل می‌شود. صوت، ویدیو و فایل‌های خروجی حذف نمی‌شوند. اگر فایل در دسترس نباشد، فقط از فهرست اخیر حذف می‌شود.","Only the project file is moved to Trash. Audio, video and exports are not deleted. If the file is unavailable, only its recent-list entry is removed."))
         }
     }
     func welcomeAction(_ title:String,_ icon:String,primary:Bool,action:@escaping()->Void)->some View{
@@ -3928,9 +4020,9 @@ struct StudioView:View {
                             .frame(width:32,height:32).background(accent.opacity(0.10),in:RoundedRectangle(cornerRadius:8))
                         segmentTime(seg)
                         Spacer(minLength:4)
-                        if width>=490{segmentActions(seg,pending:pending,editing:true)}
+                        if width>=680{segmentActions(seg,pending:pending,editing:true)}
                     }
-                    if width<490{segmentActions(seg,pending:pending,editing:true)}
+                    if width<680{segmentActions(seg,pending:pending,editing:true,compact:width<440)}
                     segmentTextView(seg,pending:pending,editing:true)
                 }
             }else if width>=680{
@@ -3991,7 +4083,7 @@ struct StudioView:View {
         s.cancelEditorAutoResume()
         segmentConfirmation=SegmentConfirmation(seg:seg,restoreRaw:restoreRaw)
     }
-    func segmentActions(_ seg:LiveSegment,pending:Bool,editing:Bool)->some View{
+    func segmentActions(_ seg:LiveSegment,pending:Bool,editing:Bool,compact:Bool=false)->some View{
         HStack(spacing:6){
             if pending{Text(t("موقت","Live draft")).font(uiFont(10)).foregroundStyle(.secondary)}
             else if editing{
@@ -4001,10 +4093,23 @@ struct StudioView:View {
                 editorIcon("trash",t("حذف از متن نهایی (قابل بازگردانی)","Exclude from transcript (reversible)"),color:.red){requestSegmentChange(seg,restoreRaw:false)}
                 editorIcon("xmark",t("خروج از انتخاب و حفظ تغییرات (Esc)","Deselect and keep changes (Esc)")){deselectEditor()}
                 Button{deselectEditor()}label:{
-                    Label(t("پایان ویرایش","Done"),systemImage:"checkmark").font(uiFont(11,.semibold))
+                    Label(compact ? t("پایان","Done"):t("پایان ویرایش","Done"),systemImage:"checkmark").font(uiFont(11,.semibold))
                         .foregroundStyle(.white).padding(.horizontal,10).frame(height:34)
                         .background(actionColor,in:RoundedRectangle(cornerRadius:8)).contentShape(Rectangle())
                 }.buttonStyle(.plain).help(t("ذخیره و پایان ویرایش","Save and finish editing"))
+                if s.nextEditableSegment(after:seg.id) != nil{
+                    Button{
+                        if s.saveAndEditNext(){followLive=false;editorSuggestionsExpanded=false}
+                    }label:{
+                        HStack(spacing:5){
+                            Text(compact ? t("بعدی","Next"):t("ذخیره و بعدی","Save & next")).font(uiFont(11,.semibold)).lineLimit(1)
+                            Image(systemName:s.fa ? "chevron.left":"chevron.right").font(.system(size:11,weight:.semibold))
+                        }.foregroundStyle(accent).padding(.horizontal,9).frame(height:34)
+                            .background(raised,in:RoundedRectangle(cornerRadius:8))
+                            .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(accent.opacity(0.5))).contentShape(Rectangle())
+                    }.buttonStyle(.plain).help(t("ذخیره و باز کردن قطعه بعدی","Save and edit next segment"))
+                        .accessibilityIdentifier("save-edit-next")
+                }
             }
             else if s.excludedIDs.contains(seg.id){
                 Button{s.toggleExclusion(seg)}label:{Image(systemName:"arrow.uturn.backward").frame(width:27,height:27).background(raised,in:RoundedRectangle(cornerRadius:7))}.buttonStyle(.plain).help(t("بازگرداندن قطعه","Restore excluded segment"))
@@ -5330,7 +5435,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         }
         toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
         window.center()
-        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui")){
+        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui")){
             window.orderBack(nil);window.contentView?.layoutSubtreeIfNeeded()
         }else{window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true);window.makeFirstResponder(host)}
         if !studio.captureMode{
@@ -5401,6 +5506,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             if CommandLine.arguments.contains("--test-workflow-integration"){
                 testWorkflow(folder);return
             }
+            if CommandLine.arguments.contains("--test-next-edit-ui"){testNextEditUI(folder);return}
             if CommandLine.arguments.contains("--test-project-workspace-ui"){testProjectWorkspaceUI(folder);return}
             if CommandLine.arguments.contains("--test-editor-miniplayer-ui"){testEditorMiniplayerUI(folder);return}
             if CommandLine.arguments.contains("--test-editor-history-ui"){testEditorHistoryUI(folder);return}
@@ -5740,6 +5846,65 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             }
         }
         DispatchQueue.main.asyncAfter(deadline:.now()+0.5){waitForMedia(30)}
+    }
+    func testNextEditUI(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("next-edit-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
+        guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL fixture");return}
+        let media=URL(fileURLWithPath:CommandLine.arguments[i+1])
+        let first=folder.appendingPathComponent("مدار منطقی جلسه اول.whisper.json")
+        let second=folder.appendingPathComponent("Unused fixture "+UUID().uuidString+".whisper.json")
+        let exported=folder.appendingPathComponent("protected-output.txt")
+        let a=LiveSegment(id:"next-a",start:0.5,end:2,text:"جدول درستی",language:"fa")
+        let b=LiveSegment(id:"next-b",start:2,end:4,text:"قطعه حذف شده",language:"fa")
+        let c=LiveSegment(id:"next-c",start:4,end:10,text:"مدار منطقی و سیستم دودویی",language:"fa")
+        let project=TranscriptProject(schema:1,mediaPath:media.path,duration:10.926,start:0,language:"fa",segments:[a,b,c],edits:[:],processed:10,finished:true,excludedIDs:[b.id])
+        do{
+            let bytes=try JSONEncoder().encode(project);try bytes.write(to:first);try bytes.write(to:second)
+            try Data("protected".utf8).write(to:exported)
+        }catch{report("FAIL fixture creation");return}
+        let fm=FileManager.default
+        studio.fa=true;studio.page = .transcript
+        studio.rememberProject(first,finished:true,duration:project.duration);studio.rememberProject(second,finished:true,duration:project.duration)
+        guard let unused=studio.recentProjects.first(where:{$0.path==RecentProject.canonical(second)}) else{report("FAIL missing index");return}
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
+            self.capture(folder.appendingPathComponent("recent-paths-fa.png"))
+            self.studio.fa=false
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.4){
+                self.capture(folder.appendingPathComponent("recent-paths-en.png"))
+                guard !self.studio.removeRecentProject(unused,confirmed:false),fm.fileExists(atPath:second.path) else{report("FAIL cancel changed file");return}
+                guard self.studio.removeRecentProject(unused,confirmed:true),!fm.fileExists(atPath:second.path),
+                      !self.studio.recentProjects.contains(where:{$0.path==unused.path}),fm.fileExists(atPath:media.path),
+                      fm.fileExists(atPath:exported.path),fm.fileExists(atPath:first.path) else{report("FAIL Trash or protected file");return}
+                self.studio.fa=true
+                guard self.studio.loadProject(first) else{report("FAIL load");return}
+                self.studio.changeVolume(0);self.studio.inspectorVisible=false;self.studio.reviewToolsVisible=false;self.studio.playbackCaptionVisible=false
+                guard let active=self.studio.recentProjects.first(where:{$0.path==RecentProject.canonical(first)}),
+                      !self.studio.removeRecentProject(active,confirmed:true),fm.fileExists(atPath:first.path) else{report("FAIL active deletion guard");return}
+                self.studio.editingID=a.id;self.studio.reviewQuery="جدول"
+                self.studio.edit(a,"جدول صحت")
+                self.studio.projectLocation=folder.appendingPathComponent("nonexistent-directory/fail.whisper.json")
+                guard !self.studio.saveAndEditNext(),self.studio.editingID==a.id else{report("FAIL save failure must not advance");return}
+                self.studio.projectLocation=first
+                guard self.studio.saveProject() else{report("FAIL recovery save");return}
+                self.studio.clearNotice(.action)
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.45){
+                    self.capture(folder.appendingPathComponent("save-next-fa.png"))
+                    guard self.studio.saveAndEditNext(),self.studio.editingID==c.id,self.studio.activeSegmentID==c.id,
+                          self.studio.reviewQuery.isEmpty,self.studio.editorHistory.undo.isEmpty,
+                          !self.studio.approvedIDs.contains(a.id),
+                          let saved=try? JSONDecoder().decode(TranscriptProject.self,from:Data(contentsOf:first)),
+                          saved.edits[a.id]=="جدول صحت",saved.segments==[a,b,c] else{report("FAIL save and next");return}
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.55){
+                        guard self.studio.playing,self.studio.nextEditableSegment(after:c.id)==nil,!self.studio.saveAndEditNext() else{report("FAIL next playback / end");return}
+                        self.studio.fa=false;self.window.setContentSize(NSSize(width:800,height:620))
+                        DispatchQueue.main.asyncAfter(deadline:.now()+0.45){
+                            self.capture(folder.appendingPathComponent("next-edit-en-narrow.png"))
+                            report("PASS: real project save, failure keeps edit, chronological next skips excluded, playback, raw/approval preservation, canceled and confirmed Trash of isolated fixture, active project guard, FA/EN layouts")
+                        }
+                    }
+                }
+            }
+        }
     }
     func testProjectWorkspaceUI(_ folder:URL){
         func report(_ value:String){try? value.write(to:folder.appendingPathComponent("project-workspace-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
@@ -6861,6 +7026,16 @@ if CommandLine.arguments.contains("--test-dictionary-grid"){
     precondition(StudioView.dictionaryColumns(1604)==4)
     print("PASS dictionary grid: 1–4 columns at responsive breakpoints");exit(0)
 }
+if CommandLine.arguments.contains("--test-next-edit"){
+    let a=LiveSegment(id:"a",start:0,end:1,text:"a",language:"en")
+    let b=LiveSegment(id:"b",start:1,end:2,text:"b",language:"en")
+    let c=LiveSegment(id:"c",start:2,end:3,text:"c",language:"en")
+    precondition(NextEditSegment.find(after:"a",in:[c,a,b],excluded:[])==b)
+    precondition(NextEditSegment.find(after:"a",in:[c,a,b],excluded:["b"])==c)
+    precondition(NextEditSegment.find(after:"c",in:[a,b,c],excluded:[])==nil)
+    precondition(NextEditSegment.find(after:"unknown",in:[a,b,c],excluded:[])==nil)
+    print("PASS chronological next-edit selection, excluded skip, end and missing ID");exit(0)
+}
 if CommandLine.arguments.contains("--test-project-workspace"){
     let data=Array(0..<5000)
     precondition(CorrectionPage.count(data.count)==209)
@@ -7101,5 +7276,5 @@ if CommandLine.arguments.contains("--test-timecode"){
 let app=NSApplication.shared
 let delegate=AppDelegate()
 app.delegate=delegate
-app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui")) ? .accessory:.regular)
+app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui")) ? .accessory:.regular)
 app.run()

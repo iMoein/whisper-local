@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.10.1 — Save and next, recent project management
+
+- Save and edit the next chronological non-excluded segment, with playback from its start. Never advance on save failure; approval remains independent.
+- Show full project paths, Finder reveal and confirmed Move to Trash for recent projects. Only the project file is trashed; media and exports are preserved. Missing entries can be removed from the recent list.
+
 ## 2.10.0 — Project workspace and scalable correction library
 
 - Paginate correction cards (24 per page), with search and filtering across the entire library.

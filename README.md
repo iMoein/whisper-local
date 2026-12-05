@@ -6,7 +6,9 @@
 
 Whisper Local converts audio and video speech to timestamped text on your Mac without a cloud transcription service. It has a bilingual, native SwiftUI interface with Persian RTL and English LTR layouts, and uses the Metal-accelerated whisper.cpp engine.
 
-## Version 2.10.0 — Project workspace
+## Version 2.10.1 — Faster review and recent projects
+
+Save and edit the next segment without closing the editor manually. Recent projects show their saved path and provide Finder reveal and confirmed Move to Trash.
 
 A paginated correction library, persistent search and review sidebar, playback keyboard shortcuts, and a welcome workspace listing recent saved projects.
 
