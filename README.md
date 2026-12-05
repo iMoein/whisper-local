@@ -6,6 +6,12 @@
 
 Whisper Local converts audio and video speech to timestamped text on your Mac without a cloud transcription service. It has a bilingual, native SwiftUI interface with Persian RTL and English LTR layouts, and uses the Metal-accelerated whisper.cpp engine.
 
+## Version 2.12.1 — Shared playback and docked notifications
+
+The main and in-editor players share playback state and position. The main waveform addresses the entire recording; the mini-player addresses the edited segment. In-app notifications appear at the lower sidebar-adjacent corner above playback controls, following the interface direction.
+
+[Download the patch](https://github.com/iMoein/whisper-local/releases/tag/v2.12.1) · [Changelog](CHANGELOG.md)
+
 ## Version 2.12.0 — Adaptive Engine V2
 
 [Download 2.12.0](https://github.com/iMoein/whisper-local/releases/tag/v2.12.0) · [Technical documentation](docs/adaptive-engine-v2.md) · [Website gallery](https://whisper.imoein.com/en/)

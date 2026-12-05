@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.12.1 — Shared playback and workspace notifications
+
+- Synchronize the main and in-editor playback controls with a single AVPlayer clock and playback intent. Pause/resume from the current position when the main player is inside the edited segment; the mini-player can take over from elsewhere.
+- Keep main-player seeking on the entire recording, and mini-player seeking within the edited segment. Guard asynchronous seeks with a generation so stale completions cannot override newer commands. Preserve configurable rewind, segment loop and keyboard controls.
+- Dock in-app notices at the lower sidebar-adjacent corner (right in Persian, left in English), above the playback area; preserve error priority, manual dismissal, retry and transient timeouts.
+- No changes to the speech engine, project format or local correction database.
+
 ## 2.12.0 — Adaptive Engine V2
 
 - Migrate local correction memory into transactional SQLite records; keep the legacy JSON unchanged. Remove the fixed rule, observation and per-rule evidence count caps (the in-memory working set still scales with data size).
