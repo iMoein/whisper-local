@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.11.0 — Adaptive corrections and timed word selection
+
+- Select a uniquely aligned word or phrase in the native editor when clicking its original timestamp, and pause at its audio position. Safely decline ambiguous or deleted matches.
+- Local incremental nearest-neighbour correction model trained on saved edits, using hashed positional context features. Rank suggestions and resolve learned conflicts only with sufficient independent contextual evidence; retain explicit user approval. Existing rules remain compatible; no acoustic model retraining.
+
 ## 2.10.2 — Follow original word timing
 
 - Expand or collapse original word timestamps, with a persistent display preference. Follow the active word horizontally while playing or seeking, and keep the last scroll position through silence.

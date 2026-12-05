@@ -103,6 +103,94 @@ struct TimedWord:Codable,Equatable{
     let start:Double
     let end:Double
 }
+// Conservative token alignment. Only select a uniquely aligned range;
+ // never select another occurrence just because its spelling matches.
+struct WordSelectionRequest:Equatable{
+    let id=UUID()
+    let segmentID:String
+    let text:String
+    let range:NSRange
+}
+enum TimedTextAlignment{
+    struct Token{
+        let key:String
+        let range:NSRange
+    }
+    static func tokens(_ text:String)->[Token]{
+        guard let regex=try? NSRegularExpression(pattern:#"\S+"#) else{return []}
+        return regex.matches(in:text,range:NSRange(text.startIndex...,in:text)).compactMap{match in
+            guard let span=Range(match.range,in:text) else{return nil}
+            var lo=span.lowerBound,hi=span.upperBound
+            func punctuation(_ c:Character)->Bool{c.unicodeScalars.allSatisfy{CharacterSet.punctuationCharacters.contains($0)}}
+            while lo<hi && punctuation(text[lo]){lo=text.index(after:lo)}
+            while lo<hi && punctuation(text[text.index(before:hi)]){hi=text.index(before:hi)}
+            if lo==hi{lo=span.lowerBound;hi=span.upperBound}
+            let range=lo..<hi
+            return Token(key:CorrectionMemory.matchKey(String(text[range])),range:NSRange(range,in:text))
+        }
+    }
+    // Forward/backward edit-distance tables identify every optimal mapping
+    // of a token. Reject deletion and multiple possible target positions.
+    static func mapping(_ a:[String],_ b:[String],index:Int,allowReplacement:Bool)->Int?{
+        let n=a.count,m=b.count
+        guard index>=0,index<n,n<=512,m<=512,m>0 else{return nil}
+        if a==b{return index}
+        let width=m+1
+        var f=Array(repeating:0,count:(n+1)*width),r=f
+        for i in 0...n{f[i*width]=i;r[i*width+m]=n-i}
+        for j in 0...m{f[j]=j;r[n*width+j]=m-j}
+        for i in 1...n{
+            for j in 1...m{
+                let cost=a[i-1]==b[j-1] ? 0:(allowReplacement ? 1:3)
+                f[i*width+j]=min(f[(i-1)*width+j]+1,f[i*width+j-1]+1,f[(i-1)*width+j-1]+cost)
+            }
+        }
+        for i in stride(from:n-1,through:0,by:-1){
+            for j in stride(from:m-1,through:0,by:-1){
+                let cost=a[i]==b[j] ? 0:(allowReplacement ? 1:3)
+                r[i*width+j]=min(r[(i+1)*width+j]+1,r[i*width+j+1]+1,r[(i+1)*width+j+1]+cost)
+            }
+        }
+        let best=f[n*width+m]
+        var candidates:[Int]=[]
+        for j in 0...m{
+            if f[index*width+j]+1+r[(index+1)*width+j]==best{return nil}
+            if j<m{
+                let cost=a[index]==b[j] ? 0:(allowReplacement ? 1:3)
+                if f[index*width+j]+cost+r[(index+1)*width+j+1]==best{candidates.append(j)}
+            }
+        }
+        guard candidates.count==1,let target=candidates.first else{return nil}
+        if a[index] != b[target]{
+            // A replacement is only trustworthy when adjacent context is
+            // unchanged on at least one side; never infer a full rewrite.
+            let left=index>0 && target>0 && a[index-1]==b[target-1]
+            let right=index+1<n && target+1<m && a[index+1]==b[target+1]
+            guard allowReplacement,left || right else{return nil}
+        }
+        return target
+    }
+    static func selection(words:[TimedWord],index:Int,original:String,edited:String)->NSRange?{
+        guard words.indices.contains(index) else{return nil}
+        let raw=tokens(original),current=tokens(edited)
+        let groups=words.map{tokens($0.text).map{$0.key}}
+        let timed=groups.flatMap{$0}
+        let first=groups.prefix(index).reduce(0){$0+$1.count}
+        let count=groups[index].count
+        guard count>0 else{return nil}
+        let rawKeys=raw.map{$0.key},currentKeys=current.map{$0.key}
+        var targets:[Int]=[]
+        for i in first..<(first+count){
+            guard let rawIndex=mapping(timed,rawKeys,index:i,allowReplacement:false),
+                  let target=mapping(rawKeys,currentKeys,index:rawIndex,allowReplacement:true) else{return nil}
+            if let previous=targets.last,target != previous+1{return nil}
+            targets.append(target)
+        }
+        guard let lo=targets.first,let hi=targets.last else{return nil}
+        let start=current[lo].range.location,end=NSMaxRange(current[hi].range)
+        return NSRange(location:start,length:end-start)
+    }
+}
 enum WordTimingNavigation{
     static func activeIndex(_ words:[TimedWord],at time:Double)->Int?{
         guard time.isFinite else{return nil}
@@ -380,11 +468,54 @@ struct CorrectionRule:Codable,Identifiable,Equatable{
     var manual=false
     var enabled=true
 }
+struct AdaptiveCorrectionExample:Codable,Equatable{
+    let ruleID:UUID
+    let features:[String]
+}
+enum AdaptiveCorrectionModel{
+    static let maxObservations=10000
+    static func features(_ phrase:String,in text:String)->[String]{
+        let matches=CorrectionMemory.ranges(phrase,in:text)
+        guard matches.count==1,let span=matches.first else{return []}
+        func tokens(_ value:Substring)->[String]{
+            CorrectionMemory.tokens(CorrectionMemory.matchKey(String(value))).map{
+                $0.trimmingCharacters(in:.punctuationCharacters)
+            }.filter{!$0.isEmpty}
+        }
+        let before=tokens(text[..<span.lowerBound]),after=tokens(text[span.upperBound...])
+        var features:[String]=[]
+        for (i,word) in before.suffix(3).reversed().enumerated(){features.append("L"+String(i)+":"+word)}
+        for (i,word) in after.prefix(3).enumerated(){features.append("R"+String(i)+":"+word)}
+        return features.map{CorrectionMemory.digest($0)}
+    }
+    static func examples(original:String,rules:[CorrectionRule],key:String)->[AdaptiveCorrectionExample]{
+        rules.filter{$0.evidence.contains(key)}.compactMap{rule in
+            let f=features(rule.source,in:original)
+            return f.isEmpty ? nil:AdaptiveCorrectionExample(ruleID:rule.id,features:f)
+        }
+    }
+    // A nearest-neighbour model trained incrementally from saved observations.
+    // Count independent examples sharing at least two position-aware features.
+    static func support(_ query:[String],examples:[AdaptiveCorrectionExample])->Int{
+        let q=Set(query)
+        guard q.count>=2 else{return 0}
+        return examples.filter{q.intersection($0.features).count>=2}.count
+    }
+}
 struct CorrectionMemory:Codable{
     var rules:[CorrectionRule]=[]
     // Optional for v1 dictionary compatibility. Keys and values are hashes,
     // not transcripts. Remember imported revisions even if a rule is deleted.
     var observations:[String:String]?=nil
+    var adaptiveExamples:[String:[AdaptiveCorrectionExample]]?=nil
+    var adaptiveObservationCount:Int{adaptiveExamples?.values.filter{!$0.isEmpty}.count ?? 0}
+    mutating func trainAdaptive(key:String,original:String){
+        if adaptiveExamples==nil{adaptiveExamples=[:]}
+        guard (adaptiveExamples?.count ?? 0)<AdaptiveCorrectionModel.maxObservations || adaptiveExamples?[key] != nil else{return}
+        let examples=AdaptiveCorrectionModel.examples(original:original,rules:rules,key:key)
+        if examples.isEmpty{adaptiveExamples?.removeValue(forKey:key)}
+        else{adaptiveExamples?[key]=examples}
+    }
     static func digest(_ text:String)->String{
         SHA256.hash(data:Data(text.utf8)).map{String(format:"%02x",$0)}.joined()
     }
@@ -417,7 +548,12 @@ struct CorrectionMemory:Codable{
     }
     mutating func observe(identity:String,original:String,edited:String,legacyPrefix:String){
         let key="v2:"+Self.digest(identity),revision=Self.digest(edited)
-        if observations?[key]==revision{return}
+        if observations?[key]==revision{
+            // Recover contextual examples for previously learned edits
+            // without re-creating deleted rules or duplicating evidence.
+            if adaptiveExamples?[key]==nil{trainAdaptive(key:key,original:original)}
+            return
+        }
         let migrateLegacy=observations?[key]==nil
         if observations==nil{observations=[:]}
         guard (observations?.count ?? 0)<50000 || observations?[key] != nil else{return}
@@ -430,6 +566,7 @@ struct CorrectionMemory:Codable{
         for (a,b) in changes{learn(a,b,evidence:key)}
         rules.removeAll{!$0.manual && $0.evidence.isEmpty}
         observations?[key]=revision
+        trainAdaptive(key:key,original:original)
     }
     static func tokens(_ text:String)->[String]{text.split(whereSeparator:{$0.isWhitespace}).map(String.init)}
     static func change(_ original:String,_ edited:String)->(String,String)?{
@@ -474,22 +611,42 @@ struct CorrectionMemory:Codable{
     static func range(_ phrase:String,in text:String)->Range<String.Index>?{
         ranges(phrase,in:text).first
     }
-    func suggestions(_ text:String)->[CorrectionRule]{
+    func suggestions(_ text:String,adaptive:Bool=false)->[CorrectionRule]{
         let normalized=Self.matchKey(text)
         let enabled=rules.filter{$0.enabled && ($0.manual || !$0.evidence.isEmpty)}
         let groups=Dictionary(grouping:enabled,by:{Self.matchKey($0.source)})
         var result:[CorrectionRule]=[]
-        for (key,group) in groups{
-            // Equivalent spellings share a conflict check; never guess between
-            // different replacements. A normalized substring is only a prefilter.
-            guard !key.isEmpty,normalized.contains(key),Set(group.map{$0.replacement}).count==1,
-                  let rule=group.sorted(by:Self.preferred).first,
-                  !Self.ranges(rule.source,in:text).isEmpty else{continue}
-            // Case-only and character-variant corrections remain meaningful,
-            // but don't propose a no-op after the target has been applied.
-            if Self.ranges(rule.source,in:text).contains(where:{String(text[$0]) != rule.replacement}){result.append(rule)}
+        var scores:[UUID:Int]=[:],byRule:[UUID:[AdaptiveCorrectionExample]]=[:]
+        if adaptive,let stored=adaptiveExamples{
+            let valid=Dictionary(enabled.map{($0.id,Set($0.evidence))},uniquingKeysWith:{a,b in a.union(b)})
+            for (key,examples) in stored{
+                for example in examples where valid[example.ruleID]?.contains(key)==true{
+                    byRule[example.ruleID,default:[]].append(example)
+                }
+            }
         }
-        return result.sorted(by:Self.preferred)
+        for (key,group) in groups{
+            guard !key.isEmpty,normalized.contains(key) else{continue}
+            let matches=group.filter{!Self.applicableRanges($0,in:text).isEmpty}
+            guard !matches.isEmpty else{continue}
+            if adaptive{
+                for rule in group{
+                    scores[rule.id]=AdaptiveCorrectionModel.support(AdaptiveCorrectionModel.features(rule.source,in:text),examples:byRule[rule.id] ?? [])
+                }
+            }
+            if Set(group.map{$0.replacement}).count==1{
+                if let rule=matches.sorted(by:Self.preferred).first{result.append(rule)}
+            }else if adaptive,!group.contains(where:{$0.manual}){
+                let ranked=group.sorted{(scores[$0.id] ?? 0)>(scores[$1.id] ?? 0)}
+                if let winner=ranked.first,(scores[winner.id] ?? 0)>=2,
+                   ranked.dropFirst().allSatisfy({(scores[$0.id] ?? 0)==0}),
+                   matches.contains(where:{$0.id==winner.id}){result.append(winner)}
+            }
+        }
+        return result.sorted{a,b in
+            let x=scores[a.id] ?? 0,y=scores[b.id] ?? 0
+            return x==y ? Self.preferred(a,b):x>y
+        }
     }
     private static func preferred(_ a:CorrectionRule,_ b:CorrectionRule)->Bool{
         if a.manual != b.manual{return a.manual}
@@ -615,7 +772,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.10.2"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.11.0"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -913,10 +1070,28 @@ final class Studio: ObservableObject {
         }
         scheduleSave()
     }
+    @Published var wordSelectionRequest:WordSelectionRequest?
+    @Published var wordSelectionUnavailable=false
+    func selectTimedWord(_ seg:LiveSegment,index:Int){
+        guard editingID==seg.id,seg.validWords.indices.contains(index) else{return}
+        cancelEditorAutoResume()
+        let current=segmentText(seg)
+        if let range=TimedTextAlignment.selection(words:seg.validWords,index:index,original:seg.text,edited:current){
+            wordSelectionUnavailable=false
+            wordSelectionRequest=WordSelectionRequest(segmentID:seg.id,text:current,range:range)
+        }else{
+            // Clear any previous selection so typing cannot accidentally
+            // replace an unrelated word after an ambiguous click.
+            wordSelectionUnavailable=true
+            wordSelectionRequest=WordSelectionRequest(segmentID:seg.id,text:current,range:NSRange(location:(current as NSString).length,length:0))
+        }
+        // Pause at the selected word so typing can begin immediately.
+        seekSegment(seg,to:seg.validWords[index].start,resume:false)
+    }
     @Published var editingID:String?{
         didSet{
             if oldValue != editingID{
-                editorPausedID=nil;editorHistory=EditorHistory()
+                editorPausedID=nil;editorHistory=EditorHistory();wordSelectionRequest=nil;wordSelectionUnavailable=false
                 if editingID != nil{finishedSearchEditID=nil}
                 editorInitialText=editingID.flatMap{id in completed.first(where:{$0.id==id})}.map{segmentText($0)}
             }
@@ -1300,12 +1475,15 @@ final class Studio: ObservableObject {
     }
     private var correctionDirty=Set<String>()
     @Published var correctionMemory=CorrectionMemory(){didSet{correctionSuggestionCache=nil}}
+    @Published var adaptiveSuggestionsEnabled=UserDefaults.standard.object(forKey:"adaptiveSuggestionsEnabled") as? Bool ?? true{
+        didSet{correctionSuggestionCache=nil;if !captureMode{UserDefaults.standard.set(adaptiveSuggestionsEnabled,forKey:"adaptiveSuggestionsEnabled")}}
+    }
     private var correctionSuggestionCache:(text:String,rules:[CorrectionRule])?
     func suggestionsForEditor(_ seg:LiveSegment)->[CorrectionRule]{
         guard correctionSuggestionsEnabled,!excludedIDs.contains(seg.id) else{return []}
         let text=segmentText(seg)
         if let cache=correctionSuggestionCache,cache.text==text{return cache.rules}
-        let rules=correctionMemory.suggestions(text)
+        let rules=correctionMemory.suggestions(text,adaptive:adaptiveSuggestionsEnabled)
         correctionSuggestionCache=(text,rules)
         return rules
     }
@@ -1334,7 +1512,7 @@ final class Studio: ObservableObject {
             let edited=excludedIDs.contains(seg.id) ? seg.text:(edits[seg.id] ?? seg.text)
             memory.observe(identity:identity,original:seg.text,edited:edited,legacyPrefix:identity)
         }
-        if memory.rules != correctionMemory.rules || memory.observations != correctionMemory.observations{updateCorrections(memory)}
+        if memory.rules != correctionMemory.rules || memory.observations != correctionMemory.observations || memory.adaptiveExamples != correctionMemory.adaptiveExamples{updateCorrections(memory)}
         if correctionError.isEmpty{correctionDirty.removeAll()}
     }
     func importCurrentCorrections(){
@@ -2482,6 +2660,7 @@ struct SegmentNativeEditor:NSViewRepresentable{
     let onOutsideInteraction:()->Void
     let onUndo:()->Void
     let onRedo:()->Void
+    var wordSelection:WordSelectionRequest?=nil
     var nativeFont:NSFont{rtl ? (NSFont(name:"Vazirmatn-Regular",size:15) ?? .systemFont(ofSize:15)):.systemFont(ofSize:15)}
     var paragraph:NSParagraphStyle{
         let p=NSMutableParagraphStyle()
@@ -2543,6 +2722,13 @@ struct SegmentNativeEditor:NSViewRepresentable{
             }
         }
         text.typingAttributes=attributes
+        if let request=wordSelection,context.coordinator.appliedSelection != request.id,
+           text.string==request.text,!text.hasMarkedText(),
+           request.range.location>=0,NSMaxRange(request.range)<=(text.string as NSString).length{
+            context.coordinator.appliedSelection=request.id
+            text.window?.makeFirstResponder(text)
+            text.setSelectedRange(request.range);text.scrollRangeToVisible(request.range)
+        }
         scroll.needsLayout=true
     }
     func sizeThatFits(_ proposal:ProposedViewSize,nsView:SegmentEditorScrollView,context:Context)->CGSize?{
@@ -2552,6 +2738,7 @@ struct SegmentNativeEditor:NSViewRepresentable{
     }
     final class Coordinator:NSObject,NSTextViewDelegate{
         var parent:SegmentNativeEditor
+        var appliedSelection:UUID?
         init(_ parent:SegmentNativeEditor){self.parent=parent}
         func textDidChange(_ notification:Notification){
             guard let text=notification.object as? NSTextView else{return}
@@ -4189,7 +4376,7 @@ struct StudioView:View {
                 }.font(uiFont(10)).lineLimit(1)
             }
             if editing{
-                SegmentNativeEditor(value:Binding(get:{s.segmentText(seg)},set:{s.edit(seg,$0)}),rtl:rtl,title:t("متن بخش","Segment text"),onDeselect:deselectEditor,onPointerInteraction:{s.pauseForEditorClick(seg)},onOutsideInteraction:{s.resumeAfterEditorClick(seg)},onUndo:{s.undoEditor()},onRedo:{s.redoEditor()})
+                SegmentNativeEditor(value:Binding(get:{s.segmentText(seg)},set:{s.edit(seg,$0)}),rtl:rtl,title:t("متن بخش","Segment text"),onDeselect:deselectEditor,onPointerInteraction:{s.pauseForEditorClick(seg)},onOutsideInteraction:{s.resumeAfterEditorClick(seg)},onUndo:{s.undoEditor()},onRedo:{s.redoEditor()},wordSelection:s.wordSelectionRequest?.segmentID==seg.id ? s.wordSelectionRequest:nil)
                     .frame(maxWidth:.infinity)
                     .background(Color(nsColor:.textBackgroundColor),in:RoundedRectangle(cornerRadius:7))
                     .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(accent.opacity(0.65),lineWidth:1))
@@ -4287,7 +4474,7 @@ struct StudioView:View {
                             HStack(spacing:5){
                                 ForEach(words.indices,id:\.self){i in
                                     let w=words[i],active=activeIndex==i
-                                    Button{s.cancelEditorAutoResume();s.seekSegment(seg,to:w.start,resume:true)}label:{
+                                    Button{s.selectTimedWord(seg,index:i)}label:{
                                         VStack(spacing:3){
                                             Text(w.text).font(uiFont(12,.medium)).lineLimit(1)
                                             Text(localizedDigits(TranscriptExport.stamp(w.start).replacingOccurrences(of:",",with:".")))
@@ -4314,6 +4501,9 @@ struct StudioView:View {
                         .accessibilityIdentifier("original-word-timing-scroll")
                     }
                     .id(seg.id)
+                    if s.wordSelectionUnavailable{
+                        Text(t("کلمه در متن ویرایش‌شده به‌طور یکتا پیدا نشد؛ موقعیت صوت تنظیم شد.","No unique match in the edited text; audio position updated.")).font(uiFont(10)).foregroundStyle(.secondary)
+                    }
                 }
             }
         }else{
@@ -4698,6 +4888,12 @@ struct StudioView:View {
                         groupTitle(t("یادگیری و پیشنهاد","Learning & suggestions"),"sparkles")
                         dictionarySwitch(t("یادگیری خودکار","Automatic learning"),t("اصلاحات پس از ذخیره موفق پروژه ثبت می‌شوند.","Learn replacements after a successful project save."),$s.correctionLearning)
                         dictionarySwitch(t("پیشنهاد اصلاح در ویرایشگر","Editor suggestions"),t("اعمال پیشنهاد فقط با انتخاب شما انجام می‌شود.","Apply a suggestion only when you choose it."),$s.correctionSuggestionsEnabled)
+                        dictionarySwitch(t("موتور تطبیقی محلی","Local adaptive engine"),t("رتبه‌بندی پیشنهادها بر اساس زمینه آموخته‌شده؛ بدون تغییر خودکار متن.","Rank suggestions using learned context; never change text automatically."),$s.adaptiveSuggestionsEnabled)
+                        HStack{
+                            Label(t("نمونه‌های زمینه‌ای آموزش","Context training examples"),systemImage:"brain.head.profile").font(uiFont(11,.medium)).foregroundStyle(accent)
+                            Spacer()
+                            Text(localizedDigits(String(s.correctionMemory.adaptiveObservationCount))).font(uiFont(14,.semibold)).monospacedDigit()
+                        }.padding(9).background(raised,in:RoundedRectangle(cornerRadius:7))
                         Divider()
                         ViewThatFits(in:.horizontal){
                             HStack{Text(t("اصلاحات قبلی پروژه باز را هم بررسی کنید.","Recover earlier edits in the open project.")).font(uiFont(12)).foregroundStyle(.secondary);Spacer();Button(t("یادگیری از پروژه جاری","Learn from current project")){s.importCurrentCorrections()}.buttonStyle(.bordered)}
@@ -5946,7 +6142,18 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
                                       self.studio.completed.first?.words==words else{report("FAIL EN follow or raw timing mutation");return}
                                 print("EN scroll center: "+String(Double(enFirst))+" -> "+String(Double(sc.documentVisibleRect.midX)))
                                 self.capture(folder.appendingPathComponent("word-timing-late-en.png"))
-                                report("PASS: actual horizontal scroll follows AVPlayer time in RTL/LTR; collapsed view unmounted, expanded view follows seek, original word timings unchanged")
+                                self.studio.selectTimedWord(seg,index:40)
+                                DispatchQueue.main.asyncAfter(deadline:.now()+0.35){
+                                    func editor(_ v:NSView)->SegmentNativeTextView?{
+                                        if let t=v as? SegmentNativeTextView,t.isEditable{return t}
+                                        for child in v.subviews{if let t=editor(child){return t}}
+                                        return nil
+                                    }
+                                    guard let root=self.window.contentView,let t=editor(root),
+                                          (t.string as NSString).substring(with:t.selectedRange())==words[40].text,
+                                          !self.studio.playing else{report("FAIL actual native selection");return}
+                                    report("PASS: actual horizontal scroll in RTL/LTR, collapsed view, raw timing preservation, native timed-word selection and paused audio")
+                                }
                             }
                         }
                     }
@@ -7133,6 +7340,47 @@ if CommandLine.arguments.contains("--test-dictionary-grid"){
     precondition(StudioView.dictionaryColumns(1054)==3)
     precondition(StudioView.dictionaryColumns(1604)==4)
     print("PASS dictionary grid: 1–4 columns at responsive breakpoints");exit(0)
+}
+if CommandLine.arguments.contains("--test-adaptive-engine"){
+    let a="مدار منطقی لش ورودی خروجی",b="گفتگوی عمومی لش برای نمونه"
+    var m=CorrectionMemory()
+    for i in 0..<2{m.observe(identity:"a"+String(i),original:a,edited:"مدار منطقی Latch ورودی خروجی",legacyPrefix:"a"+String(i))}
+    for i in 0..<2{m.observe(identity:"b"+String(i),original:b,edited:"گفتگوی عمومی لشکر برای نمونه",legacyPrefix:"b"+String(i))}
+    precondition(m.adaptiveObservationCount==4)
+    precondition(m.suggestions(a).isEmpty)
+    precondition(m.suggestions(a,adaptive:true).first?.replacement=="Latch")
+    precondition(m.suggestions(b,adaptive:true).first?.replacement=="لشکر")
+    precondition(m.suggestions("لش اینجا است",adaptive:true).isEmpty)
+    m.observe(identity:"a0",original:a,edited:a,legacyPrefix:"a0")
+    precondition(m.suggestions(a,adaptive:true).isEmpty)
+    let restored=try! JSONDecoder().decode(CorrectionMemory.self,from:JSONEncoder().encode(m))
+    precondition(restored.adaptiveExamples==m.adaptiveExamples)
+    var legacy=m;legacy.adaptiveExamples=nil
+    legacy.observe(identity:"b0",original:b,edited:"گفتگوی عمومی لشکر برای نمونه",legacyPrefix:"b0")
+    precondition(legacy.adaptiveObservationCount==1 && legacy.rules==m.rules)
+    m.rules.removeAll{$0.replacement=="Latch"}
+    precondition(m.suggestions(b,adaptive:true).first?.replacement=="لشکر")
+    print("PASS adaptive context training, conservative conflict resolution, revision rollback, serialization and legacy recovery");exit(0)
+}
+if CommandLine.arguments.contains("--test-word-selection"){
+    let raw="گیت منتقی و گیت منتقی."
+    let edited="گیت منطقی و گیت منتقی."
+    let labels=["گیت","منتقی","و","گیت","منتقی"]
+    var words:[TimedWord]=[]
+    for i in labels.indices{words.append(TimedWord(text:labels[i],start:Double(i),end:Double(i+1)))}
+    let first=TimedTextAlignment.selection(words:words,index:1,original:raw,edited:edited)
+    let last=TimedTextAlignment.selection(words:words,index:4,original:raw,edited:edited)
+    precondition(first.map{(edited as NSString).substring(with:$0)}=="منطقی")
+    precondition(last.map{(edited as NSString).substring(with:$0)}=="منتقی")
+    precondition(first != last)
+    let repeated=[TimedWord(text:"test",start:0,end:1),TimedWord(text:"test",start:1,end:2)]
+    precondition(TimedTextAlignment.selection(words:repeated,index:0,original:"test test",edited:"test")==nil)
+    precondition(TimedTextAlignment.selection(words:words,index:1,original:raw,edited:"")==nil)
+    let emoji=[TimedWord(text:"hello",start:0,end:1)]
+    let target="🙂 hello!"
+    let range=TimedTextAlignment.selection(words:emoji,index:0,original:target,edited:target)
+    precondition(range.map{(target as NSString).substring(with:$0)}=="hello")
+    print("PASS unique raw/edited alignment, duplicate occurrence, ambiguity, punctuation and UTF16 selection");exit(0)
 }
 if CommandLine.arguments.contains("--test-word-timing"){
     let words=[TimedWord(text:"one",start:1,end:2),TimedWord(text:"two",start:2,end:3),TimedWord(text:"three",start:4,end:5)]
