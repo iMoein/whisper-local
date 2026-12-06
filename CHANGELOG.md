@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.12.3 — Contextual search and smart scrolling
+
+- Pin transcript search above sidebar navigation; retain surrounding transcript text and highlight each occurrence in both reading modes. Navigate matches with previous/next and keyboard shortcuts.
+- Add a floating return-to-latest control and suspend automatic scrolling during manual reading or search. Preserve independent review filters.
+- No changes to models, engine, or project format.
+
 ## 2.12.2 — Zero-duration segment playback
 
 - Recover a bounded estimated listening range for raw segments with equal start/end timestamps, using nearby boundaries, a 30-second cap and a five-second fallback. Clamp to the recording and support end-of-file preview.

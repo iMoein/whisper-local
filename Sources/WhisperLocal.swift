@@ -1035,14 +1035,30 @@ struct AdaptiveEvaluation:Equatable{
 }
 // Keep search ranges in the original string, including mixed-direction text.
 enum TranscriptSearchMatch{
-    static func ranges(_ query:String,in text:String)->[Range<String.Index>]{
+    static func expression(_ query:String)->NSRegularExpression?{
         let term=query.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard !term.isEmpty else{return []}
-        let pattern=term.replacingOccurrences(of:"ي",with:"ی").replacingOccurrences(of:"ك",with:"ک").map{c -> String in
-            switch c{case "ی":return "[یي]";case "ک":return "[کك]";default:return NSRegularExpression.escapedPattern(for:String(c))}
-        }.joined()
-        guard let regex=try? NSRegularExpression(pattern:pattern,options:.caseInsensitive) else{return []}
-        return regex.matches(in:text,range:NSRange(text.startIndex...,in:text)).compactMap{Range($0.range,in:text)}
+        guard !term.isEmpty else{return nil}
+        let normalized=term.replacingOccurrences(of:"ي",with:"ی").replacingOccurrences(of:"ك",with:"ک")
+        let pieces=normalized.unicodeScalars.filter{!CharacterSet.nonBaseCharacters.contains($0)}
+        var atoms:[String]=[]
+        for scalar in pieces{
+            let c=String(scalar)
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) || scalar.value==0x200C || scalar.value==0x200D{
+                if atoms.last != #"[\s\u200C\u200D]+"#{atoms.append(#"[\s\u200C\u200D]+"#)}
+            }else{
+                switch c{case "ی":atoms.append("[یي]");case "ک":atoms.append("[کك]");default:atoms.append(NSRegularExpression.escapedPattern(for:c))}
+            }
+        }
+        guard !atoms.isEmpty else{return nil}
+        let pattern=atoms.joined(separator:#"[\p{M}\u200C\u200D]*"#)+#"[\p{M}]*"#
+        return try? NSRegularExpression(pattern:pattern,options:.caseInsensitive)
+    }
+    static func ranges(_ query:String,in text:String)->[Range<String.Index>]{
+        guard let regex=expression(query) else{return []}
+        return ranges(regex,in:text)
+    }
+    static func ranges(_ regex:NSRegularExpression,in text:String)->[Range<String.Index>]{
+        regex.matches(in:text,range:NSRange(text.startIndex...,in:text)).compactMap{Range($0.range,in:text)}
     }
     static func matches(_ query:String,in text:String)->Bool{
         query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || !ranges(query,in:text).isEmpty
@@ -1147,7 +1163,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.12.2"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.12.3"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -1328,14 +1344,16 @@ final class Studio: ObservableObject {
     @Published var editedTXT:URL?
     @Published var editedSRT:URL?
     var includedSegments:[LiveSegment]{completed.filter{!excludedIDs.contains($0.id)}}
-    var reviewMatchingSegments:[LiveSegment]{
+    var reviewVisibleSegments:[LiveSegment]{
         let all=reviewModeContinuous ? completed:completed+provisional
         return all.filter{seg in
             let excluded=excludedIDs.contains(seg.id)
             guard reviewFilterSelection == .excluded ? excluded:!excluded else{return false}
-            return (reviewFilterSelection == .excluded || TranscriptReview.matches(reviewFilterSelection,id:seg.id,edits:edits,approved:approvedIDs) || editingID==seg.id) &&
-                (reviewQuery.isEmpty || TranscriptSearchMatch.matches(reviewQuery,in:segmentText(seg)) || editingID==seg.id)
+            return reviewFilterSelection == .excluded || TranscriptReview.matches(reviewFilterSelection,id:seg.id,edits:edits,approved:approvedIDs) || editingID==seg.id
         }
+    }
+    var reviewMatchingSegments:[LiveSegment]{
+        reviewVisibleSegments.filter{reviewQuery.isEmpty || TranscriptSearchMatch.matches(reviewQuery,in:segmentText($0)) || editingID==$0.id}
     }
     var reviewStatusCounts:[ReviewFilter:Int]{
         let included=includedSegments
@@ -1405,7 +1423,7 @@ final class Studio: ObservableObject {
         let changed=id.flatMap{key in completed.first(where:{$0.id==key})}.map{segmentText($0) != editorInitialText} ?? false
         guard saveProject(manual:false) else{return false}
         if changed,!reviewQuery.isEmpty{
-            reviewQuery=""
+            // Contextual search remains active after saving an edit.
             // Keep the chosen status filter unless it hides the edited record.
             if let id=id,!excludedIDs.contains(id),!TranscriptReview.matches(reviewFilterSelection,id:id,edits:edits,approved:approvedIDs){reviewFilterSelection = .all}
             finishedSearchEditID=id
@@ -3277,6 +3295,12 @@ struct ContinuousTranscriptReader:NSViewRepresentable{
     let value:String
     let rtl:Bool
     let title:String
+    var query:String=""
+    var activeIndex:Int=0
+    var searchJump:UUID=UUID()
+    var latestJump:UUID=UUID()
+    var follow:Bool=false
+    var onLatest:(Bool)->Void={_ in}
     @Environment(\.colorScheme) var scheme
     var paragraph:NSParagraphStyle{
         let p=NSMutableParagraphStyle()
@@ -3294,6 +3318,14 @@ struct ContinuousTranscriptReader:NSViewRepresentable{
         var value=""
         var rtl:Bool?
         var scheme:ColorScheme?
+        var query=""
+        var activeIndex = -1
+        var searchJump:UUID?
+        var latestJump:UUID?
+        var follow=false
+        var onLatest:(Bool)->Void={_ in}
+        var observation:NSObjectProtocol?
+        deinit{if let observation=observation{NotificationCenter.default.removeObserver(observation)}}
     }
     func makeCoordinator()->Coordinator{Coordinator()}
     func makeNSView(context:Context)->SegmentEditorScrollView{
@@ -3314,6 +3346,13 @@ struct ContinuousTranscriptReader:NSViewRepresentable{
         container.lineFragmentPadding=3;container.widthTracksTextView=false;container.heightTracksTextView=false
         text.setAccessibilityIdentifier("continuous-transcript-reader")
         scroll.documentView=text
+        scroll.contentView.postsBoundsChangedNotifications=true
+        let c=context.coordinator
+        c.observation=NotificationCenter.default.addObserver(forName:NSView.boundsDidChangeNotification,object:scroll.contentView,queue:.main){[weak scroll,weak c] _ in
+            guard let scroll=scroll,let c=c,let doc=scroll.documentView else{return}
+            let bottom=scroll.contentView.bounds.maxY>=doc.frame.height-20
+            DispatchQueue.main.async{c.onLatest(bottom)}
+        }
         updateNSView(scroll,context:context)
         return scroll
     }
@@ -3321,7 +3360,14 @@ struct ContinuousTranscriptReader:NSViewRepresentable{
         guard let text=scroll.documentView as? SegmentNativeTextView,let storage=text.textStorage else{return}
         text.setAccessibilityLabel(title)
         let c=context.coordinator
-        guard c.value != value || c.rtl != rtl || c.scheme != scheme else{return}
+        c.onLatest=onLatest
+        let contentChanged=c.value != value || c.rtl != rtl || c.scheme != scheme
+        let searchChanged=c.query != query || c.activeIndex != activeIndex
+        let navigate=c.searchJump != searchJump
+        let goLatest=c.latestJump != nil && c.latestJump != latestJump
+        let startFollow=follow && !c.follow
+        c.searchJump=searchJump;c.latestJump=latestJump;c.follow=follow
+        guard contentChanged || searchChanged || navigate || goLatest || startFollow else{return}
         let oldOrigin=scroll.contentView.bounds.origin
         let selection=text.selectedRange()
         let restyle=c.rtl != rtl || c.scheme != scheme
@@ -3329,21 +3375,35 @@ struct ContinuousTranscriptReader:NSViewRepresentable{
         // New committed chunks usually extend the existing document. Keep
         // selection and scroll position stable; never reverse or normalize text.
         let prefix=c.value.hasSuffix("\n") ? String(c.value.dropLast()):c.value
-        if !restyle && value.hasPrefix(prefix) && storage.string==c.value{
+        if contentChanged && !restyle && value.hasPrefix(prefix) && storage.string==c.value{
             let suffix=String(value.dropFirst(prefix.count))
             let prefixLength=(prefix as NSString).length
             storage.replaceCharacters(in:NSRange(location:prefixLength,length:storage.length-prefixLength),with:NSAttributedString(string:suffix,attributes:attributes))
-        }else{
+        }else if contentChanged{
             storage.setAttributedString(NSAttributedString(string:value,attributes:attributes))
         }
+        let ranges=TranscriptSearchMatch.ranges(query,in:value)
+        if contentChanged || searchChanged{
+            storage.beginEditing()
+            storage.removeAttribute(.backgroundColor,range:NSRange(location:0,length:storage.length))
+            for (i,range) in ranges.enumerated(){
+                storage.addAttribute(.backgroundColor,value:NSColor.systemOrange.withAlphaComponent(i==activeIndex ? 0.7:0.28),range:NSRange(range,in:value))
+            }
+            storage.endEditing()
+        }
+        c.query=query;c.activeIndex=activeIndex
         let length=storage.length,location=min(selection.location,storage.length)
         text.setSelectedRange(NSRange(location:location,length:min(selection.length,length-location)))
         c.value=value;c.rtl=rtl;c.scheme=scheme
         scroll.needsLayout=true
         scroll.synchronizeDocument()
         let maxY=max(0,text.frame.height-scroll.contentView.bounds.height)
-        scroll.contentView.scroll(to:NSPoint(x:0,y:max(0,min(oldOrigin.y,maxY))))
+        let y=goLatest || (follow && (contentChanged || startFollow)) ? maxY:max(0,min(oldOrigin.y,maxY))
+        scroll.contentView.scroll(to:NSPoint(x:0,y:y))
         scroll.reflectScrolledClipView(scroll.contentView)
+        if navigate && !goLatest && ranges.indices.contains(activeIndex){text.scrollRangeToVisible(NSRange(ranges[activeIndex],in:value))}
+        let bottom=scroll.contentView.bounds.maxY>=text.frame.height-20
+        DispatchQueue.main.async{c.onLatest(bottom)}
     }
 }
 // Native single-line field: placeholder, paragraph and caret direction must
@@ -3353,6 +3413,7 @@ struct TranscriptSearchInput:NSViewRepresentable{
     @Binding var value:String
     let rtl:Bool
     let placeholder:String
+    var onNavigate:(Int)->Void={_ in}
     @Environment(\.isEnabled) var enabled
     var nativeFont:NSFont{rtl ? (NSFont(name:"Vazirmatn-Regular",size:13) ?? .systemFont(ofSize:13)):.systemFont(ofSize:13)}
     var paragraph:NSParagraphStyle{
@@ -3438,8 +3499,8 @@ struct TranscriptSearchInput:NSViewRepresentable{
             if parent.value != value{parent.value=value}
         }
         func control(_ control:NSControl,textView:NSTextView,doCommandBy commandSelector:Selector)->Bool{
-            if commandSelector == #selector(NSResponder.insertNewline(_:)){
-                control.window?.makeFirstResponder(nil);return true
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) || commandSelector == #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)){
+                if !textView.hasMarkedText(){parent.onNavigate(NSApp.currentEvent?.modifierFlags.contains(.shift)==true ? -1:1);return true}
             }
             return false
         }
@@ -3667,6 +3728,10 @@ struct EnhancementPreviewSheet:View{
     }
 }
 
+private struct TranscriptEndPosition:PreferenceKey{
+    static var defaultValue:CGFloat = .greatestFiniteMagnitude
+    static func reduce(value:inout CGFloat,nextValue:()->CGFloat){value=nextValue()}
+}
 private struct TranscriptScrollObserver:NSViewRepresentable{
     let onScroll:()->Void
     final class Coordinator{
@@ -3707,7 +3772,7 @@ struct PlaybackClickProbe:NSViewRepresentable{
 }
 extension View{
     @ViewBuilder func playbackClickProbe(_ id:String)->some View{
-        if CommandLine.arguments.contains("--test-zero-length-player-ui"){self.background(PlaybackClickProbe(id:id))}
+        if CommandLine.arguments.contains("--test-zero-length-player-ui") || CommandLine.arguments.contains("--test-contextual-navigation-ui"){self.background(PlaybackClickProbe(id:id))}
         else{self}
     }
 }
@@ -3725,6 +3790,62 @@ struct StudioView:View {
     private var continuous:Bool{get{s.reviewModeContinuous} nonmutating set{s.reviewModeContinuous=newValue}}
     private var reviewFilter:ReviewFilter{get{s.reviewFilterSelection} nonmutating set{s.reviewFilterSelection=newValue}}
     private var search:String{get{s.reviewQuery} nonmutating set{s.reviewQuery=newValue}}
+    private struct SearchHit:Equatable{let id:String;let occurrence:Int}
+    @State private var searchHits:[SearchHit]=[]
+    @State private var searchIndex=0
+    @State private var searchJump=UUID()
+    @State private var latestJump=UUID()
+    @State private var atLatest=true
+    @State private var seenCount=0
+    private var activeHit:SearchHit?{searchHits.indices.contains(searchIndex) ? searchHits[searchIndex]:nil}
+    private var searching:Bool{!search.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}
+    private func refreshSearch(reset:Bool=false){
+        let prior=activeHit
+        var hits:[SearchHit]=[]
+        if searching,let regex=TranscriptSearchMatch.expression(search){
+            if continuous{
+                let value=TranscriptExport.clean(matchingSegments,s.edits)
+                hits=TranscriptSearchMatch.ranges(regex,in:value).indices.map{SearchHit(id:"continuous",occurrence:$0)}
+            }else{
+                for seg in matchingSegments{
+                    hits += TranscriptSearchMatch.ranges(regex,in:s.segmentText(seg)).indices.map{SearchHit(id:seg.id,occurrence:$0)}
+                }
+            }
+        }
+        if hits != searchHits || reset{
+            searchHits=hits
+            searchIndex=reset ? 0:(prior.flatMap{hits.firstIndex(of:$0)} ?? min(searchIndex,max(0,hits.count-1)))
+        }
+        if reset && searching{
+            followLive=false;followPlayback=false
+            if !hits.isEmpty{searchJump=UUID()}
+        }
+    }
+    private func moveSearch(_ delta:Int){
+        guard !searchHits.isEmpty else{return}
+        s.page = .transcript;followLive=false;followPlayback=false
+        searchIndex=(searchIndex+delta+searchHits.count)%searchHits.count
+        searchJump=UUID()
+    }
+    private func latest(){
+        if s.editingID != nil && !s.finishEditing(){return}
+        reviewFilter = .all;search="";followPlayback=false;followLive=true
+        latestJump=UUID();seenCount=s.segmentCount
+    }
+    private func markLatest(_ value:Bool){
+        if atLatest != value{atLatest=value}
+        if value && seenCount != s.segmentCount{seenCount=s.segmentCount}
+    }
+    private var latestButton:some View{
+        Button{latest()}label:{
+            HStack(spacing:6){
+                Image(systemName:"arrow.down.to.line")
+                Text(t("آخرین متن","Latest text")).font(uiFont(12,.medium))
+                if s.segmentCount>seenCount{Text(localizedDigits(String(s.segmentCount-seenCount))).font(uiFont(11,.semibold)).padding(.horizontal,6).background(accent.opacity(0.15),in:Capsule())}
+            }.foregroundStyle(accent).padding(.horizontal,13).padding(.vertical,9)
+                .background(surface,in:Capsule()).overlay(Capsule().strokeBorder(accent.opacity(0.35))).shadow(color:.black.opacity(0.12),radius:5,y:2)
+        }.buttonStyle(.plain).help(t("بازگشت به آخرین متن استخراج‌شده","Jump to latest transcript")).accessibilityIdentifier("transcript-jump-latest").playbackClickProbe("search-latest")
+    }
     @State private var jumpID:String?
     @State private var jumpToken=UUID()
     func jumpTo(_ id:String?){
@@ -3772,6 +3893,7 @@ struct StudioView:View {
             HStack(spacing:0){
                 Group{
                     VStack(alignment:.leading,spacing:10){
+                        sidebarSearch
                         ScrollView{
                             VStack(alignment:.leading,spacing:7){
                                 sidebarRow(.transcript,t("استودیوی رونویسی","Studio"),"waveform",compact:compactSidebar)
@@ -3780,7 +3902,6 @@ struct StudioView:View {
                                 sidebarRow(.settings,t("تنظیمات","Settings"),"gearshape",compact:compactSidebar)
                                 sidebarRow(.about,t("درباره","About"),"info.circle",compact:compactSidebar)
                                 Divider().padding(.vertical,4)
-                                sidebarSearch
                                 if !s.completed.isEmpty{sidebarReviewProgress(compact:compactSidebar)}
                             }.frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,2)
                         }.scrollIndicators(.automatic).frame(maxHeight:.infinity)
@@ -4121,7 +4242,7 @@ struct StudioView:View {
         }.frame(maxWidth:.infinity,alignment:.leading)
     }
 
-    var matchingSegments:[LiveSegment]{s.reviewMatchingSegments}
+    var matchingSegments:[LiveSegment]{s.reviewVisibleSegments}
     var reviewCounts:[ReviewFilter:Int]{s.reviewStatusCounts}
     func selectReviewFilter(_ value:ReviewFilter){
         if s.selectReviewStatus(value){jumpID=nil}
@@ -4370,24 +4491,23 @@ struct StudioView:View {
             HStack(spacing:5){
                 Text(t("جستجو در متن","Search transcript")).font(uiFont(12,.semibold)).lineLimit(1)
                 Spacer(minLength:0)
-                if !search.isEmpty{Text(localizedDigits(String(matchingSegments.count))).font(uiFont(11,.semibold)).foregroundStyle(accent)}
+                if searching{Text(localizedDigits(searchHits.isEmpty ? "0":"\(searchIndex+1)/\(searchHits.count)")).font(uiFont(11,.semibold).monospacedDigit()).foregroundStyle(accent).environment(\.layoutDirection,.leftToRight)}
             }
             HStack(spacing:6){
                 Image(systemName:"magnifyingglass").font(.system(size:12)).foregroundStyle(.secondary)
-                TranscriptSearchInput(value:$s.reviewQuery,rtl:s.fa,placeholder:t("عبارت مورد نظر…","Find a phrase…")).frame(maxWidth:.infinity).frame(height:25)
+                TranscriptSearchInput(value:Binding(get:{search},set:{search=$0;s.page = .transcript}),rtl:s.fa,placeholder:t("عبارت مورد نظر…","Find a phrase…"),onNavigate:moveSearch).frame(maxWidth:.infinity).frame(height:25)
                 if !search.isEmpty{Button{search=""}label:{Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)}.buttonStyle(.plain).help(t("پاک کردن جستجو","Clear search"))}
             }.padding(.horizontal,9).frame(height:38).background(base,in:RoundedRectangle(cornerRadius:9))
                 .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(search.isEmpty ? outline:accent.opacity(0.7)))
                 .disabled(s.segmentCount==0)
-            if !search.isEmpty || reviewFilter != .all{
-                HStack(spacing:5){
-                    Button{s.page = .transcript}label:{
-                        Label(t("نتایج","Results"),systemImage:"arrow.up.left").font(uiFont(11,.medium)).frame(maxWidth:.infinity)
-                    }.buttonStyle(.plain).foregroundStyle(accent)
-                    Button{if s.editingID != nil && !s.finishEditing(){return};reviewFilter = .all;search=""}label:{
-                        Image(systemName:"xmark.circle").font(.system(size:14)).frame(width:28,height:26)
-                    }.buttonStyle(.plain).help(t("پاک کردن فیلترها","Clear filters"))
-                }
+            if searching{
+                HStack(spacing:6){
+                    if searchHits.isEmpty{Text(t("بدون نتیجه","No matches")).font(uiFont(11)).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading)}
+                    else{
+                        Button{moveSearch(-1)}label:{Label(t("قبلی","Previous"),systemImage:"chevron.up").font(uiFont(11,.medium)).frame(maxWidth:.infinity)}.playbackClickProbe("search-prev")
+                        Button{moveSearch(1)}label:{Label(t("بعدی","Next"),systemImage:"chevron.down").font(uiFont(11,.medium)).frame(maxWidth:.infinity)}.playbackClickProbe("search-next")
+                    }
+                }.buttonStyle(.bordered).controlSize(.small)
             }
             HStack(spacing:4){
                 Image(systemName:"link.circle").foregroundStyle(followPlayback ? accent:Color.secondary)
@@ -4400,6 +4520,18 @@ struct StudioView:View {
         }.padding(10).background(raised,in:RoundedRectangle(cornerRadius:12))
             .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(outline))
             .accessibilityIdentifier("sidebar-transcript-search")
+            .onAppear{refreshSearch(reset:true)}
+            .onChange(of:search){_,_ in refreshSearch(reset:true)}
+            .onChange(of:s.completed){_,_ in if searching{refreshSearch()}}
+            .onChange(of:s.provisional){_,_ in if searching{refreshSearch()}}
+            .onChange(of:s.edits){_,_ in if searching{refreshSearch()}}
+            .onChange(of:s.editingID){_,_ in if searching{refreshSearch()}}
+            .onChange(of:s.approvedIDs){_,_ in if searching{refreshSearch()}}
+            .onChange(of:s.excludedIDs){_,_ in if searching{refreshSearch()}}
+            .onChange(of:reviewFilter){_,_ in refreshSearch(reset:true)}
+            .onChange(of:continuous){_,_ in refreshSearch(reset:true);atLatest=true;seenCount=s.segmentCount}
+            .onChange(of:s.audio){_,_ in atLatest=true;seenCount=0;followLive=true;followPlayback=true}
+            .onChange(of:s.page){_,page in if page == .transcript && searching && !searchHits.isEmpty{searchJump=UUID()}}
     }
     func sidebarTimeMetric(_ title:String,_ seconds:Double,_ color:Color,_ icon:String)->some View{
         HStack(spacing:5){
@@ -4623,14 +4755,17 @@ struct StudioView:View {
                         .frame(maxWidth:.infinity,maxHeight:.infinity)
                         .background(surface,in:RoundedRectangle(cornerRadius:13))
                 }else{
-                    ContinuousTranscriptReader(value:transcript,rtl:SegmentWritingDirection.isRTL(language,transcript),title:t("متن یکپارچه","Continuous transcript"))
+                    ContinuousTranscriptReader(value:transcript,rtl:SegmentWritingDirection.isRTL(language,transcript),title:t("متن یکپارچه","Continuous transcript"),query:search,activeIndex:searchIndex,searchJump:searchJump,latestJump:latestJump,follow:followLive && s.busy && !s.playing && !searching && reviewFilter == .all && s.editingID==nil,onLatest:markLatest)
                         .frame(maxWidth:.infinity,maxHeight:.infinity)
                         .environment(\.layoutDirection,.leftToRight)
                         .background(surface,in:RoundedRectangle(cornerRadius:13))
                         .clipShape(RoundedRectangle(cornerRadius:13))
+                        .background(TranscriptScrollObserver{followLive=false;followPlayback=false})
+                        .overlay(alignment:.bottom){if !atLatest{latestButton.padding(.bottom,12)}}
                 }
             }else{
                 ScrollViewReader{proxy in
+                    GeometryReader{viewport in
                     ScrollView{
                         LazyVStack(alignment:.leading,spacing:6){
                             if matchingSegments.isEmpty{
@@ -4644,9 +4779,16 @@ struct StudioView:View {
                                 segmentRow(seg,width:width-36)
                             }
                             Color.clear.frame(height:1).id("end")
+                                .background(GeometryReader{g in Color.clear.preference(key:TranscriptEndPosition.self,value:g.frame(in:.named("transcript-scroll")).maxY)})
                         }.padding(.vertical,6)
-                    }.background(TranscriptScrollObserver{if s.playing{followPlayback=false};if s.busy{followLive=false}})
-                    .onAppear{if let id=s.editingID ?? jumpID{DispatchQueue.main.async{proxy.scrollTo(id,anchor:.top)}}}
+                    }.coordinateSpace(name:"transcript-scroll")
+                    .onPreferenceChange(TranscriptEndPosition.self){y in markLatest(y<=viewport.size.height+20)}
+                    .background(TranscriptScrollObserver{followPlayback=false;followLive=false})
+                    .overlay(alignment:.bottom){if !atLatest{latestButton.padding(.bottom,12)}}
+                    .onChange(of:searchJump){_,_ in if let hit=activeHit{DispatchQueue.main.async{withAnimation(.easeInOut(duration:0.22)){proxy.scrollTo(hit.id,anchor:.center)}}}}
+                    .onChange(of:latestJump){_,_ in DispatchQueue.main.async{withAnimation(.easeInOut(duration:0.22)){proxy.scrollTo("end",anchor:.bottom)}}}
+                    .onChange(of:followLive){_,enabled in if enabled && s.busy && !searching && reviewFilter == .all && s.editingID==nil{proxy.scrollTo("end",anchor:.bottom)}}
+                    .onAppear{if let id=activeHit?.id ?? s.editingID ?? jumpID{DispatchQueue.main.async{proxy.scrollTo(id,anchor:.center)}}}
                     .onChange(of:s.editingID){_,id in
                         if let id=id{DispatchQueue.main.async{proxy.scrollTo(id,anchor:.top)}}
                     }
@@ -4655,7 +4797,7 @@ struct StudioView:View {
                     }
                     .onChange(of:jumpToken){_,_ in if let id=jumpID{DispatchQueue.main.async{withAnimation(.easeInOut(duration:0.22)){proxy.scrollTo(id,anchor:.center)}}}}
                     .onChange(of:s.audio){_,_ in jumpID=nil}
-                    .onChange(of:s.segmentCount){_,_ in if followLive && s.busy && !s.playing && reviewFilter == .all && search.isEmpty && s.editingID==nil{proxy.scrollTo("end",anchor:.bottom)}}
+                    .onChange(of:s.segmentCount){_,_ in if atLatest{seenCount=s.segmentCount};if followLive && s.busy && !s.playing && reviewFilter == .all && search.isEmpty && s.editingID==nil{proxy.scrollTo("end",anchor:.bottom)}}
                     .onChange(of:s.processed){_,_ in if followLive && s.busy && !s.playing && reviewFilter == .all && search.isEmpty && s.editingID==nil{proxy.scrollTo("end",anchor:.bottom)}}
                     .onChange(of:s.readingSegmentID){_,id in
                         if followPlayback && search.isEmpty && reviewFilter == .all && s.editingID==nil,let id=id{proxy.scrollTo(id,anchor:.center)}
@@ -4665,6 +4807,7 @@ struct StudioView:View {
                     }
                     .onChange(of:followPlayback){_,enabled in
                         if enabled && search.isEmpty && reviewFilter == .all && s.editingID==nil,let id=s.readingSegmentID{proxy.scrollTo(id,anchor:.center)}
+                    }
                     }
                 }
             }
@@ -4772,6 +4915,7 @@ struct StudioView:View {
             .background(active || current || editing ? accent.opacity(0.15):approved ? Color.green.opacity(0.045):hoveredSegment==seg.id ? raised:surface,in:RoundedRectangle(cornerRadius:12))
             .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(active || current || editing ? accent.opacity(0.9):approved ? Color.green.opacity(0.45):s.edits[seg.id] != nil ? Color.orange.opacity(0.40):outline,lineWidth:1))
             .onHover{hoveredSegment=$0 ? seg.id:nil}
+            .playbackClickProbe("search-row-"+seg.id)
             .id(seg.id)
     }
     func segmentPlay(_ seg:LiveSegment,active:Bool)->some View{
@@ -4868,11 +5012,11 @@ struct StudioView:View {
             }
         }
     }
-    func highlightedSearchText(_ value:String)->Text{
+    func highlightedSearchText(_ value:String,id:String)->Text{
         var styled=AttributedString(value)
-        for match in TranscriptSearchMatch.ranges(search,in:value){
+        for (i,match) in TranscriptSearchMatch.ranges(search,in:value).enumerated(){
             if let lo=AttributedString.Index(match.lowerBound,within:styled),let hi=AttributedString.Index(match.upperBound,within:styled){
-                styled[lo..<hi].backgroundColor=Color.orange.opacity(0.35)
+                styled[lo..<hi].backgroundColor=Color.orange.opacity(activeHit==SearchHit(id:id,occurrence:i) ? 0.72:0.28)
                 styled[lo..<hi].foregroundColor=Color.primary
             }
         }
@@ -4934,7 +5078,7 @@ struct StudioView:View {
                 if editorSuggestionsExpanded{correctionSuggestions(seg)}
             }else{
                 Button{s.playSegment(seg)}label:{
-                    highlightedSearchText(s.segmentText(seg).isEmpty ? t("متن حذف شده","Text removed"):s.segmentText(seg))
+                    highlightedSearchText(s.segmentText(seg).isEmpty ? t("متن حذف شده","Text removed"):s.segmentText(seg),id:seg.id)
                         .font(font).lineSpacing(6)
                         .frame(maxWidth:.infinity,alignment:.leading)
                         .environment(\.layoutDirection,rtl ? .rightToLeft:.leftToRight)
@@ -6234,6 +6378,14 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
     var updateTimer:Timer?
     private var playbackKeyMonitor:Any?
     deinit{if let monitor=playbackKeyMonitor{NSEvent.removeMonitor(monitor)}}
+    @objc func focusTranscriptSearch(){
+        func find(_ v:NSView)->TranscriptSearchField?{
+            if let f=v as? TranscriptSearchField,f.isEnabled{return f}
+            for child in v.subviews{if let f=find(child){return f}}
+            return nil
+        }
+        if let root=window.contentView,let field=find(root){window.makeFirstResponder(field);field.selectText(nil)}
+    }
     @objc func checkForUpdates(){studio.page = .settings;studio.checkUpdates(manual:true)}
     var brandAccessory:NSTitlebarAccessoryViewController?
     @objc func toggleInspector(){studio.inspectorVisible.toggle()}
@@ -6286,6 +6438,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         let redo=editMenu.addItem(withTitle:studio.tr("انجام دوباره ویرایش","Redo edit"),action:#selector(SegmentNativeTextView.redoTranscriptEdit(_:)),keyEquivalent:"Z")
         redo.keyEquivalentModifierMask=[.command,.shift]
         editMenu.addItem(.separator())
+        editMenu.addItem(withTitle:studio.tr("جستجو در متن","Find in transcript"),action:#selector(focusTranscriptSearch),keyEquivalent:"f").target=self
         for (title,action,key) in [(studio.tr("برش","Cut"),#selector(NSText.cut(_:)),"x"),(studio.tr("کپی","Copy"),#selector(NSText.copy(_:)),"c"),(studio.tr("چسباندن","Paste"),#selector(NSText.paste(_:)),"v"),(studio.tr("انتخاب همه","Select All"),#selector(NSText.selectAll(_:)),"a")]{editMenu.addItem(withTitle:title,action:action,keyEquivalent:key)}
         editItem.submenu=editMenu
         let viewItem=NSMenuItem(title:studio.tr("نمایش","View"),action:nil,keyEquivalent:"");main.addItem(viewItem);let viewMenu=NSMenu(title:studio.tr("نمایش","View"))
@@ -6324,7 +6477,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         }
         toolbarObserver=studio.$fa.dropFirst().sink{[weak self] _ in DispatchQueue.main.async{self?.installMenu();self?.installBrand()}}
         window.center()
-        if studio.captureMode && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui") || CommandLine.arguments.contains("--test-word-timing-ui") || CommandLine.arguments.contains("--test-adaptive-v2-ui") || CommandLine.arguments.contains("--test-shared-player-ui") || CommandLine.arguments.contains("--test-loop-toggle") || CommandLine.arguments.contains("--test-notices-integration") || CommandLine.arguments.contains("--test-zero-length-player-ui")){
+        if studio.captureMode && (CommandLine.arguments.contains("--test-contextual-navigation-ui") || CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui") || CommandLine.arguments.contains("--test-word-timing-ui") || CommandLine.arguments.contains("--test-adaptive-v2-ui") || CommandLine.arguments.contains("--test-shared-player-ui") || CommandLine.arguments.contains("--test-loop-toggle") || CommandLine.arguments.contains("--test-notices-integration") || CommandLine.arguments.contains("--test-zero-length-player-ui")){
             window.orderBack(nil);window.contentView?.layoutSubtreeIfNeeded()
         }else{window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true);window.makeFirstResponder(host)}
         if !studio.captureMode{
@@ -6409,6 +6562,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             if CommandLine.arguments.contains("--test-editor-click-pause"){testEditorClickPause(folder);return}
             if CommandLine.arguments.contains("--test-focus-workspace-ui"){testFocusWorkspace(folder);return}
             if CommandLine.arguments.contains("--test-review-progress-ui"){testReviewProgressUI(folder);return}
+            if CommandLine.arguments.contains("--test-contextual-navigation-ui"){testContextualNavigation(folder);return}
             if CommandLine.arguments.contains("--test-continuous-reader"){testContinuousReader(folder);return}
             if CommandLine.arguments.contains("--test-review-integration"){
                 testReview(folder);return
@@ -7267,14 +7421,14 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
                 guard editor.string=="گیت منطقی و مدار",self.studio.reviewQuery=="منتقي" else{report("FAIL displayed edit");return}
                 self.capture(folder.appendingPathComponent("editor-history-fa.png"))
                 let saved=self.studio.finishEditing()
-                guard saved,self.studio.reviewQuery.isEmpty,self.studio.reviewFilterSelection == .unreviewed,self.studio.finishedSearchEditID==a.id,self.studio.editorHistory.undo.isEmpty,self.studio.reviewMatchingSegments.count==2 else{report("FAIL finish search reset: saved=\(saved) query=\(self.studio.reviewQuery) filter=\(self.studio.reviewFilterSelection) anchor=\(String(describing:self.studio.finishedSearchEditID)) history=\(self.studio.editorHistory.undo.count) matches=\(self.studio.reviewMatchingSegments.count) saveStatus=\(self.studio.saveStatus)");return}
+                guard saved,self.studio.reviewQuery=="منتقي",self.studio.reviewFilterSelection == .unreviewed,self.studio.finishedSearchEditID==a.id,self.studio.editorHistory.undo.isEmpty,self.studio.reviewVisibleSegments.count==2 else{report("FAIL preserve contextual search after editing: saved=\(saved) query=\(self.studio.reviewQuery) filter=\(self.studio.reviewFilterSelection) anchor=\(String(describing:self.studio.finishedSearchEditID)) history=\(self.studio.editorHistory.undo.count) matches=\(self.studio.reviewMatchingSegments.count) saveStatus=\(self.studio.saveStatus)");return}
                 self.studio.fa=false;self.studio.reviewQuery="Logic"
                 DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
                     self.capture(folder.appendingPathComponent("search-highlight-en.png"))
                     self.window.setContentSize(NSSize(width:800,height:620))
                     DispatchQueue.main.asyncAfter(deadline:.now()+0.4){
                         self.capture(folder.appendingPathComponent("toolbar-narrow.png"))
-                        report("PASS: native typing, Ctrl Z/Y and Cmd Z/Shift Z, undo/redo suggestion, editor sync, normalized search pin and finish reset, retained filter, FA/EN and compact layout")
+                        report("PASS: native typing, Ctrl Z/Y and Cmd Z/Shift Z, undo/redo suggestion, editor sync, normalized search pin and preserved query after save, retained filter, FA/EN and compact layout")
                     }
                 }
             }
@@ -7673,6 +7827,81 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             }
         }
     }
+    func testContextualNavigation(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("contextual-navigation-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
+        func after(_ work:@escaping()->Void){DispatchQueue.main.asyncAfter(deadline:.now()+0.75,execute:work)}
+        func find(_ v:NSView)->SegmentNativeTextView?{
+            if let text=v as? SegmentNativeTextView,text.accessibilityIdentifier()=="continuous-transcript-reader"{return text}
+            for child in v.subviews{if let text=find(child){return text}}
+            return nil
+        }
+        func reader()->SegmentNativeTextView?{window.contentView.flatMap(find)}
+        func press(_ id:String)->Bool{
+            self.window.contentView?.layoutSubtreeIfNeeded()
+            guard let probe=PlaybackClickProbeView.targets[id],probe.window===self.window,probe.bounds.width>0,probe.bounds.height>0 else{report("FAIL missing "+id);return false}
+            let point=probe.convert(NSPoint(x:probe.bounds.midX,y:probe.bounds.midY),to:nil)
+            for type in [NSEvent.EventType.leftMouseDown,.leftMouseUp]{
+                guard let e=NSEvent.mouseEvent(with:type,location:point,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:self.window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:type == .leftMouseDown ? 1:0) else{report("FAIL mouse event");return false}
+                NSApp.postEvent(e,atStart:false)
+            }
+            return true
+        }
+        func visible(_ id:String)->Bool{
+            guard let probe=PlaybackClickProbeView.targets["search-row-"+id],probe.window===window else{return false}
+            return !probe.visibleRect.isEmpty
+        }
+        func alpha(_ index:Int)->CGFloat{
+            guard let r=reader(),let storage=r.textStorage else{return -1}
+            let hits=TranscriptSearchMatch.ranges("needle",in:r.string)
+            guard hits.indices.contains(index) else{return -1}
+            return (storage.attribute(.backgroundColor,at:NSRange(hits[index],in:r.string).location,effectiveRange:nil) as? NSColor)?.alphaComponent ?? -1
+        }
+        var rows:[LiveSegment]=[]
+        for i in 0..<65{
+            let start=Double(i)*2
+            let value:String
+            if i==0{value="needle needle first"}
+            else if i==40{value="needle distant"}
+            else{value="Context row \(i): background information that must remain visible."}
+            rows.append(LiveSegment(id:"row-\(i)",start:start,end:start+2,text:value,language:"en"))
+        }
+        studio.fa=false;studio.jobLanguage="en";studio.page = .transcript;studio.inspectorVisible=false
+        studio.reviewToolsVisible=false;studio.playbackCaptionVisible=false;studio.completed=rows
+        studio.reviewQuery="needle"
+        after{
+            guard visible("row-0"),visible("row-1"),press("search-next") else{report("FAIL initial contextual segments");return}
+            after{
+                guard visible("row-0"),press("search-next") else{report("FAIL duplicate occurrence in first row");return}
+                after{
+                    guard visible("row-40"),press("search-prev") else{report("FAIL jump to distant segmented match");return}
+                    after{
+                        guard visible("row-0"),press("search-latest") else{report("FAIL previous segmented match or latest button");return}
+                        after{
+                            guard self.studio.reviewQuery.isEmpty,visible("row-64") else{report("FAIL segmented return to latest");return}
+                            self.studio.reviewModeContinuous=true;self.studio.reviewQuery="needle"
+                            after{
+                                guard alpha(0)>alpha(1),alpha(1)>0,alpha(2)>0,press("search-next") else{report("FAIL first continuous highlight");return}
+                                after{
+                                    guard alpha(1)>alpha(0),press("search-next") else{report("FAIL next continuous occurrence");return}
+                                    after{
+                                        guard alpha(2)>alpha(1),let r=reader(),r.string.contains(rows[1].text),press("search-prev") else{report("FAIL distant continuous match");return}
+                                        after{
+                                            guard alpha(1)>alpha(2),press("search-latest") else{report("FAIL previous continuous match or latest button");return}
+                                            after{
+                                                guard self.studio.reviewQuery.isEmpty,let r=reader(),let sc=r.enclosingScrollView,sc.contentView.bounds.maxY>=r.frame.height-25 else{report("FAIL continuous return to latest");return}
+                                                self.capture(folder.appendingPathComponent("contextual-latest.png"))
+                                                report("PASS actual previous/next buttons, duplicate occurrences, distant row, surrounding records, continuous highlights and return to latest in both modes")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     func testContinuousReader(_ folder:URL){
         func report(_ value:String){try? value.write(to:folder.appendingPathComponent("continuous-reader-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
         func find(_ v:NSView)->SegmentNativeTextView?{
@@ -7741,8 +7970,8 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
                     self.window.setContentSize(NSSize(width:1380,height:860));self.studio.fa=false
                     self.studio.reviewQuery="اصلاح‌شده"
                     DispatchQueue.main.asyncAfter(deadline:.now()+0.5){
-                        let filtered=TranscriptExport.clean(self.studio.reviewMatchingSegments,self.studio.edits)
-                        guard filtered==edits[c.id]!+"\n",verify(filtered,true) != nil,self.studio.completed==original+[added],self.studio.edits==edits else{report("FAIL filter or source mutated");return}
+                        let full=TranscriptExport.clean(self.studio.reviewVisibleSegments,self.studio.edits)
+                        guard let reader=verify(full,true),reader.textStorage?.attribute(.backgroundColor,at:(full as NSString).range(of:"اصلاح‌شده").location,effectiveRange:nil) != nil,self.studio.completed==original+[added],self.studio.edits==edits else{report("FAIL filter or source mutated");return}
                         self.capture(folder.appendingPathComponent("continuous-fa-english-ui.png"))
                         self.studio.reviewQuery="";self.studio.jobLanguage="en"
                         self.studio.completed=[LiveSegment(id:"english",start:0,end:3,text:"The logic circuit has 4 inputs. Verilog HDL preserves 1010 and JSON.",language:"en")]
@@ -7752,7 +7981,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
                             self.capture(folder.appendingPathComponent("continuous-en.png"))
                             self.studio.reviewQuery="no match"
                             DispatchQueue.main.asyncAfter(deadline:.now()+0.4){
-                                guard let root=self.window.contentView,find(root)==nil else{report("FAIL empty filter");return}
+                                guard verify(TranscriptExport.clean(self.studio.reviewVisibleSegments,self.studio.edits),false) != nil else{report("FAIL no-match context");return}
                                 report("PASS: long mixed RTL document, correct logical copy, live append preserves selection and scroll, narrow/wide, RTL independent of UI language, LTR, filters/exclusion/edits and no transcript mutation")
                             }
                         }
@@ -8386,6 +8615,23 @@ if CommandLine.arguments.contains("--test-editor-rewind"){
     precondition(Studio.clampedEditorRewind(31)==30)
     print("PASS rewind range and defaults");exit(0)
 }
+if CommandLine.arguments.contains("--test-contextual-search"){
+    let text="گِيت، گیت و نیم‌فاصله؛ Logic logic"
+    precondition(TranscriptSearchMatch.ranges("گیت",in:text).count==2)
+    precondition(TranscriptSearchMatch.ranges("نیم فاصله",in:text).count==1)
+    precondition(TranscriptSearchMatch.ranges("نیمفاصله",in:text).count==1)
+    precondition(TranscriptSearchMatch.ranges("LOGIC",in:text).count==2)
+    precondition(TranscriptSearchMatch.ranges("not found",in:text).isEmpty)
+    precondition(TranscriptSearchMatch.ranges(" ",in:text).isEmpty)
+    precondition(TranscriptSearchMatch.ranges(".",in:"a.b").count==1)
+    let a=LiveSegment(id:"a",start:0,end:1,text:"مدار مدار",language:"fa")
+    let b=LiveSegment(id:"b",start:1,end:2,text:"متن اطراف",language:"fa")
+    let c=LiveSegment(id:"c",start:2,end:3,text:"مدار",language:"fa")
+    let full=TranscriptExport.clean([a,b,c],[:])
+    precondition(full.contains(b.text) && TranscriptSearchMatch.ranges("مدار",in:full).count==3)
+    print("PASS contextual search: original ranges, Persian diacritics and joiners, case, repeated occurrences, literal regex punctuation, surrounding text")
+    exit(0)
+}
 if CommandLine.arguments.contains("--test-editor-history"){
     var h=EditorHistory();h.record("a");h.record("b")
     precondition(h.backward("c")=="b" && h.backward("b")=="a" && h.backward("a")==nil)
@@ -8591,5 +8837,5 @@ if CommandLine.arguments.contains("--test-timecode"){
 let app=NSApplication.shared
 let delegate=AppDelegate()
 app.delegate=delegate
-app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui") || CommandLine.arguments.contains("--test-word-timing-ui") || CommandLine.arguments.contains("--test-adaptive-v2-ui") || CommandLine.arguments.contains("--test-shared-player-ui") || CommandLine.arguments.contains("--test-loop-toggle") || CommandLine.arguments.contains("--test-notices-integration") || CommandLine.arguments.contains("--test-zero-length-player-ui")) ? .accessory:.regular)
+app.setActivationPolicy(CommandLine.arguments.contains("--capture-ui") && (CommandLine.arguments.contains("--test-contextual-navigation-ui") || CommandLine.arguments.contains("--test-continuous-reader") || CommandLine.arguments.contains("--test-review-progress-ui") || CommandLine.arguments.contains("--test-focus-workspace-ui") || CommandLine.arguments.contains("--test-editor-click-pause") || CommandLine.arguments.contains("--test-smart-review-ui") || CommandLine.arguments.contains("--test-dictionary-ui") || CommandLine.arguments.contains("--test-dictionary-grid-ui") || CommandLine.arguments.contains("--test-editor-history-ui") || CommandLine.arguments.contains("--test-editor-miniplayer-ui") || CommandLine.arguments.contains("--test-project-workspace-ui") || CommandLine.arguments.contains("--test-next-edit-ui") || CommandLine.arguments.contains("--test-word-timing-ui") || CommandLine.arguments.contains("--test-adaptive-v2-ui") || CommandLine.arguments.contains("--test-shared-player-ui") || CommandLine.arguments.contains("--test-loop-toggle") || CommandLine.arguments.contains("--test-notices-integration") || CommandLine.arguments.contains("--test-zero-length-player-ui")) ? .accessory:.regular)
 app.run()
