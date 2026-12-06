@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.12.5 — Consistent processing controls
+
+- Reuse the full-width enhancement segmented control for processing profiles, with equal-sized buttons and matching selection styling.
+- Localize model-loading acceleration guidance for internal, external and unavailable/unknown model locations. Avoid redundant caching of internal models without changing the saved preference for external models.
+
 ## 2.12.4 — Responsive processing and model startup
 
 - Keep start, pause and stop controls exclusively in the processing inspector, even while the inspector is hidden.

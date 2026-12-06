@@ -1110,6 +1110,17 @@ enum TranscriptExport {
 struct MediaEvent: Decodable {let duration:Double;let start:Double;let requested:String}
 struct CommitEvent: Decodable {let segments:[LiveSegment];let processed:Double;let language:String;let seconds:Double}
 enum JobState { case idle, loading, running, stopping, done, stopped, failed }
+enum ModelStorageLocation:Equatable{
+    case internalStorage,externalStorage,unknown
+    init(_ isInternal:Bool?){
+        switch isInternal{case true?:self = .internalStorage;case false?:self = .externalStorage;case nil:self = .unknown}
+    }
+    static func locate(_ file:URL?)->Self{
+        guard let file=file,FileManager.default.fileExists(atPath:file.path) else{return .unknown}
+        return Self((try? file.resourceValues(forKeys:[.volumeIsInternalKey]))?.volumeIsInternal)
+    }
+    var cacheApplicable:Bool{self != .internalStorage}
+}
 enum ProcessingProfile:String,CaseIterable,Identifiable{
     case light,balanced,fast
     var id:String{rawValue}
@@ -1170,7 +1181,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.12.4"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.12.5"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -1288,6 +1299,10 @@ final class Studio: ObservableObject {
     @Published private(set) var startupFraction:Double?
     private var jobControlURL:URL?
     static var modelCacheURL:URL{FileManager.default.urls(for:.cachesDirectory,in:.userDomainMask)[0].appendingPathComponent("Whisper Local/VerifiedModels",isDirectory:true)}
+    var selectedModelStorage:ModelStorageLocation{
+        guard modelLocations.indices.contains(model),files.indices.contains(model),let folder=modelLocations[model] else{return .unknown}
+        return ModelStorageLocation.locate(folder.appendingPathComponent(files[model]))
+    }
     var heavyModelRisk:Bool{
         guard sizes.indices.contains(model) else{return false}
         let memory=Double(ProcessInfo.processInfo.physicalMemory)
@@ -2582,7 +2597,7 @@ final class Studio: ObservableObject {
         guard let audio=audio,!busy,!downloadBusy,!previewActive,!cacheClearing else{return}
         guard FileManager.default.fileExists(atPath:audio.path) else{fail(tr("فایل صوتی در دسترس نیست.","Media is unavailable."));return}
         refresh()
-        guard dependenciesReady,volumeReady,selectedReady,let resolved=modelLocations[model] else{fail(tr("مدل یا حافظه اکسترنال آماده نیست.","The model or external drive is not ready."));return}
+        guard dependenciesReady,volumeReady,selectedReady,let resolved=modelLocations[model] else{fail(tr("مدل یا محل ذخیره‌سازی آن آماده نیست.","The model or its storage location is not ready."));return}
         guard let seconds=resume ? checkpoint:parseStart(),duration<=0 || seconds<duration else{fail(tr("زمان شروع معتبر نیست.","Invalid start time."));return}
         let task=Process(),pipe=Pipe()
         task.executableURL=URL(fileURLWithPath:Self.runtime)
@@ -6028,35 +6043,53 @@ struct StudioView:View {
         }
     }
     var processingPowerPanel:some View{
-        VStack(alignment:.leading,spacing:10){
-            Label(t("توان پردازش","Processing power"),systemImage:"gauge.with.dots.needle.67percent").font(uiFont(13,.semibold))
-            Picker("",selection:Binding(get:{s.processingProfile},set:{s.setProcessingProfile($0)})){
-                ForEach(ProcessingProfile.allCases){value in Text(profileName(value)).tag(value)}
-            }.labelsHidden().pickerStyle(.segmented).font(uiFont(11))
-            let description=s.processingProfile == .light ? t("یک رشته CPU، اولویت پایین‌تر و مکث کوتاه بین قطعه‌ها.","One CPU thread, lower scheduling priority and brief breaks between chunks."):s.processingProfile == .balanced ? t("دو رشته CPU؛ رفتار استاندارد با شتاب‌دهی Metal.","Two CPU threads; standard Metal-accelerated processing."):t("تا هشت رشته CPU و اولویت بالاتر؛ سرعت به مدل و GPU بستگی دارد.","Up to eight CPU threads and higher priority; speed depends on model and GPU.")
-            Text(description).font(uiFont(11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-            if s.busy,let active=s.appliedProcessingProfile,active != s.processingProfile{
-                Label(t("تغییر توان از قطعه بعدی","Applies from the next chunk"),systemImage:"clock").font(uiFont(11)).foregroundStyle(accent)
-            }
-            if s.heavyModelRisk{
-                Label(t("این مدل نسبت به RAM دستگاه سنگین است؛ برای کار همزمان حالت کم‌فشار را امتحان کنید.","This model is large relative to device RAM; try Gentle for multitasking."),systemImage:"info.circle").font(uiFont(11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-            }
-            Divider()
-            Toggle(isOn:$s.fastModelCache){
-                Text(t("شروع سریع با کش SSD","Fast startup with SSD cache")).font(uiFont(12,.medium))
-            }.toggleStyle(.switch).disabled(s.busy || s.autoStarting || s.cacheClearing || s.previewActive)
-            Text(t("اختیاری: فقط یک مدل تاییدشده روی SSD داخلی نگه داشته می‌شود. اصل مدل روی فلش می‌ماند و حداقل ۱۰ گیگابایت فضای آزاد برای سیستم رزرو می‌شود.","Optional: keep one verified model on internal SSD. Originals stay on the external drive, with at least 10 GiB of internal space reserved.")).font(uiFont(10)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-            if s.cachedModelBytes>0 || s.cacheClearing{
-                HStack{
-                    Text(prettyBytes(s.cachedModelBytes)).font(uiFont(11)).foregroundStyle(.secondary)
-                    Spacer(minLength:0)
-                    Button(t("پاک کردن کش","Clear cache")){s.clearModelCache()}.buttonStyle(.borderless).font(uiFont(11))
-                        .disabled(s.busy || s.autoStarting || s.cacheClearing || s.previewActive)
+        let storage=s.selectedModelStorage
+        return VStack(alignment:.leading,spacing:12){
+            VStack(alignment:.leading,spacing:8){
+                Label(t("توان پردازش","Processing power"),systemImage:"gauge.with.dots.needle.67percent").font(uiFont(13,.semibold))
+                FullWidthSegments(values:s.fa ? Array(ProcessingProfile.allCases.reversed()):ProcessingProfile.allCases,
+                    selection:Binding(get:{s.processingProfile},set:{s.setProcessingProfile($0)}),
+                    label:{profileName($0)},font:uiFont(12,.medium),accessibilityTitle:t("توان پردازش","Processing power"))
+                let description=s.processingProfile == .light ? t("فشار کمتر روی CPU؛ مناسب کار همزمان با برنامه‌های دیگر.","Less CPU pressure; suited to working in other apps."):s.processingProfile == .balanced ? t("تعادل سرعت و مصرف منابع؛ پیشنهاد برای استفاده روزمره.","A balance of speed and resource use; recommended for everyday work."):t("اولویت با سرعت پردازش؛ مصرف منابع ممکن است بیشتر شود.","Prioritize processing speed; resource use may increase.")
+                Text(description).font(uiFont(11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                if s.busy,let active=s.appliedProcessingProfile,active != s.processingProfile{
+                    Label(t("تغییر توان از قطعه بعدی","Applies from the next chunk"),systemImage:"clock").font(uiFont(11)).foregroundStyle(accent)
+                }
+                if s.heavyModelRisk{
+                    Label(t("این مدل نسبت به حافظه دستگاه سنگین است. اگر سیستم کند شد، حالت کم‌فشار را امتحان کنید.","This model is large relative to available device memory. If the system feels slow, try Gentle."),systemImage:"info.circle").font(uiFont(11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                 }
             }
-            if s.cacheBypassed{Text(t("کش در دسترس نبود؛ پردازش با مدل اصلی ادامه یافت.","Cache unavailable; using the original model.")).font(uiFont(11)).foregroundStyle(.orange)}
+            Divider()
+            VStack(alignment:.leading,spacing:8){
+                Toggle(isOn:Binding(get:{storage.cacheApplicable && s.fastModelCache},set:{s.fastModelCache=$0})){
+                    Text(t("شتاب‌دهی بارگذاری مدل","Model loading acceleration")).font(uiFont(12,.medium)).fixedSize(horizontal:false,vertical:true)
+                }.toggleStyle(.switch).disabled(!storage.cacheApplicable || s.busy || s.autoStarting || s.cacheClearing || s.previewActive)
+                switch storage{
+                case .internalStorage:
+                    Label(t("مدل روی حافظه داخلی است","Model is on internal storage"),systemImage:"internaldrive").font(uiFont(11,.medium)).foregroundStyle(accent)
+                    Text(t("مدل مستقیما از محل فعلی بارگذاری می‌شود؛ نیازی به ساخت نسخه تکراری روی حافظه داخلی نیست. بهینه‌سازی شروع پردازش همچنان فعال است.","The model loads directly from its current location, without a duplicate on internal storage. Other startup optimizations remain active.")).font(uiFont(11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                case .externalStorage:
+                    Label(t("مدل روی حافظه خارجی است","Model is on external storage"),systemImage:"externaldrive").font(uiFont(11,.medium)).foregroundStyle(accent)
+                    Text(t("در صورت فعال بودن، یک نسخه تاییدشده از مدل موقتا روی حافظه داخلی نگه داشته می‌شود تا بارگذاری‌های بعدی سریع‌تر شوند.","When enabled, one verified model is temporarily cached on internal storage to speed up subsequent loads.")).font(uiFont(11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                case .unknown:
+                    Text(t("اگر مدل روی حافظه خارجی یا کندتر باشد، برنامه می‌تواند یک نسخه تاییدشده از آن را موقتا روی حافظه داخلی نگه دارد. محل مدل هنگام آماده بودن آن بررسی می‌شود.","For models on external or slower storage, the app can cache a verified copy on internal storage. The location is checked when the model is ready.")).font(uiFont(11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                }
+                if storage.cacheApplicable{
+                    Text(t("اختیاری · فایل اصلی بدون تغییر می‌ماند؛ حداقل ۱۰ گیبی‌بایت فضای آزاد برای سیستم حفظ می‌شود.","Optional · The original stays unchanged; at least 10 GiB of free space is reserved for the system.")).font(uiFont(10)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                }
+                if s.cachedModelBytes>0 || s.cacheClearing{
+                    HStack{
+                        Text(t("فضای کش: ","Cache used: ")+prettyBytes(s.cachedModelBytes)).font(uiFont(11)).foregroundStyle(.secondary)
+                        Spacer(minLength:0)
+                        Button(t("پاک کردن کش","Clear cache")){s.clearModelCache()}.buttonStyle(.borderless).font(uiFont(11))
+                            .disabled(s.busy || s.autoStarting || s.cacheClearing || s.previewActive)
+                    }
+                }
+                if s.cacheBypassed && s.busy{Text(t("کش در دسترس نبود؛ پردازش با مدل اصلی ادامه یافت.","Cache unavailable; using the original model.")).font(uiFont(11)).foregroundStyle(.orange)}
+            }
         }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
-        .background(raised.opacity(0.5),in:RoundedRectangle(cornerRadius:11))
+        .background(raised,in:RoundedRectangle(cornerRadius:11))
+        .overlay(RoundedRectangle(cornerRadius:11).strokeBorder(outline))
         .accessibilityIdentifier("processing-power-panel")
     }
     var inspector:some View{
@@ -8870,6 +8903,18 @@ if CommandLine.arguments.contains("--test-correction-memory"){
     precondition(newer.validWords.count==1)
     precondition(try! JSONDecoder().decode(LiveSegment.self,from:JSONEncoder().encode(newer))==newer)
     print("PASS local correction learner, deduplication, conflict suppression, word boundaries, persistence, legacy and timed segments");exit(0)
+}
+if CommandLine.arguments.contains("--test-model-storage-ui"){
+    precondition(ModelStorageLocation(true) == .internalStorage)
+    precondition(ModelStorageLocation(false) == .externalStorage)
+    precondition(ModelStorageLocation(nil) == .unknown)
+    precondition(!ModelStorageLocation(true).cacheApplicable)
+    precondition(ModelStorageLocation(false).cacheApplicable && ModelStorageLocation(nil).cacheApplicable)
+    precondition(ModelStorageLocation.locate(nil) == .unknown)
+    precondition(ModelStorageLocation.locate(URL(fileURLWithPath:"/nonexistent-whisper-"+UUID().uuidString)) == .unknown)
+    precondition(ProcessingProfile.allCases == [.light,.balanced,.fast])
+    print("PASS model storage classification, cache applicability, missing model, profile order")
+    exit(0)
 }
 if CommandLine.arguments.contains("--test-workspace-visibility"){
     var count=0
