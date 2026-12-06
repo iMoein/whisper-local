@@ -1,92 +1,58 @@
 # Whisper Local
 
-**Open-source, private transcription studio for Apple Silicon macOS.** Developed at [imoein.com](https://imoein.com).
+**Private, on-device transcription and editing for Apple Silicon Macs.**
 
-[فارسی](README.fa.md) · [Website](https://whisper.imoein.com) · [Releases](https://github.com/iMoein/whisper-local/releases) · [Issues](https://github.com/iMoein/whisper-local/issues)
+[فارسی](README.fa.md) · [Website](https://whisper.imoein.com/en/) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/iMoein/whisper-local/issues)
 
-Whisper Local converts audio and video speech to timestamped text on your Mac without a cloud transcription service. It has a bilingual, native SwiftUI interface with Persian RTL and English LTR layouts, and uses the Metal-accelerated whisper.cpp engine.
+[![Download latest release](https://img.shields.io/github/v/release/iMoein/whisper-local?label=Download&style=flat-square)](https://github.com/iMoein/whisper-local/releases/latest)
+[![License](https://img.shields.io/github/license/iMoein/whisper-local?style=flat-square)](LICENSE)
 
-## Version 2.12.4 — Responsive processing (local development)
+Turn audio and video into timestamped text, review it against the original recording, and export your work without sending recordings to a cloud transcription service. A native SwiftUI interface supports Persian RTL and English LTR; whisper.cpp runs locally with Apple Metal acceleration.
 
-Choose Gentle, Balanced or Fast CPU scheduling in the processing inspector, including during transcription. macOS pressure events can prompt a switch. Startup shows checksum progress and model-loading phases; an optional one-model SSD cache can reduce repeated external-drive reads. The Stop control stays exclusively in the inspector.
+## Download and install
 
-## Version 2.12.3 — Contextual search and smart scrolling (local development)
+**[Download Whisper Local 2.12.5 for Apple Silicon](https://github.com/iMoein/whisper-local/releases/tag/v2.12.5)** · [All releases](https://github.com/iMoein/whisper-local/releases)
 
-Search is pinned at the top of the sidebar. Matching occurrences are highlighted in the full transcript; navigate using Previous/Next or Enter/Shift+Enter. Return to the latest segment with a floating button. Search and manual scrolling suspend automatic following.
+- Apple Silicon (ARM64); macOS 14.0 deployment target. Intel and Windows are not supported by this release.
+- No Python, FFmpeg, Homebrew or developer tools required for installation.
+- Models are separate downloads; internet is required to obtain them, not to transcribe.
 
-## Version 2.12.2 — Playback for zero-duration segments
+1. Download the DMG and its SHA-256 manifest from the release, verify the checksum, and drag the app into Applications.
+2. Open the app and download a model, or register an existing compatible model folder.
+3. Choose an audio or video file, speech language and optional start time, then start transcription.
 
-Rows with identical raw start and end times now have an explicitly estimated listening range derived from nearby timestamps. Both the row play button and mini-player remain usable, without rewriting the transcript or its original timestamps.
+The app is locally (ad-hoc) signed, not Developer ID signed or notarized. macOS may require explicit approval in Privacy & Security. Only approve trusted builds; do not disable Gatekeeper globally. Clean installation on macOS 14 and a separate Mac has not been independently verified.
 
-[Download 2.12.2](https://github.com/iMoein/whisper-local/releases/tag/v2.12.2) · [Changelog](CHANGELOG.md)
+## What's new in 2.12.5
 
-## Version 2.12.1 — Shared playback and docked notifications
+Includes the improvements developed in 2.12.3 and 2.12.4:
 
-The main and in-editor players share playback state and position. The main waveform addresses the entire recording; the mini-player addresses the edited segment. In-app notifications appear at the lower sidebar-adjacent corner above playback controls, following the interface direction.
+- **Contextual search:** persistent search above sidebar navigation; highlights in the full transcript, match count, previous/next navigation, Persian spelling normalization and keyboard shortcuts.
+- **Smart scrolling:** stop following live text while reading earlier records; return to the newest text using a floating control.
+- **Processing power:** Gentle, Balanced and Fast profiles with matching full-width controls. Change CPU scheduling at chunk boundaries; macOS memory or thermal pressure can prompt a switch.
+- **Model startup:** real verification progress, separate model-loading stage and concurrent preparation of the first raw audio chunk. Optional verified SSD cache for models on external storage; location-aware guidance prevents unnecessary duplicate copies of internal models.
+- Start, resume and stop controls stay exclusively in the processing inspector.
 
-[Download the patch](https://github.com/iMoein/whisper-local/releases/tag/v2.12.1) · [Changelog](CHANGELOG.md)
+[Full release history](CHANGELOG.md)
 
-## Version 2.12.0 — Adaptive Engine V2
+## Features
 
-[Download 2.12.0](https://github.com/iMoein/whisper-local/releases/tag/v2.12.0) · [Technical documentation](docs/adaptive-engine-v2.md) · [Website gallery](https://whisper.imoein.com/en/)
-
-Local SQLite memory, project domains, conservative Persian spelling/sound candidates, reviewed evidence and user feedback. The learning dashboard measures recorded decisions and evaluates independent approved project segments without importing them. No automatic changes, neural weights or calibrated confidence claims.
-
-## Version 2.11.0 — Adaptive corrections and word selection
-
-A local nearest-neighbour context model learns from saved correction examples and ranks suggestions; click a timed word to select its uniquely aligned edited text and pause at its audio position. No automatic changes or Whisper weight training.
-
-## Version 2.10.2 — Follow original word timing
-
-Collapse or expand the original word timeline, automatically follow the active word, and display timestamps in the app typeface. Correction memory remains a local suggestion system; model weights are not retrained.
-
-## Version 2.10.1 — Faster review and recent projects
-
-Save and edit the next segment without closing the editor manually. Recent projects show their saved path and provide Finder reveal and confirmed Move to Trash.
-
-A paginated correction library, persistent search and review sidebar, playback keyboard shortcuts, and a welcome workspace listing recent saved projects.
-
-The segment editor has a scrubber and adjustable automatic rewind (0–30 seconds). Restore/exclude actions require confirmation; transcript search and collapsed review progress are available in the sidebar.
-
-Undo and redo within an editing session with Ctrl+Z/Y or Cmd+Z/Shift+Z, highlight search results, clear the query after finishing a changed edit, and expand replacement suggestions only when needed. Jump and Export use the shared popover style.
-
-The three editing playback controls share one style. The replacement panel supports repeated phrases and common Persian/Arabic spelling variants; each click replaces one occurrence, never automatically.
-
-Saved phrases now use a responsive 1–4-column grid with compact controls and a dedicated edit sheet, preserving the current search and filter. Learning settings and add form can be expanded as needed.
-
-The redesigned dictionary learns multiple short substitutions after a successful project save (approval is not required). Earlier saved edits are recovered on project open or via the import button. Learning and suggestion display are independent; suggestions are never applied automatically. Native RTL/LTR fields, rule management and full-width pages match the studio. The learner remains local and rule-based.
-
-Outside-click resume replays up to five seconds within the active segment. Experimental Whisper token-derived word timing is available for newly transcribed segments; missing timings and older projects remain untimed. The local Corrections page learns short phrase replacements from saved edits, supports manual rules and explicit suggestions. No cloud requests or neural model retraining.
-
-Click inside an active editor to pause audio; use the segment play button to continue from the same position. The pause-on-click option can be disabled independently of looping.
-
-Completed transcription details collapse into a header control. Review filters, progress and search can be hidden without leaving the editor; stop controls remain available while processing.
-
-Review progress uses committed speech duration rather than record count. Approved and excluded intervals count as reviewed; edited but unapproved intervals remain pending. A clickable full-file timeline shows status, position and first/next pending navigation. Silence and untranscribed audio do not affect the review percentage.
-
-Continuous transcript now uses a selectable native text reader with explicit RTL/LTR paragraphs, keeping original text, copy order, filters and live updates intact.
-
-The patch fixes clipping in long Persian/mixed-direction editing, expands the editor to the full card width, adds a persistent loop-while-editing toggle and uses the same native choice popover for playback speed.
-
-Whisper Local is publicly distributed through GitHub Releases. Feedback and bug reports are welcome through [Issues](https://github.com/iMoein/whisper-local/issues).
-
-[Development roadmap](ROADMAP.md) · [Self-contained issue #1](https://github.com/iMoein/whisper-local/issues/1)
+| Area | Capabilities |
+| --- | --- |
+| Transcription | Local Metal acceleration, live segments, language detection, checkpoints, elapsed time and ETA |
+| Editing | Timestamped segment playback, looping, mini-player, undo/redo, save-and-next, approximate original word timing |
+| Review | Approve or exclude segments, duration-based review progress, continuous text, contextual search |
+| Corrections | Local rule and context suggestions from saved edits; never applied automatically |
+| Audio | Native DSP, DeepFilterNet 3 or experimental Hybrid; listen to and compare original/enhanced samples |
+| Models | Multiple folders, resumable downloads, SHA-256 verification, local model preparation |
+| Projects | Reopen saved .whisper.json projects, resume at committed checkpoints, export TXT/SRT/LOG |
+| Interface | Persian/English, RTL/LTR, light/dark, resizable sidebar, CPU/memory/swap/thermal monitoring |
 
 ## Screenshots — version 2.12.0
 
-Actual app views from an isolated demonstration workspace, free of transient notifications and personal projects. Demo transcripts and dashboard counters are illustrative, not real-world accuracy measurements.
+The following gallery shows actual app screens from an earlier release, using isolated demonstration data. Counters and transcripts are illustrative, not accuracy benchmarks.
 
-![Timed-word editor with mini-player, correction suggestions and Save & Next](docs/screenshots/whisper-editor-en-dark.png)
-
-![Adaptive Engine V2 local learning and evaluation dashboard](docs/screenshots/whisper-adaptive-en-dark.png)
-
-![Recent projects with file locations and management controls](docs/screenshots/whisper-welcome-en-dark.png)
-
-![Speech-duration review progress](docs/screenshots/whisper-review-en-dark.png)
-
-![Model library](docs/screenshots/whisper-models-en-dark.png)
-
-![Real original/enhanced audio sample comparison](docs/screenshots/whisper-enhancement-comparison-en-dark.png)
+![Whisper Local timed-word editor](docs/screenshots/whisper-editor-en-dark.png)
 
 | Screen | Light | Dark |
 | --- | --- | --- |
@@ -102,43 +68,21 @@ Actual app views from an isolated demonstration workspace, free of transient not
 | Monitoring | [Light](docs/screenshots/whisper-monitor-en-light.png) | [Dark](docs/screenshots/whisper-monitor-en-dark.png) |
 | About | [Light](docs/screenshots/whisper-about-en-light.png) | [Dark](docs/screenshots/whisper-about-en-dark.png) |
 
-[Persian screenshots](README.fa.md) · [All screenshots](docs/screenshots/) · [Website gallery](https://whisper.imoein.com/en/#screenshots)
+[Persian screenshots](README.fa.md) · [Full gallery](docs/screenshots/)
 
-If Whisper Local is useful, [star the project](https://github.com/iMoein/whisper-local), [share feedback](https://github.com/iMoein/whisper-local/issues/new), or [contribute](https://github.com/iMoein/whisper-local/fork).
+## Working with transcripts
 
-## Features
+Use Command+F to search, Enter or Shift+Enter to navigate matches. Review filters remain independent of text search. Click a segment to listen to its time range; edit and save locally or move to the next segment. Exclusion is reversible and does not change original media or raw text. Editing an approved segment resets its approval.
 
-- Minimal native SwiftUI workspace with persistent sidebar navigation, resizable settings inspector, consistent page widths and a centered masked time field.
-- System light/dark appearance, Vazirmatn for Persian and San Francisco for English.
-- Persian (default) or selectable speech language, including automatic detection. Interface language and speech language are independent; transcription does not translate audio.
-- Import or drag/drop audio/video; single masked HH:MM:SS start-time input with validation; supports Persian and Latin digits.
-- Searchable language selection and full-row model/language controls. Persian UI uses Vazirmatn for numeric counters as well as text.
-- Model library, in-app downloads with pause/resume, retries, disk-space checks and SHA-256 verification. Download & transcribe downloads the selected missing model with explicit user approval, verifies it, and starts the requested transcription.
-- Multiple registered model folders with a separate default download location; adding or removing references never deletes model files. Existing compatible models can be reused.
-- Apple Metal acceleration; one transcription job at a time.
-- Live segment previews from whisper.cpp callbacks, committed text, language detection, audio covered/remaining, wall-clock time and estimated processing time.
-- Search and copy the transcript, follow live updates, seek the native media player to timestamps, and export TXT/SRT/LOG. Completed chunks remain after stopping. Provisional text may be revised before a chunk is committed.
+Completed chunks are saved to a .whisper.json project. Resume continues from the last committed 60-second boundary, reprocessing only the incomplete chunk; keep the source media and model available. Restart creates a separate project. Export clean text or edited subtitles using the toolbar. Word timings are approximate and only available when the source has timing data.
 
-- Real audio waveform, playback speed and volume controls, continuous transcript view and segment editing.
-- On-device resource monitoring: CPU, process RSS, system memory estimate, swap, disk capacity and macOS thermal state, updated every three seconds. GPU utilization, watts and sensor temperature are not measured.
+## Performance and privacy
 
-## Transcription and editing studio
+Gentle reduces CPU threads and scheduling priority, adding short breaks between chunks. Balanced is the default; Fast prioritizes CPU work. Metal stays enabled in all three modes. Lower CPU pressure does not guarantee lower GPU or model memory usage. Large models may be demanding on 8 GB Macs.
 
-Click a transcript segment or its play button to play its original time range; playback stops at the end of that segment. Pencil edits committed text, and the restore control returns it to the original. Each segment has start/end timestamps. Edits are automatically saved to a local `.whisper.json` project alongside raw TXT/SRT files. Reopen a project from File → Open project; its original media must remain accessible at the saved path. Export clean continuous TXT or edited SRT from the transcript toolbar. Stop and reopen a project, then choose Resume transcription to continue at the last committed 60-second chunk boundary, retaining previous text and edits. The incomplete chunk is reprocessed. The original source file and model must remain available. Restart from beginning preserves the previous project and creates separate output files. Segment-level timing is always retained; approximate original-word timestamps are available for segments with token timing data.
+Optional model caching keeps at most one verified model on internal storage, leaving original files unchanged and reserving 10 GiB of free space when creating the cache. Internal models load directly. The first use may take longer; subsequent startup savings depend on storage and model. The cache can be cleared in settings.
 
-## Review and synchronized playback
-
-Mark each committed segment as approved independently of editing. Edited and approved states are saved in the project; a subsequent edit invalidates approval. Filter by review status and track review counts. During full-file playback, the current segment is highlighted, an optional synchronized caption displays its text, and the transcript can follow audio automatically. Segment synchronization and optional original-word timing are available when word timing data exists. Save status is displayed near the project title; errors remain dismissible with a retry option for failed project saves. The masked start-time field no longer steals focus on launch.
-
-## Review workflow and saving (2.5.3–2.5.5)
-
-While editing a committed segment, its audio loops until Finish editing saves successfully. Pause/resume and ±3-second controls stay inside that segment. The trash control excludes a committed segment from the review list, continuous text, copy and edited TXT/SRT exports without changing the source or raw transcript. Use the Excluded filter to restore it. The Jump menu navigates to first/last segment, latest edit/approval or first unreviewed segment; explicit jumps clear filters and suspend automatic scrolling. For legacy projects without action anchors, the last matching segment is used.
-
-First manual project save and first export of each format offer a destination. Subsequent saves overwrite the same selected file atomically; Save As chooses a new destination. Project and export paths are retained in project metadata. The original automatic checkpoint/raw files are preserved, and restart creates a new project. The native runtime in 2.6.0 removes external runtime installation.
-
-## Software updates
-
-From 2.4.0 onward, Whisper Local checks GitHub Releases at launch and every six hours while running (optional). Use Settings → Software update or the Whisper Local menu to check manually. A new stable release displays an in-app notification, release notes, and the official DMG download link; SHA-256 checksums are linked when available. Download in the browser, verify the checksum, save your work, quit the app and replace the old app. No silent download or installation is performed. Models and project files remain separate. Only public release metadata is requested; no audio or transcript is sent.
+Audio enhancement is optional and off by default. Choose Native DSP, DeepFilterNet 3 or Hybrid and compare 15-, 30- or 60-second samples. Enhancement may not improve accuracy. The adaptive correction system is local, not Whisper weight training. Independent Persian accuracy benchmarks and multi-hour tests remain open. See [adaptive engine documentation](docs/adaptive-engine-v2.md) and [audio engine details](docs/deepfilter-lab.md).
 
 ## Models
 
@@ -156,26 +100,13 @@ From 2.4.0 onward, Whisper Local checks GitHub Releases at launch and every six 
 
 Choose a model and let the app handle download, verification and preparation. Source weights already present in registered folders are reused after verification. The Q5 V4 and Taraneh models are prepared locally with a bundled native quantizer/converter; initial setup may temporarily require the source plus output size. Source weights are not bundled. See [model registry](Resources/Models.json) for pinned revisions, sizes, hashes, upstream links and licenses. The original three IDs are unchanged. Existing files are located by size and verified with SHA-256 before use. Persian model choices are experimental quality options, not a measured ranking; the legacy Q5 is not V4. Full-size models can be heavy on 8 GB Macs.
 
-## Optional audio enhancement
+[Manual model downloads](https://whisper.imoein.com/en/#models)
 
-Enable Audio enhancement in transcription settings and select an engine: **Native DSP** (traditional filters, default when enabled), **DeepFilterNet 3** (neural denoising with the official bundled 0.5.6 ARM64 CPU worker), or **Hybrid** (both denoisers; experimental). Choose gentle, balanced or strong noise reduction; neural attenuation limits are 12, 24 and 48 dB. Optional speech clarity, volume normalization and click suppression remain available. Enhancement is off by default. The redesigned full-width engine selector and strength control match the native interface.
+## Updates and support
 
-Compare sample lets you choose 15, 30 or 60 seconds, listen to the original and enhanced audio, and compare transcripts using the same model and language. The redesigned dialog displays the sample range, engine, speech model, language and timing. DeepFilterNet processes bounded 48 kHz mono chunks with context and delay compensation before resampling to Whisper's 16 kHz; the source remains unchanged. Projects retain their engine settings and committed checkpoints. Neural/hybrid projects require 2.8.0 or newer; earlier native DSP projects remain compatible. All processing is local, with no external runtime installation. Hybrid may over-filter speech; enhancement does not guarantee better recognition. Persian WER/CER and multi-hour benchmarking remain open. See [engine provenance and verification](docs/deepfilter-lab.md).
+The app optionally checks public GitHub release metadata and links to the official installer; it does not install silently. Save projects and quit before replacing the app. Models and project files remain separate. Transcription accuracy varies; review output against the recording. Supported formats depend on AVFoundation; not every codec or container is supported.
 
-![Comparison dialog before processing](docs/screenshots/whisper-enhancement-empty-fa-dark.png)
-
-[Manual model download links and original weights](https://whisper.imoein.com/en/#models)
-
-## Install (2.6.0 and later)
-
-1. Download the Apple Silicon DMG from [Releases](https://github.com/iMoein/whisper-local/releases), verify the provided checksum, and drag the app into Applications.
-2. Open Whisper Local. The bundled native Swift runtime and whisper.cpp engine require no Python, FFmpeg, Homebrew or developer tools on the user's Mac.
-3. Choose and download a model in the app, or select an existing compatible GGML model directory. Model downloads require internet; transcription is offline.
-4. Choose a media file, speech language, optional starting time and output folder, then start transcription.
-
-Apple Silicon only; the deployment target is macOS 14.0, but older target OS versions have not been independently tested. The installer is ad-hoc signed, **not Developer ID signed or notarized**. macOS Gatekeeper may require explicit approval in Privacy & Security. Only approve builds you trust; do not disable Gatekeeper globally.
-
-Large V3 may be impractical on 8 GB Macs. Download size is not runtime memory usage. Transcription accuracy varies by language, model, sound quality and domain vocabulary. Automatic detection is performed on independent chunks. ETA is an estimate based on completed audio throughput and becomes available after sufficient audio has been processed. Transcription, waveform and playback now use macOS AVFoundation. WAV, MP3, AAC/M4A and MP4 with supported audio were tested locally. MOV and other AVFoundation-supported media are candidates; FFmpeg-only codecs/containers are not guaranteed and may need conversion. Clean installation on a separate Mac and macOS 14 has not yet been independently verified. Check results against the original audio. Stop preserves completed chunks; use Resume transcription rather than Start from beginning to continue a saved job.
+If Whisper Local helps you, [star the repository](https://github.com/iMoein/whisper-local), [report a problem or suggest a feature](https://github.com/iMoein/whisper-local/issues), or [contribute](https://github.com/iMoein/whisper-local/fork). See the [roadmap](ROADMAP.md).
 
 ## Build from source
 

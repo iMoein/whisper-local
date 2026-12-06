@@ -50,6 +50,11 @@ jobs:
           'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-adaptive-engine
           'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-adaptive-v2
           'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-dictionary-grid
+          'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-contextual-search
+          'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-model-storage-ui
+          'build/Whisper Local.app/Contents/MacOS/WhisperLocal' --test-layout
+          'build/Whisper Local.app/Contents/Resources/Engine/whisper-runtime' test-performance
+          'build/Whisper Local.app/Contents/Resources/Engine/whisper-worker' --test-utf8
           bash Scripts/verify-runtime.sh 'build/Whisper Local.app'
       - name: Smoke-test neural engine
         shell: bash
