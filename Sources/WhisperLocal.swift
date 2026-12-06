@@ -1110,6 +1110,13 @@ enum TranscriptExport {
 struct MediaEvent: Decodable {let duration:Double;let start:Double;let requested:String}
 struct CommitEvent: Decodable {let segments:[LiveSegment];let processed:Double;let language:String;let seconds:Double}
 enum JobState { case idle, loading, running, stopping, done, stopped, failed }
+enum ProcessingProfile:String,CaseIterable,Identifiable{
+    case light,balanced,fast
+    var id:String{rawValue}
+    var threads:Int{
+        switch self{case .light:return 1;case .balanced:return min(2,ProcessInfo.processInfo.activeProcessorCount);case .fast:return max(1,min(8,ProcessInfo.processInfo.activeProcessorCount))}
+    }
+}
 struct WorkspaceVisibility{
     let completed:Bool
     let busy:Bool
@@ -1118,9 +1125,9 @@ struct WorkspaceVisibility{
     let completedDetails:Bool
     var showCompletedToggle:Bool{completed && !busy && !autoStarting}
     var showProcessingCard:Bool{!showCompletedToggle || completedDetails}
-    // Never duplicate the start/restart action in the main transcript workspace.
-    // Keep cancellation reachable even with the inspector closed.
-    var showMainAction:Bool{!inspector && (busy || autoStarting)}
+    // All start, pause and stop actions live exclusively in the inspector.
+    // Reopen the inspector to reach them, without duplicating any main action.
+    var showMainAction:Bool{false}
 }
 
 struct UpdateRelease:Decodable {
@@ -1163,7 +1170,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.12.3"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.12.4"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -1271,6 +1278,58 @@ final class Studio: ObservableObject {
     var workspaceVisibility:WorkspaceVisibility{
         WorkspaceVisibility(completed:state == .done,busy:busy,autoStarting:autoStarting,inspector:inspectorVisible,completedDetails:completedDetailsVisible)
     }
+    @Published private(set) var processingProfile=ProcessingProfile(rawValue:UserDefaults.standard.string(forKey:"processingProfile") ?? "") ?? .balanced
+    @Published private(set) var appliedProcessingProfile:ProcessingProfile?
+    @Published var fastModelCache=UserDefaults.standard.bool(forKey:"fastModelCache"){didSet{if !captureMode{UserDefaults.standard.set(fastModelCache,forKey:"fastModelCache")}}}
+    @Published private(set) var cachedModelBytes:Int64=0
+    @Published private(set) var cacheClearing=false
+    @Published private(set) var cacheBypassed=false
+    @Published private(set) var startupPhase="prepare"
+    @Published private(set) var startupFraction:Double?
+    private var jobControlURL:URL?
+    static var modelCacheURL:URL{FileManager.default.urls(for:.cachesDirectory,in:.userDomainMask)[0].appendingPathComponent("Whisper Local/VerifiedModels",isDirectory:true)}
+    var heavyModelRisk:Bool{
+        guard sizes.indices.contains(model) else{return false}
+        let memory=Double(ProcessInfo.processInfo.physicalMemory)
+        return Double(sizes[model])>=max(1_500_000_000,memory*0.18)
+    }
+    func setProcessingProfile(_ profile:ProcessingProfile){
+        if let file=jobControlURL{
+            do{try profile.rawValue.write(to:file,atomically:true,encoding:.utf8)}
+            catch{showActionError(tr("تغییر توان پردازش ممکن نشد.","Could not change processing profile."));return}
+        }
+        processingProfile=profile
+        if !captureMode{UserDefaults.standard.set(profile.rawValue,forKey:"processingProfile")}
+    }
+    private func cleanJobControl(){
+        if let file=jobControlURL{try? FileManager.default.removeItem(at:file.deletingLastPathComponent())}
+        jobControlURL=nil
+    }
+    func refreshCacheSize(){
+        let urls=(try? FileManager.default.contentsOfDirectory(at:Self.modelCacheURL,includingPropertiesForKeys:[.fileSizeKey,.isRegularFileKey])) ?? []
+        cachedModelBytes=urls.reduce(0){sum,url in
+            let name=url.lastPathComponent
+            guard name.hasSuffix(".bin"),name.count==68,let a=try? url.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey]),a.isRegularFile==true else{return sum}
+            return sum+Int64(a.fileSize ?? 0)
+        }
+    }
+    func clearModelCache(){
+        guard !busy,!autoStarting,!previewActive,!cacheClearing else{return}
+        cacheClearing=true
+        DispatchQueue.global(qos:.utility).async{[weak self] in
+            let task=Process();let pipe=Pipe()
+            task.executableURL=URL(fileURLWithPath:Self.runtime);task.arguments=["clear-model-cache"]
+            task.standardOutput=pipe;task.standardError=pipe
+            var success=false
+            do{try task.run();_ = pipe.fileHandleForReading.readDataToEndOfFile();task.waitUntilExit();success=task.terminationStatus==0}catch{}
+            let done=success
+            DispatchQueue.main.async{[weak self] in
+                guard let self=self else{return}
+                self.cacheClearing=false;self.refreshCacheSize()
+                if !done{self.showActionError(self.tr("پاک کردن کش ممکن نشد؛ ممکن است در حال استفاده باشد.","Could not clear the cache; it may be in use."))}
+            }
+        }
+    }
     @Published var enhancement=AudioEnhancement.simple
     @Published private(set) var jobEnhancement=AudioEnhancement.simple
     @Published var enhancementStage=false
@@ -1314,7 +1373,7 @@ final class Studio: ObservableObject {
     private var jobSignature:[String]{[audio?.path ?? "",String(model),speechLanguage,start,destination.path,modelDirectory.path,enhancement.signature]}
     var startValid:Bool{guard let x=parseStart() else{return false};return duration<=0 || x<duration}
     var canRequestStart:Bool{
-        !previewActive && enhancement.valid && enhancementEngineReady && audio != nil && startValid && volumeReady && dependenciesReady && !busy && !downloadBusy && !autoStarting && (selectedReady || (!downloadBusy && !externalPartial[model] && canDownload(model)))
+        !cacheClearing && !previewActive && enhancement.valid && enhancementEngineReady && audio != nil && startValid && volumeReady && dependenciesReady && !busy && !downloadBusy && !autoStarting && (selectedReady || (!downloadBusy && !externalPartial[model] && canDownload(model)))
     }
     @discardableResult func requestStart(forceNew:Bool=false)->Bool{
         guard !previewActive else{return false}
@@ -2324,6 +2383,7 @@ final class Studio: ObservableObject {
         modelDirectories=ModelPaths.unique([modelDirectory.path]+modelDirectories)
         loadCorrections()
         loadRecentProjects()
+        refreshCacheSize()
         refresh()
         timer=Timer.publish(every:1.5,on:.main,in:.common).autoconnect().sink{[weak self] _ in self?.refresh()}
     }
@@ -2519,7 +2579,7 @@ final class Studio: ObservableObject {
     func parseStart()->Double?{TimecodeMask.seconds(start)}
     func fail(_ message:String){error=message;state = .failed;notify(.error,.transcription,tr("پردازش ناموفق بود","Transcription failed"),message)}
     func run(resume:Bool=false){
-        guard let audio=audio,!busy,!downloadBusy,!previewActive else{return}
+        guard let audio=audio,!busy,!downloadBusy,!previewActive,!cacheClearing else{return}
         guard FileManager.default.fileExists(atPath:audio.path) else{fail(tr("فایل صوتی در دسترس نیست.","Media is unavailable."));return}
         refresh()
         guard dependenciesReady,volumeReady,selectedReady,let resolved=modelLocations[model] else{fail(tr("مدل یا حافظه اکسترنال آماده نیست.","The model or external drive is not ready."));return}
@@ -2530,9 +2590,17 @@ final class Studio: ObservableObject {
         let settings=resume ? jobEnhancement:enhancement
         guard settings.valid else{showActionError(tr("حداقل یک گزینه بهبود صدا را انتخاب کنید.","Select at least one enhancement option."));return}
         guard !settings.enabled || !settings.usesDeepFilter || Self.deepFilterReady else{showActionError(tr("موتور DeepFilterNet در این نسخه موجود نیست.","DeepFilterNet engine is unavailable in this build."));return}
-        task.arguments=["transcribe",audio.path,String(seconds),runDestination.path,ids[model],resolved.path,speechLanguage,settings.encoded()]
         task.standardOutput=pipe;task.standardError=pipe
         guard saveProject() else{return}
+        let folder=FileManager.default.temporaryDirectory.appendingPathComponent("whisper-profile-"+UUID().uuidString,isDirectory:true)
+        let control=folder.appendingPathComponent("profile")
+        do{
+            try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+            try processingProfile.rawValue.write(to:control,atomically:true,encoding:.utf8)
+        }catch{try? FileManager.default.removeItem(at:folder);showActionError(error.localizedDescription);return}
+        jobControlURL=control
+        task.arguments=["transcribe",audio.path,String(seconds),runDestination.path,ids[model],resolved.path,speechLanguage,settings.encoded(),control.path,fastModelCache ? "1":"0"]
+        startupPhase="prepare";startupFraction=nil;cacheBypassed=false;appliedProcessingProfile=nil
         clearSegmentPlayback();player.pause();playing=false
         keepProject=resume || (projectURL != nil && lastRun==nil && completed.isEmpty && processed==0 && state != .done)
         resumeBase=resume ? processed:0;elapsedBase=resume ? elapsed:0;enhancementBase=resume ? enhancementSeconds:0
@@ -2558,7 +2626,7 @@ final class Studio: ObservableObject {
                 let status=task.terminationStatus
                 DispatchQueue.main.async{
                     guard let self=self else{return}
-                    self.proc=nil;self.provisional=[];self.enhancementStage=false
+                    self.proc=nil;self.provisional=[];self.enhancementStage=false;self.cleanJobControl();self.refreshCacheSize();self.startupFraction=nil;self.appliedProcessingProfile=nil
                     if let date=self.startDate{self.elapsed=self.elapsedBase+Date().timeIntervalSince(date)}
                     if self.stopRequested || status==130{self.state = .stopped}
                     else if status==0{self.state = .done;self.progress=100}
@@ -2568,7 +2636,7 @@ final class Studio: ObservableObject {
                     else if self.state == .stopped{self.notify(.info,.transcription,self.tr("پردازش متوقف شد","Transcription stopped"),saved ? self.tr("بخش‌های تکمیل‌شده محفوظ هستند.","Completed segments are preserved."):"")}
                 }
             }
-        }catch{proc=nil;fail(error.localizedDescription)}
+        }catch{proc=nil;cleanJobControl();appliedProcessingProfile=nil;fail(error.localizedDescription)}
     }
     func consume(_ data:Data){
         pending.append(data)
@@ -2579,7 +2647,14 @@ final class Studio: ObservableObject {
                 mediaTask?.cancel();mediaTask=nil;authoritativeDuration=true
                 duration=event.duration;if resumeBase==0{jobStart=event.start};jobLanguage=event.requested;if resumeBase==0{detectedLanguage=event.requested=="auto" ? "":event.requested}
             }
-            else if line.hasPrefix("READY "){if !stopRequested{state = .running}}
+            else if line.hasPrefix("STARTUP "){
+                startupPhase=String(line.dropFirst(8));startupFraction=nil
+                if startupPhase=="load"{refreshCacheSize()}
+            }
+            else if line.hasPrefix("STARTUP_PROGRESS "),let v=Double(line.dropFirst(17)),v.isFinite{startupFraction=max(0,min(1,v))}
+            else if line=="CACHE_BYPASS"{cacheBypassed=true}
+            else if line.hasPrefix("PROFILE "),let profile=ProcessingProfile(rawValue:String(line.dropFirst(8))){appliedProcessingProfile=profile}
+            else if line.hasPrefix("READY "){startupFraction=nil;if !stopRequested{state = .running}}
             else if line=="STAGE enhancement"{enhancementStage=true;enhancementFraction=0}
             else if line=="STAGE transcription"{enhancementStage=false}
             else if line.hasPrefix("ENHANCEMENT_PROGRESS "),let v=Double(line.dropFirst("ENHANCEMENT_PROGRESS ".count)),v.isFinite{enhancementFraction=max(0,min(1,v))}
@@ -2609,7 +2684,14 @@ final class Studio: ObservableObject {
     var stateTitle:String{
         switch state{
         case .idle:return tr("آماده شروع","Ready to transcribe")
-        case .loading:return tr("در حال بارگذاری مدل","Loading model")
+        case .loading:
+            switch startupPhase{
+            case "verify":return tr("بررسی صحت مدل","Verifying model")
+            case "verify-cache":return tr("بررسی کش مدل روی SSD","Verifying SSD model cache")
+            case "copy-cache":return tr("آماده‌سازی کش مدل روی SSD","Preparing SSD model cache")
+            case "load":return tr("بارگذاری مدل در حافظه و Metal","Loading model into memory and Metal")
+            default:return tr("آماده‌سازی پردازش","Preparing transcription")
+            }
         case .running:return enhancementStage ? tr("در حال بهبود صدا","Enhancing audio"):tr("در حال تبدیل صوت به متن","Transcribing")
         case .stopping:return tr("در حال توقف امن","Stopping safely")
         case .done:return tr("تبدیل تکمیل شد","Transcription complete")
@@ -2970,6 +3052,8 @@ struct ResourceSnapshot {
 final class ResourceMonitor:ObservableObject {
     @Published private(set) var current=ResourceSnapshot()
     @Published private(set) var history:[ResourceSnapshot]=[]
+    @Published private(set) var memoryPressure=0
+    private var pressureSource:DispatchSourceMemoryPressure?
     private let queue=DispatchQueue(label:"local.whisper.resource-monitor",qos:.utility)
     private var timer:DispatchSourceTimer?
     private var previousCPU:[UInt32]?
@@ -2980,8 +3064,16 @@ final class ResourceMonitor:ObservableObject {
         t.schedule(deadline:.now(),repeating:.seconds(3),leeway:.milliseconds(500))
         t.setEventHandler{[weak self] in self?.sample()}
         timer=t;t.resume()
+        let pressure=DispatchSource.makeMemoryPressureSource(eventMask:[.normal,.warning,.critical],queue:queue)
+        pressureSource=pressure
+        pressure.setEventHandler{[weak self] in
+            guard let self=self,let data=self.pressureSource?.data else{return}
+            let level=data.contains(.critical) ? 2:data.contains(.warning) ? 1:0
+            DispatchQueue.main.async{[weak self] in self?.memoryPressure=level}
+        }
+        pressure.resume()
     }
-    deinit{timer?.cancel()}
+    deinit{timer?.cancel();pressureSource?.cancel()}
     static func command(_ executable:String,_ args:[String])->String?{
         let p=Process(),pipe=Pipe()
         p.executableURL=URL(fileURLWithPath:executable);p.arguments=args
@@ -3923,6 +4015,7 @@ struct StudioView:View {
                     resizeDivider(isSidebar:true,actual:w.sidebar)
                 }
                 VStack(spacing:0){
+                    if let reason=pressureReason{pressureBanner(reason)}
                     Group{
                     switch s.page ?? .transcript{
                     case .transcript: workspace(w,height:geo.size.height)
@@ -3950,6 +4043,13 @@ struct StudioView:View {
         .environment(\.layoutDirection,s.fa ? .rightToLeft:.leftToRight)
         .environment(\.locale,Locale(identifier:s.fa ? "fa_IR":"en_US"))
         .frame(minWidth:780,minHeight:580)
+        .onChange(of:monitor.memoryPressure){_,_ in checkProcessingPressure()}
+        .onChange(of:monitor.current.thermal){_,_ in checkProcessingPressure()}
+        .onChange(of:s.state){_,state in
+            if state == .loading{pressureOffered=false;pressureReason=nil;checkProcessingPressure()}
+            else if !s.busy{pressureOffered=false;pressureReason=nil}
+        }
+        .onChange(of:s.processingProfile){_,profile in if profile == .light{pressureReason=nil}}
         .alert(segmentConfirmation?.restoreRaw == true ? t("بازگرداندن متن خام؟","Restore original text?"):t("حذف قطعه از خروجی؟","Exclude segment from output?"),
             isPresented:Binding(get:{segmentConfirmation != nil},set:{if !$0{segmentConfirmation=nil}}),presenting:segmentConfirmation){request in
                 Button(t("انصراف","Cancel"),role:.cancel){segmentConfirmation=nil}
@@ -3964,6 +4064,32 @@ struct StudioView:View {
         }
     }
 
+    @State private var pressureReason:String?
+    @State private var pressureOffered=false
+    private func checkProcessingPressure(){
+        guard s.busy,!s.captureMode,!pressureOffered,s.processingProfile != .light else{return}
+        let hot=monitor.current.thermal == .serious || monitor.current.thermal == .critical
+        guard hot || monitor.memoryPressure>0 else{return}
+        pressureOffered=true
+        pressureReason=monitor.memoryPressure>0 ? t("فشار حافظه توسط macOS گزارش شده است.","macOS reported memory pressure."):t("فشار حرارتی دستگاه بالا رفته است.","System thermal pressure has increased.")
+    }
+    func pressureBanner(_ reason:String)->some View{
+        VStack(alignment:.leading,spacing:8){
+            HStack(alignment:.top,spacing:8){
+                Image(systemName:"exclamationmark.triangle.fill").foregroundStyle(.orange)
+                VStack(alignment:.leading,spacing:4){
+                    Text(reason).font(uiFont(12,.semibold))
+                    Text(t("حالت کم‌فشار می‌تواند بار CPU را کم کند و از قطعه بعدی اعمال می‌شود؛ حافظه مدل و بار GPU لزوما کمتر نمی‌شود.","Gentle mode reduces CPU work from the next chunk; model RAM and GPU pressure may not decrease.")).font(uiFont(11)).foregroundStyle(.secondary)
+                }.frame(maxWidth:.infinity,alignment:.leading)
+            }
+            HStack(spacing:8){
+                Button(t("حالت کم‌فشار","Gentle mode")){s.setProcessingProfile(.light);if s.processingProfile == .light{pressureReason=nil}}.buttonStyle(.borderedProminent)
+                Button(t("ادامه حالت فعلی","Keep current mode")){pressureReason=nil}.buttonStyle(.bordered)
+            }.font(uiFont(11))
+        }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
+        .background(surface,in:RoundedRectangle(cornerRadius:10)).overlay(RoundedRectangle(cornerRadius:10).strokeBorder(Color.orange.opacity(0.45)))
+        .padding(.horizontal,12).padding(.top,8)
+    }
     @ViewBuilder func dockedNotice(width:CGFloat)->some View{
         if let notice=s.visibleNotice{
             noticeCard(notice)
@@ -4087,7 +4213,6 @@ struct StudioView:View {
                     }
                     workspaceHeaderButton(t("نمایش تنظیمات پردازش","Toggle inspector"),s.fa ? "sidebar.left":"sidebar.right"){s.inspectorVisible.toggle()}
                 }
-                if s.workspaceVisibility.showMainAction{primaryAction}
                 if s.workspaceVisibility.showProcessingCard && (s.audio != nil || s.segmentCount>0 || s.busy){
                     if height<740 || w.transcript<500{compactTimeline}
                     else{timeline(w.transcript)}
@@ -4161,12 +4286,12 @@ struct StudioView:View {
         }
     }
     var compactTimeline:some View{
-        let fraction=max(0,min(1,s.autoStarting ? s.preparationFraction ?? s.transferFraction:s.progress/100))
+        let fraction=max(0,min(1,s.autoStarting ? s.preparationFraction ?? s.transferFraction:s.state == .loading ? s.startupFraction ?? 0:s.progress/100))
         return VStack(alignment:.leading,spacing:6){
             HStack(spacing:7){
                 Text(s.autoStarting ? s.downloadTitle:s.stateTitle).font(uiFont(12,.semibold)).lineLimit(1)
                 Spacer(minLength:2)
-                Text(localizedDigits(String(Int(fraction*100)))+"%").font(uiFont(12,.medium)).monospacedDigit()
+                Text(s.state == .loading && s.startupFraction==nil ? "…":localizedDigits(String(Int(fraction*100)))+"%").font(uiFont(12,.medium)).monospacedDigit()
                 Button{compactMetricsOpen.toggle()}label:{Image(systemName:"chart.bar.xaxis").foregroundStyle(accent)}
                     .buttonStyle(.plain).help(t("جزئیات پردازش","Processing details"))
                     .popover(isPresented:$compactMetricsOpen){
@@ -4176,7 +4301,7 @@ struct StudioView:View {
                         }.padding(16).frame(width:285)
                     }
             }
-            if s.autoStarting && s.preparingModel && s.preparationFraction==nil{ProgressView().controlSize(.small)}
+            if (s.autoStarting && s.preparingModel && s.preparationFraction==nil) || (s.state == .loading && s.startupFraction==nil){ProgressView().controlSize(.small)}
             else{ProgressView(value:fraction).tint(accent)}
             if s.enhancementStage && s.busy{enhancementStageView}
             if s.state == .failed{
@@ -4188,7 +4313,7 @@ struct StudioView:View {
             .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(outline))
     }
     func timeline(_ width:CGFloat)->some View{
-        let fraction=max(0,min(1,s.autoStarting ? s.preparationFraction ?? s.transferFraction:s.progress/100))
+        let fraction=max(0,min(1,s.autoStarting ? s.preparationFraction ?? s.transferFraction:s.state == .loading ? s.startupFraction ?? 0:s.progress/100))
         let wide=width>=760
         return VStack(alignment:.leading,spacing:12){
             if wide{
@@ -4215,12 +4340,12 @@ struct StudioView:View {
         HStack(spacing:12){
             VStack(alignment:.leading,spacing:8){
                 Text(s.autoStarting ? s.downloadTitle:s.stateTitle).font(uiFont(14,.semibold)).lineLimit(2)
-                if s.autoStarting && s.preparingModel && s.preparationFraction==nil{ProgressView().controlSize(.small)}else{ProgressView(value:fraction).tint(accent)}
+                if (s.autoStarting && s.preparingModel && s.preparationFraction==nil) || (s.state == .loading && s.startupFraction==nil){ProgressView().controlSize(.small)}else{ProgressView(value:fraction).tint(accent)}
             }.frame(maxWidth:.infinity,alignment:.leading)
             ZStack{
                 Circle().stroke(raised,lineWidth:7)
                 Circle().trim(from:0,to:fraction).stroke(accent,style:StrokeStyle(lineWidth:7,lineCap:.round)).rotationEffect(.degrees(-90))
-                Text(s.autoStarting && s.preparingModel && s.preparationFraction==nil ? "…":localizedDigits(String(Int(fraction*100)))+"%").font(uiFont(15,.semibold)).monospacedDigit()
+                Text((s.autoStarting && s.preparingModel && s.preparationFraction==nil) || (s.state == .loading && s.startupFraction==nil) ? "…":localizedDigits(String(Int(fraction*100)))+"%").font(uiFont(15,.semibold)).monospacedDigit()
             }.frame(width:60,height:60).accessibilityLabel(t("پیشرفت پردازش","Transcription progress"))
         }
     }
@@ -5895,6 +6020,45 @@ struct StudioView:View {
             ProgressView(value:s.enhancementFraction).tint(accent)
         }
     }
+    func profileName(_ value:ProcessingProfile)->String{
+        switch value{
+        case .light:return t("کم‌فشار","Gentle")
+        case .balanced:return t("متعادل","Balanced")
+        case .fast:return t("سریع","Fast")
+        }
+    }
+    var processingPowerPanel:some View{
+        VStack(alignment:.leading,spacing:10){
+            Label(t("توان پردازش","Processing power"),systemImage:"gauge.with.dots.needle.67percent").font(uiFont(13,.semibold))
+            Picker("",selection:Binding(get:{s.processingProfile},set:{s.setProcessingProfile($0)})){
+                ForEach(ProcessingProfile.allCases){value in Text(profileName(value)).tag(value)}
+            }.labelsHidden().pickerStyle(.segmented).font(uiFont(11))
+            let description=s.processingProfile == .light ? t("یک رشته CPU، اولویت پایین‌تر و مکث کوتاه بین قطعه‌ها.","One CPU thread, lower scheduling priority and brief breaks between chunks."):s.processingProfile == .balanced ? t("دو رشته CPU؛ رفتار استاندارد با شتاب‌دهی Metal.","Two CPU threads; standard Metal-accelerated processing."):t("تا هشت رشته CPU و اولویت بالاتر؛ سرعت به مدل و GPU بستگی دارد.","Up to eight CPU threads and higher priority; speed depends on model and GPU.")
+            Text(description).font(uiFont(11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            if s.busy,let active=s.appliedProcessingProfile,active != s.processingProfile{
+                Label(t("تغییر توان از قطعه بعدی","Applies from the next chunk"),systemImage:"clock").font(uiFont(11)).foregroundStyle(accent)
+            }
+            if s.heavyModelRisk{
+                Label(t("این مدل نسبت به RAM دستگاه سنگین است؛ برای کار همزمان حالت کم‌فشار را امتحان کنید.","This model is large relative to device RAM; try Gentle for multitasking."),systemImage:"info.circle").font(uiFont(11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            }
+            Divider()
+            Toggle(isOn:$s.fastModelCache){
+                Text(t("شروع سریع با کش SSD","Fast startup with SSD cache")).font(uiFont(12,.medium))
+            }.toggleStyle(.switch).disabled(s.busy || s.autoStarting || s.cacheClearing || s.previewActive)
+            Text(t("اختیاری: فقط یک مدل تاییدشده روی SSD داخلی نگه داشته می‌شود. اصل مدل روی فلش می‌ماند و حداقل ۱۰ گیگابایت فضای آزاد برای سیستم رزرو می‌شود.","Optional: keep one verified model on internal SSD. Originals stay on the external drive, with at least 10 GiB of internal space reserved.")).font(uiFont(10)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            if s.cachedModelBytes>0 || s.cacheClearing{
+                HStack{
+                    Text(prettyBytes(s.cachedModelBytes)).font(uiFont(11)).foregroundStyle(.secondary)
+                    Spacer(minLength:0)
+                    Button(t("پاک کردن کش","Clear cache")){s.clearModelCache()}.buttonStyle(.borderless).font(uiFont(11))
+                        .disabled(s.busy || s.autoStarting || s.cacheClearing || s.previewActive)
+                }
+            }
+            if s.cacheBypassed{Text(t("کش در دسترس نبود؛ پردازش با مدل اصلی ادامه یافت.","Cache unavailable; using the original model.")).font(uiFont(11)).foregroundStyle(.orange)}
+        }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
+        .background(raised.opacity(0.5),in:RoundedRectangle(cornerRadius:11))
+        .accessibilityIdentifier("processing-power-panel")
+    }
     var inspector:some View{
         VStack(spacing:14){
             HStack{
@@ -5911,6 +6075,7 @@ struct StudioView:View {
                     Label(s.selectedReady ? t("مدل آماده پردازش است","Model ready"):s.modelAvailability(s.model),systemImage:s.selectedReady ? "checkmark.circle.fill":"arrow.down.circle")
                         .font(uiFont(11)).foregroundStyle(s.selectedReady ? Color.green:Color.orange)
                     Button{s.page = .models}label:{Label(t("مدیریت مدل‌ها","Manage models"),systemImage:"arrow.up.right")}.buttonStyle(.plain).foregroundStyle(accent).font(uiFont(12))
+                    processingPowerPanel
                     enhancementPanel.id("enhancement-settings")
                     expandableCard(t("خروجی","Output"),"doc.text","TXT · SRT · LOG",expanded:$outputExpanded){
                         Text(s.displayOutputPath).font(.system(size:11)).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle).environment(\.layoutDirection,.leftToRight)
@@ -5943,7 +6108,7 @@ struct StudioView:View {
                 }
             }
             }
-            primaryAction
+            primaryAction.accessibilityIdentifier("inspector-primary-action")
             Button{s.restartFromBeginning()}label:{
                 Label(t("شروع از ابتدا","Start from beginning"),systemImage:"arrow.counterclockwise").font(uiFont(13,.medium))
                     .frame(maxWidth:.infinity).padding(.vertical,11).background(raised,in:RoundedRectangle(cornerRadius:10))
@@ -8712,7 +8877,7 @@ if CommandLine.arguments.contains("--test-workspace-visibility"){
         let v=WorkspaceVisibility(completed:done,busy:busy,autoStarting:setup,inspector:inspector,completedDetails:expanded)
         precondition(v.showCompletedToggle == (done && !busy && !setup))
         precondition(v.showProcessingCard == (!done || busy || setup || expanded))
-        precondition(v.showMainAction == (!inspector && (busy || setup)))
+        precondition(!v.showMainAction)
         count+=1
     }}}}}
     print("\(count) workspace visibility tests passed");exit(0)

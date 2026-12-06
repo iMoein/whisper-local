@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.12.4 — Responsive processing and model startup
+
+- Keep start, pause and stop controls exclusively in the processing inspector, even while the inspector is hidden.
+- Add Gentle, Balanced and Fast CPU scheduling profiles, changeable at chunk boundaries; offer Gentle on actual macOS memory or thermal pressure. Metal and model accuracy settings remain unchanged.
+- Show real verification progress and a distinct model-loading stage. Prepare the first raw chunk concurrently with engine initialization. Optional one-model SSD cache retains SHA-256 verification, preserves external originals and reserves 10 GiB of internal free space.
+
 ## 2.12.3 — Contextual search and smart scrolling
 
 - Pin transcript search above sidebar navigation; retain surrounding transcript text and highlight each occurrence in both reading modes. Navigate matches with previous/next and keyboard shortcuts.

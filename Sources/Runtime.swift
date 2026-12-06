@@ -152,19 +152,117 @@ func size(_ url: URL) throws -> Int64 {
     guard let n = attrs[.size] as? NSNumber else { throw Failure("Cannot determine file size") }
     return n.int64Value
 }
-func digest(_ url: URL) throws -> String {
+func digest(_ url: URL, progress:((Int64)->Void)?=nil) throws -> String {
     let handle = try FileHandle(forReadingFrom: url)
     defer { try? handle.close() }
-    var hash = SHA256()
+    var hash = SHA256(), count:Int64=0
+    progress?(0)
     while let data = try handle.read(upToCount: 8 * 1024 * 1024), !data.isEmpty {
         try cancellation.check()
-        hash.update(data: data)
+        hash.update(data: data);count+=Int64(data.count);progress?(count)
     }
     return hash.finalize().map { String(format: "%02x", $0) }.joined()
 }
 func verify(_ url: URL, _ model: Model) throws -> Bool {
     guard regularSize(url)==model.size else{return false}
     return try digest(url) == model.sha
+}
+// One optional SSD model, selected by its pinned digest. Never trust a cached
+// file without hashing it; keep the external source and model library untouched.
+final class ModelCacheLease {
+    let fd:Int32
+    init(_ directory:URL)throws{
+        try safeDirectory(directory)
+        let fd=open(directory.appendingPathComponent(".lock").path,O_CREAT|O_RDWR|O_NOFOLLOW,0o600)
+        guard fd>=0 else{throw Failure("Cannot open model cache lock")}
+        guard flock(fd,LOCK_EX|LOCK_NB)==0 else{close(fd);throw Failure("Model cache in use")}
+        self.fd=fd
+    }
+    deinit{flock(fd,LOCK_UN);close(fd)}
+}
+let modelCacheDirectory=fm.urls(for:.cachesDirectory,in:.userDomainMask)[0].appendingPathComponent("Whisper Local/VerifiedModels",isDirectory:true)
+func cacheFiles(_ directory:URL)throws->[URL]{
+    try fm.contentsOfDirectory(at:directory,includingPropertiesForKeys:nil).filter{url in
+        let name=url.lastPathComponent
+        return regularSize(url) != nil && (name==".incoming" || (name.hasSuffix(".bin") && PreparationRecipe.validSHA(String(name.dropLast(4)))))
+    }
+}
+func clearModelCache()throws{
+    let lease=try ModelCacheLease(modelCacheDirectory)
+    defer{withExtendedLifetime(lease){}}
+    for url in try cacheFiles(modelCacheDirectory){try fm.removeItem(at:url)}
+    say("DONE")
+}
+func startupProgress(_ total:Int64,_ announce:Bool)->(Int64)->Void{
+    var last:Double = -1
+    return { bytes in
+        guard announce,total>0 else{return}
+        let now=ProcessInfo.processInfo.systemUptime
+        if bytes==0 || bytes>=total || now-last>=0.25{
+            last=now;say("STARTUP_PROGRESS "+String(min(1,Double(bytes)/Double(total))))
+        }
+    }
+}
+func verifiedTranscriptionModel(_ source:URL,_ model:Model,useCache:Bool,directory:URL=modelCacheDirectory,announce:Bool=true,reserve:Int64=10*1024*1024*1024)throws->(url:URL,lease:ModelCacheLease?){
+    guard regularSize(source)==model.size else{throw Failure("Selected model has an invalid size.")}
+    func stage(_ name:String){if announce{say("STARTUP "+name)}}
+    func original()throws->(URL,ModelCacheLease?){
+        stage("verify")
+        guard try digest(source,progress:startupProgress(model.size,announce))==model.sha else{throw Failure("Selected model failed SHA-256 verification; select the correct verified file.")}
+        return (source,nil)
+    }
+    guard useCache,PreparationRecipe.validSHA(model.sha) else{return try original()}
+    do{
+        let lease=try ModelCacheLease(directory)
+        let target=directory.appendingPathComponent(model.sha+".bin")
+        if regularSize(target)==model.size{
+            stage("verify-cache")
+            if try digest(target,progress:startupProgress(model.size,announce))==model.sha{
+                for file in try cacheFiles(directory) where file.standardizedFileURL.path != target.standardizedFileURL.path{try? fm.removeItem(at:file)}
+                return (target,lease)
+            }
+        }
+        try cancellation.check()
+        // Only this app's cache files can be removed. Source files are never moved.
+        for file in try cacheFiles(directory){try fm.removeItem(at:file)}
+        let attrs=try fm.attributesOfFileSystem(forPath:directory.path)
+        guard let free=attrs[.systemFreeSize] as? NSNumber,free.int64Value>=model.size+reserve else{throw Failure("Insufficient SSD space for cache")}
+        stage("copy-cache")
+        let part=directory.appendingPathComponent(".incoming")
+        let fd=open(part.path,O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW,0o600)
+        guard fd>=0 else{throw Failure("Cannot create private model cache")}
+        let out=FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+        defer{try? out.close();try? fm.removeItem(at:part)}
+        let input=try FileHandle(forReadingFrom:source)
+        defer{try? input.close()}
+        var hash=SHA256(),count:Int64=0
+        let progress=startupProgress(model.size,announce);progress(0)
+        while let data=try input.read(upToCount:8*1024*1024),!data.isEmpty{
+            try cancellation.check()
+            try out.write(contentsOf:data);hash.update(data:data);count+=Int64(data.count);progress(count)
+        }
+        let sha=hash.finalize().map{String(format:"%02x",$0)}.joined()
+        guard count==model.size,sha==model.sha else{throw Failure("Source model failed verification")}
+        try out.synchronize();try out.close();try cancellation.check()
+        try fm.moveItem(at:part,to:target)
+        return (target,lease)
+    }catch{
+        try cancellation.check()
+        if announce{say("CACHE_BYPASS")}
+        return try original()
+    }
+}
+enum ProcessingProfile:String,CaseIterable{
+    case light,balanced,fast
+    var threads:Int{
+        switch self{case .light:return 1;case .balanced:return min(2,ProcessInfo.processInfo.activeProcessorCount);case .fast:return max(1,min(8,ProcessInfo.processInfo.activeProcessorCount))}
+    }
+    static func read(_ url:URL?,fallback:ProcessingProfile)->ProcessingProfile{
+        guard let url=url,regularSize(url).map({$0>0 && $0<=32})==true,
+              let value=try? String(contentsOf:url,encoding:.utf8),let profile=Self(rawValue:value.trimmingCharacters(in:.whitespacesAndNewlines)) else{return fallback}
+        return profile
+    }
+    func cooldown(_ seconds:Double)->Double{self == .light ? min(8,max(0.5,seconds*0.15)):0}
 }
 func fetchArtifact(_ model:Model,_ directory:URL,completed:Int64=0,total:Int64?=nil,announceDone:Bool=true)throws {
     guard let url=model.downloadURL else{throw Failure("No download source")}
@@ -758,15 +856,22 @@ struct WorkerSegment: Decodable {
 }
 struct WorkerResult: Decodable { let language: String; let segments: [WorkerSegment] }
 func transcribe(_ args: [String]) throws {
-    guard (args.count == 6 || args.count == 7), let start = Double(args[1]), let model = models[args[3]] else { throw Failure("Invalid transcription arguments") }
-    let options = args.count==7 ? try JSONDecoder().decode(AudioEnhancement.self,from:Data(args[6].utf8)):.simple
+    guard [6,7,9].contains(args.count), let start = Double(args[1]), let model = models[args[3]] else { throw Failure("Invalid transcription arguments") }
+    let options = args.count>=7 ? try JSONDecoder().decode(AudioEnhancement.self,from:Data(args[6].utf8)):.simple
+    let control=args.count==9 ? URL(fileURLWithPath:args[7]):nil
+    var profile=ProcessingProfile.read(control,fallback:.balanced)
+    let useCache=args.count==9 && args[8]=="1"
     guard options.valid else{throw Failure("Unsupported or empty enhancement settings")}
     let media = try Media(args[0])
     let duration = media.duration
     guard start.isFinite, start >= 0, start < duration else { throw Failure("Invalid start time") }
     let output = URL(fileURLWithPath: args[2], isDirectory: true)
     let modelURL = URL(fileURLWithPath: args[4], isDirectory: true).appendingPathComponent(model.name)
-    guard try verify(modelURL, model) else { throw Failure("Selected model failed SHA-256 verification; select the correct verified file.") }
+    let sourceIsInternal=(try? modelURL.resourceValues(forKeys:[.volumeIsInternalKey]).volumeIsInternal)==true
+    let verificationBegan=ProcessInfo.processInfo.systemUptime
+    let verified=try verifiedTranscriptionModel(modelURL,model,useCache:useCache && !sourceIsInternal)
+    let verificationSeconds=ProcessInfo.processInfo.systemUptime-verificationBegan
+    defer{withExtendedLifetime(verified.lease){}}
     let language = args[5]
     // CommandLine.arguments[0] is absolute when invoked by the application.
     let enginePath = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("whisper-worker").path
@@ -789,7 +894,11 @@ func transcribe(_ args: [String]) throws {
     try event("MEDIA", ["duration": duration, "start": start, "requested": language])
     say("OUTPUT " + stem)
     let input = Pipe(), out = Pipe()
-    let worker = try cancellation.launch(enginePath, [modelURL.path, "2", "metal", language], input: input, output: out, error: log)
+    say("STARTUP load")
+    let loadingBegan=ProcessInfo.processInfo.systemUptime
+    profile=ProcessingProfile.read(control,fallback:profile)
+    say("PROFILE "+profile.rawValue)
+    let worker = try cancellation.launch(enginePath, [verified.url.path, String(profile.threads), "metal", language,profile.rawValue], input: input, output: out, error: log)
     let reader = LineReader(out.fileHandleForReading)
     defer {
         try? input.fileHandleForWriting.close()
@@ -801,13 +910,21 @@ func transcribe(_ args: [String]) throws {
         }
         worker.waitUntilExit(); cancellation.remove(worker)
     }
+    // Prepare only the bounded first raw chunk while Metal loads its model.
+    // Avoid overlapping DeepFilterNet initialization with a large model.
+    let firstWav=temp.appendingPathComponent("audio.wav")
+    if !options.enabled{try media.chunk(start:start,length:min(60,duration-start),to:firstWav)}
     guard try reader.next() == "READY" else { throw Failure("Engine initialization failed; see log") }
+    try log.write(contentsOf:Data(("[STARTUP] verification/cache seconds "+String(format:"%.2f",verificationSeconds)+"; engine/first raw audio seconds "+String(format:"%.2f",ProcessInfo.processInfo.systemUptime-loadingBegan)+"; SSD cache "+(verified.lease != nil ? "yes":"no")+"\n").utf8))
     say("PROGRESS 0"); try event("READY", [:])
     let begun = ProcessInfo.processInfo.systemUptime
     var pos = start, chunk = 0, index = 0
     var enhancementSeconds=0.0
     while pos < duration {
         try cancellation.check()
+        let nextProfile=ProcessingProfile.read(control,fallback:profile)
+        if nextProfile != profile{profile=nextProfile;say("PROFILE "+profile.rawValue)}
+        let chunkBegan=ProcessInfo.processInfo.systemUptime
         let length = min(60, duration-pos)
         let wav = temp.appendingPathComponent("audio.wav"), result = temp.appendingPathComponent("result.json")
         try? fm.removeItem(at: result)
@@ -819,7 +936,7 @@ func transcribe(_ args: [String]) throws {
             say("ENHANCEMENT_SECONDS "+String(enhancementSeconds))
             try log.write(contentsOf:Data(("[ENHANCEMENT] "+stamp(pos)+" duration "+String(length)+"; total seconds "+String(enhancementSeconds)+"\n").utf8))
             say("STAGE transcription")
-        }else{try media.chunk(start:pos,length:length,to:wav)}
+        }else if chunk>0{try media.chunk(start:pos,length:length,to:wav)}
         try cancellation.check()
         try event("CHUNK", ["start": pos, "length": length])
         func absolute(_ seg: WorkerSegment, _ i: Int, _ lang: String) -> [String: Any] {
@@ -832,7 +949,7 @@ func transcribe(_ args: [String]) throws {
             }
             return value
         }
-        try input.fileHandleForWriting.write(contentsOf: Data((wav.path + "\t" + result.path + "\n").utf8))
+        try input.fileHandleForWriting.write(contentsOf: Data((wav.path + "\t" + result.path + "\t"+String(profile.threads)+"\t"+profile.rawValue+"\n").utf8))
         var done = false
         while let line = try reader.next() {
             if line == "DONE" { done = true; break }
@@ -876,6 +993,12 @@ func transcribe(_ args: [String]) throws {
         pos = min(duration, pos + length)
         try event("COMMIT", ["segments": committed, "processed": pos-start, "language": decoded.language, "seconds": ProcessInfo.processInfo.systemUptime-begun])
         chunk += 1
+        if pos<duration{
+            let deadline=ProcessInfo.processInfo.systemUptime+profile.cooldown(ProcessInfo.processInfo.systemUptime-chunkBegan)
+            while ProcessInfo.processInfo.systemUptime<deadline && ProcessingProfile.read(control,fallback:profile) == .light{
+                try cancellation.check();Thread.sleep(forTimeInterval:0.1)
+            }
+        }
     }
     say("PROGRESS 100"); say("DONE " + stem + ".txt")
 }
@@ -977,6 +1100,38 @@ do {
     switch args.first {
     case "download" where args.count >= 3: try download(args[1], URL(fileURLWithPath: args[2], isDirectory: true), args.dropFirst(3).map{URL(fileURLWithPath:$0,isDirectory:true)})
     case "transcribe": try transcribe(Array(args.dropFirst()))
+    case "clear-model-cache":try clearModelCache()
+    case "test-performance":
+        let root=fm.temporaryDirectory.appendingPathComponent("whisper-cache-test-"+UUID().uuidString,isDirectory:true)
+        try fm.createDirectory(at:root,withIntermediateDirectories:true)
+        defer{try? fm.removeItem(at:root)}
+        let source=root.appendingPathComponent("original.bin"),cache=root.appendingPathComponent("cache"),control=root.appendingPathComponent("profile")
+        try Data("abc".utf8).write(to:source)
+        let model=Model(id:"test",name:"original.bin",title:"Test",size:3,sha:"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",downloadURL:nil,group:"test",license:"test",source:"test")
+        do{
+            let cold=try verifiedTranscriptionModel(source,model,useCache:true,directory:cache,announce:true,reserve:0)
+            guard cold.url != source,try digest(cold.url)==model.sha,cold.lease != nil else{throw Failure("Cold cache failed")}
+            let locked=try verifiedTranscriptionModel(source,model,useCache:true,directory:cache,announce:false,reserve:0)
+            guard locked.url==source else{throw Failure("Concurrent cache lock failed")}
+            withExtendedLifetime(cold.lease){}
+        }
+        do{
+            let warm=try verifiedTranscriptionModel(source,model,useCache:true,directory:cache,announce:true,reserve:0)
+            guard warm.url != source,try digest(warm.url)==model.sha else{throw Failure("Warm cache failed")}
+            try Data("bad".utf8).write(to:warm.url)
+            withExtendedLifetime(warm.lease){}
+        }
+        do{
+            let repaired=try verifiedTranscriptionModel(source,model,useCache:true,directory:cache,announce:true,reserve:0)
+            guard try digest(repaired.url)==model.sha else{throw Failure("Corrupt cache not repaired")}
+            withExtendedLifetime(repaired.lease){}
+        }
+        try "light".write(to:control,atomically:true,encoding:.utf8)
+        guard ProcessingProfile.read(control,fallback:.balanced) == .light,ProcessingProfile.light.threads==1,ProcessingProfile.light.cooldown(20)==3,ProcessingProfile.fast.cooldown(20)==0 else{throw Failure("Profile settings failed")}
+        try "fast".write(to:control,atomically:true,encoding:.utf8)
+        guard ProcessingProfile.read(control,fallback:.balanced) == .fast,ProcessingProfile.fast.threads>=ProcessingProfile.balanced.threads else{throw Failure("Live profile change failed")}
+        guard try digest(source)==model.sha else{throw Failure("Original model changed")}
+        say("PASS verified cache cold/warm, concurrent lock, corruption recovery, original retention and live profile settings")
     case "preview-enhancement": try previewEnhancement(Array(args.dropFirst()))
     case "test-enhancement": try testSpeechDSP()
     case "test-enhanced-chunk" where args.count==6:

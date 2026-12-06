@@ -9,6 +9,10 @@
 #include <memory>
 #include <stdexcept>
 #include <cstdlib>
+#ifdef __APPLE__
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
 
 static uint16_t u16(const unsigned char* p){return uint16_t(p[0])|(uint16_t(p[1])<<8);}
 static uint32_t u32(const unsigned char* p){return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);}
@@ -110,6 +114,15 @@ static void segment_event(whisper_context*,whisper_state* state,int n_new,void*)
   quote(std::cout,whisper_full_get_segment_text_from_state(state,i));std::cout<<"}"<<std::endl;
  }
 }
+static void apply_profile(const std::string& profile){
+#ifdef __APPLE__
+ if(profile=="light")pthread_set_qos_class_self_np(QOS_CLASS_UTILITY,0);
+ else if(profile=="fast")pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0);
+ else pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT,0);
+#else
+ (void)profile;
+#endif
+}
 int main(int argc,char** argv){
  if(argc==2 && std::string(argv[1])=="--test-utf8"){
   size_t repaired=0;
@@ -121,10 +134,11 @@ int main(int argc,char** argv){
   std::cout<<"PASS UTF-8 valid Persian/emoji preservation and invalid/truncated/surrogate/out-of-range byte repair"<<std::endl;
   return 0;
  }
- if(argc!=4 && argc!=5)return 2;
- const std::string lang=argc==5?argv[4]:"fa";
+ if(argc<4 || argc>6)return 2;
+ const std::string lang=argc>=5?argv[4]:"fa";
  if(lang!="auto" && whisper_lang_id(lang.c_str())<0){std::cerr<<"Unsupported language"<<std::endl;return 2;}
  const int threads=std::clamp(atoi(argv[2]),1,8);
+ apply_profile(argc==6?argv[5]:"balanced");
  auto cp=whisper_context_default_params();cp.use_gpu=std::string(argv[3])=="metal";cp.flash_attn=false;
  std::unique_ptr<whisper_context,decltype(&whisper_free)> ctx(whisper_init_from_file_with_params(argv[1],cp),whisper_free);
  if(!ctx)return 3;std::cout<<"READY"<<std::endl;
@@ -132,15 +146,23 @@ int main(int argc,char** argv){
  while(std::getline(std::cin,line)){
   const auto split=line.find('\t');if(split==std::string::npos){std::cout<<"ERROR"<<std::endl;continue;}
   try{
+   const auto second=line.find('\t',split+1);
+   const auto third=second==std::string::npos?std::string::npos:line.find('\t',second+1);
+   const auto output=line.substr(split+1,second==std::string::npos?std::string::npos:second-split-1);
+   int chunk_threads=threads;
+   if(second!=std::string::npos){
+    chunk_threads=std::clamp(atoi(line.substr(second+1,third==std::string::npos?std::string::npos:third-second-1).c_str()),1,8);
+    if(third!=std::string::npos)apply_profile(line.substr(third+1));
+   }
    auto samples=wav(line.substr(0,split));
    // Same language and decoding strategy as the existing CLI; clear context between independent chunks.
    auto p=whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH);
-   p.language=lang.c_str();p.n_threads=threads;p.translate=false;p.no_context=true;p.token_timestamps=true;
+   p.language=lang.c_str();p.n_threads=chunk_threads;p.translate=false;p.no_context=true;p.token_timestamps=true;
    p.print_progress=false;p.print_realtime=false;p.print_timestamps=false;p.print_special=false;
    p.progress_callback=progress;p.new_segment_callback=segment_event;
    std::cout<<"PROGRESS 0"<<std::endl;
    if(whisper_full(ctx.get(),p,samples.data(),(int)samples.size())!=0)throw std::runtime_error("Inference failed");
-   std::ofstream out(line.substr(split+1),std::ios::binary);
+   std::ofstream out(output,std::ios::binary);
    if(!out)throw std::runtime_error("Cannot write result");
    const char* detected=whisper_lang_str(whisper_full_lang_id(ctx.get()));
    out<<"{\"language\":";quote(out,detected?detected:"");out<<",\"segments\":[";
