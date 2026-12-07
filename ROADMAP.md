@@ -14,6 +14,13 @@ Priorities may change based on testing and hardware. No release dates are commit
 | Shipped in 2.8.0; evaluation ongoing | Neural enhancement and recognition-quality validation | [#7](https://github.com/iMoein/whisper-local/issues/7) |
 | P2 | Native Windows edition and shared core | [#4](https://github.com/iMoein/whisper-local/issues/4) |
 
+## Stability first — subsequent work
+
+- Prioritize macOS reliability, verified exports and recognition diagnostics before expanding the product.
+- Windows: preserve the existing user workflow and share the project format; no macOS rewrite.
+- Improve local correction suggestions only after macOS stabilization; this is not training Whisper weights.
+- Explore a small synchronized text window before macOS Now Playing. If Now Playing is later implemented, it must control only the main player, never the review loop.
+
 ## Audio processing
 
 - [x] Simple: original audio → native decode/resample → Whisper → commit.
@@ -31,6 +38,8 @@ Priorities may change based on testing and hardware. No release dates are commit
 Enhancement may degrade recognition. No universal improvement or model accuracy ranking is claimed. Full-size models can be heavy on 8 GB Macs. The installer remains ad-hoc signed, not notarized.
 
 ## نقشه راه فارسی
+
+اولویت: تثبیت نسخه مک، اعتبارسنجی خروجی و کاهش خطاهای تشخیص. پس از آن نسخه ویندوز با جریان کاری مشابه و فرمت پروژه مشترک، بهبود پیشنهادهای اصلاح محلی (نه آموزش وزن‌های Whisper)، و پنجره کوچک متن همگام با صدا بررسی می‌شوند. در صورت افزودن Now Playing، کنترل فقط به پلیر اصلی محدود خواهد بود، نه لوپ بازبینی.
 
 | وضعیت | مسیر توسعه | پیگیری |
 | --- | --- | --- |

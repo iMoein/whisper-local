@@ -1080,6 +1080,66 @@ struct EditorHistory{
         undo.append(current);return value
     }
 }
+enum TranscriptQualityHint:Hashable{
+    case repetition,counting,nearDuplicate
+}
+enum TranscriptQuality{
+    static func tokens(_ text:String)->[String]{
+        // Bound diagnostic work on very long malformed segments.
+        let normalized=text.prefix(4096).lowercased()
+            .replacingOccurrences(of:"ي",with:"ی").replacingOccurrences(of:"ك",with:"ک")
+            .replacingOccurrences(of:"‌",with:" ")
+        return normalized.split{!$0.isLetter && !$0.isNumber}.prefix(256).map(String.init)
+    }
+    static let numberWords:[String:Int]=["صفر":0,"یک":1,"دو":2,"سه":3,"چهار":4,"پنج":5,"شش":6,"هفت":7,"هشت":8,"نه":9,"ده":10,"یازده":11,"دوازده":12,"سیزده":13,"چهارده":14,"پانزده":15,"شانزده":16,"هفده":17,"هجده":18,"نوزده":19,"بیست":20,"one":1,"two":2,"three":3,"four":4,"five":5,"six":6,"seven":7,"eight":8,"nine":9,"ten":10]
+    static func number(_ token:String)->Int?{
+        if let n=numberWords[token]{return n}
+        let digits=token.compactMap{$0.wholeNumberValue}
+        guard !digits.isEmpty,digits.count==token.count,digits.count<=3 else{return nil}
+        return digits.reduce(0){$0*10+$1}
+    }
+    static func within(_ words:[String])->Set<TranscriptQualityHint>{
+        var hints:Set<TranscriptQualityHint>=[]
+        let filtered=words.filter{$0 != "و" && $0 != "and"}
+        var run=0,previous:Int?
+        for word in filtered{
+            if let n=number(word){
+                run=previous.map{n==$0+1 ? run+1:1} ?? 1;previous=n
+                if run>=6{hints.insert(.counting)}
+            }else{run=0;previous=nil}
+        }
+        let count=filtered.count
+        if count>=4{
+            for size in 1...min(12,count/2){
+                for i in 0...(count-2*size){
+                    let repetitions=size==1 ? 4:size<=2 ? 3:2
+                    guard i+size*repetitions<=count else{continue}
+                    let phrase=filtered[i..<i+size]
+                    if (1..<repetitions).allSatisfy({phrase.elementsEqual(filtered[i+$0*size..<i+($0+1)*size])}){
+                        hints.insert(.repetition);return hints
+                    }
+                }
+            }
+        }
+        return hints
+    }
+    static func flags(_ segments:[LiveSegment])->[String:Set<TranscriptQualityHint>]{
+        var result:[String:Set<TranscriptQualityHint>]=[:]
+        var prior:LiveSegment?,priorTokens:[String]=[]
+        for seg in segments{
+            let words=tokens(seg.text),hints=within(words)
+            if !hints.isEmpty{result[seg.id,default:[]].formUnion(hints)}
+            if let previous=prior,words.count>=3,words==priorTokens,
+               (seg.end-seg.start<=0.2 || previous.end-previous.start<=0.2),
+               seg.start<=previous.end+0.2 && previous.start<=seg.end+0.2{
+                result[previous.id,default:[]].insert(.nearDuplicate)
+                result[seg.id,default:[]].insert(.nearDuplicate)
+            }
+            prior=seg;priorTokens=words
+        }
+        return result
+    }
+}
 enum TranscriptExport {
     static func text(_ seg:LiveSegment,_ edits:[String:String])->String{edits[seg.id] ?? seg.text}
     static func clean(_ segments:[LiveSegment],_ edits:[String:String])->String{
@@ -1181,7 +1241,7 @@ struct UpdateRelease:Decodable {
 }
 enum UpdateCheckState {case idle, checking, current, available, failed}
 final class Studio: ObservableObject {
-    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.12.5"}
+    static var appVersion:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.12.6"}
     @Published var automaticUpdates=UserDefaults.standard.object(forKey:"automaticUpdates") as? Bool ?? true {
         didSet{if !captureMode{UserDefaults.standard.set(automaticUpdates,forKey:"automaticUpdates")}}
     }
@@ -1284,6 +1344,8 @@ final class Studio: ObservableObject {
     @Published var speechLanguage=UserDefaults.standard.string(forKey:"speechLanguage") ?? "fa" {didSet{if !captureMode{UserDefaults.standard.set(speechLanguage,forKey:"speechLanguage")}}}
     @Published var page:WorkspacePage? = .transcript
     @Published var inspectorVisible=true
+    // Capture-only fixture for deterministic layout tests, not a pressure detector.
+    @Published var testPressurePulse=0
     @Published var completedDetailsVisible=false
     @Published var reviewToolsVisible=true
     var workspaceVisibility:WorkspaceVisibility{
@@ -1407,7 +1469,19 @@ final class Studio: ObservableObject {
     @Published var duration:Double=0
     @Published var jobStart:Double=0
     @Published var processed:Double=0
-    @Published var completed:[LiveSegment]=[]{didSet{refreshReadingSegment()}}
+    @Published private(set) var qualityHints:[String:Set<TranscriptQualityHint>]=[:]
+    @Published var completed:[LiveSegment]=[]{
+        didSet{
+            if !oldValue.isEmpty,completed.count>=oldValue.count,completed.prefix(oldValue.count).elementsEqual(oldValue){
+                let boundary=max(0,oldValue.count-1)
+                let added=TranscriptQuality.flags(Array(completed.dropFirst(boundary)))
+                var hints=qualityHints
+                for (id,new) in added{hints[id,default:[]].formUnion(new)}
+                if hints != qualityHints{qualityHints=hints}
+            }else{qualityHints=TranscriptQuality.flags(completed)}
+            refreshReadingSegment()
+        }
+    }
     @Published var edits:[String:String]=[:]
     @Published var approvedIDs:Set<String>=[]
     @Published var excludedIDs:Set<String>=[]{didSet{refreshReadingSegment()}}
@@ -1797,25 +1871,56 @@ final class Studio: ObservableObject {
         }
     }
     func exportEdited(_ timed:Bool,saveAs:Bool=false){
-        guard !completed.isEmpty else{return}
+        guard !dialogOpen,!completed.isEmpty else{return}
         let previous=timed ? editedSRT:editedTXT
-        if let previous=previous,!saveAs{writeEditedExport(timed,to:previous);return}
+        if !saveAs{
+            if let previous=previous,FileManager.default.fileExists(atPath:previous.deletingLastPathComponent().path){
+                writeEditedExport(timed,to:previous);return
+            }
+            // The common export action produces a real file beside the saved
+            // project. Never overwrite an unrelated file on the first export.
+            let folder=projectURL?.deletingLastPathComponent() ?? destination
+            let base=projectURL.map{String($0.lastPathComponent.dropLast(".whisper.json".count))} ?? audio?.deletingPathExtension().lastPathComponent ?? "Transcript"
+            let ext=timed ? "srt":"txt"
+            let fm=FileManager.default
+            var url=folder.appendingPathComponent(base+"-edited."+ext)
+            if fm.fileExists(atPath:url.path) || protectedPaths().contains(where:{sameFile(url,$0)}){
+                url=folder.appendingPathComponent(base+"-edited-"+UUID().uuidString.prefix(8)+"."+ext)
+            }
+            writeEditedExport(timed,to:url,replaceExisting:false);return
+        }
         let panel=NSSavePanel();panel.canCreateDirectories=true;panel.directoryURL=previous?.deletingLastPathComponent() ?? projectURL?.deletingLastPathComponent() ?? destination
-        panel.allowedContentTypes=[timed ? UTType(filenameExtension:"srt") ?? .plainText:.plainText]
+        // SRT is UTF-8 text, but a .plainText fallback can force a .txt suffix.
+        // Leave the native SRT panel unrestricted and enforce the extension on write.
+        panel.allowedContentTypes=timed ? []:[.plainText]
+        panel.allowsOtherFileTypes=timed
+        panel.isExtensionHidden=false
+        panel.canSelectHiddenExtension=true
         panel.nameFieldStringValue=previous?.lastPathComponent ?? ((audio?.deletingPathExtension().lastPathComponent ?? "Transcript")+"-edited."+(timed ? "srt":"txt"))
-        panel.message=tr("محل ذخیره متن نهایی را انتخاب کنید.","Choose where to save the edited transcript.")
+        panel.title=timed ? tr("ذخیره زیرنویس SRT","Save SRT subtitles"):tr("ذخیره متن TXT","Save TXT transcript")
+        panel.message=timed ? tr("زیرنویس ویرایش‌شده با زمان‌های اصلی ذخیره می‌شود.","Save edited subtitles with original timestamps."):tr("متن یکپارچه ویرایش‌شده به‌صورت UTF-8 ذخیره می‌شود.","Save the edited continuous transcript as UTF-8.")
         choosePanel(panel){[weak self] url in self?.writeEditedExport(timed,to:url)}
     }
-    func writeEditedExport(_ timed:Bool,to url:URL){
+    func writeEditedExport(_ timed:Bool,to url:URL,replaceExisting:Bool=true){
         let other=timed ? editedTXT:editedSRT
         guard !protectedPaths().contains(where:{sameFile(url,$0)}),!(other.map{sameFile(url,$0)} ?? false),url.pathExtension.lowercased()==(timed ? "srt":"txt") else{notify(.error,.export,tr("خروجی ذخیره نشد","Export not saved"),tr("برای حفظ فایل اصلی، نام دیگری برای خروجی انتخاب کنید.","Choose a different filename to preserve the original."));return}
         do{
             let text=timed ? TranscriptExport.subtitles(includedSegments,edits):TranscriptExport.clean(includedSegments,edits)
-            try text.write(to:url,atomically:true,encoding:.utf8)
+            if replaceExisting{try text.write(to:url,atomically:true,encoding:.utf8)}
+            else{try Data(text.utf8).write(to:url,options:.withoutOverwriting)}
             if timed{editedSRT=url}else{editedTXT=url}
-            _=saveProject()
-            notify(.success,.export,tr("خروجی ذخیره شد","Export saved"),url.lastPathComponent)
+            let saved=saveProject()
+            if saved{notify(.success,.export,tr("خروجی ذخیره شد","Export saved"),url.path)}
+            else{notify(.error,.export,tr("خروجی ذخیره شد؛ پروژه ذخیره نشد","Export saved; project not saved"),url.path+"\n"+saveStatus)}
         }catch{notify(.error,.export,tr("خروجی ذخیره نشد","Export not saved"),error.localizedDescription)}
+    }
+    var existingEditedExports:[URL]{
+        [editedTXT,editedSRT].compactMap{$0}.filter{ModelPaths.fileSize($0) != nil}
+    }
+    func revealEditedExports(){
+        let files=existingEditedExports
+        guard !files.isEmpty else{showActionError(tr("ابتدا خروجی TXT یا SRT را ذخیره کنید.","Save a TXT or SRT export first."));return}
+        NSWorkspace.shared.activateFileViewerSelecting(files)
     }
     func openProject(){
         guard !busy,!autoStarting else{return}
@@ -2803,7 +2908,10 @@ struct ChoiceRow:View {
                 ScrollView{
                     LazyVStack(spacing:2){
                         ForEach(filtered){item in
-                            Button{choose(item.id);open=false}label:{
+                            Button{
+                                open=false
+                                if actionMenu{DispatchQueue.main.async{choose(item.id)}}else{choose(item.id)}
+                            }label:{
                                 HStack(spacing:10){
                                     if !item.icon.isEmpty{Image(systemName:item.icon).frame(width:20).foregroundStyle(.secondary)}
                                     VStack(alignment:.leading,spacing:3){
@@ -3879,7 +3987,7 @@ struct PlaybackClickProbe:NSViewRepresentable{
 }
 extension View{
     @ViewBuilder func playbackClickProbe(_ id:String)->some View{
-        if CommandLine.arguments.contains("--test-zero-length-player-ui") || CommandLine.arguments.contains("--test-contextual-navigation-ui"){self.background(PlaybackClickProbe(id:id))}
+        if CommandLine.arguments.contains("--test-zero-length-player-ui") || CommandLine.arguments.contains("--test-contextual-navigation-ui") || CommandLine.arguments.contains("--test-stability-ui"){self.background(PlaybackClickProbe(id:id))}
         else{self}
     }
 }
@@ -4030,17 +4138,19 @@ struct StudioView:View {
                     resizeDivider(isSidebar:true,actual:w.sidebar)
                 }
                 VStack(spacing:0){
-                    if let reason=pressureReason{pressureBanner(reason)}
-                    Group{
-                    switch s.page ?? .transcript{
-                    case .transcript: workspace(w,height:geo.size.height)
-                    case .models: management
-                    case .dictionary: dictionaryPage(w.detail)
-                    case .settings: preferences
-                    case .about: aboutPage
-                    case .monitor: monitoring
-                    }
-                    }.frame(maxWidth:.infinity,maxHeight:.infinity)
+                    if let reason=pressureReason{pressureBanner(reason).fixedSize(horizontal:false,vertical:true).layoutPriority(2)}
+                    GeometryReader{remaining in
+                        Group{
+                            switch s.page ?? .transcript{
+                            case .transcript: workspace(w,height:remaining.size.height)
+                            case .models: management
+                            case .dictionary: dictionaryPage(w.detail)
+                            case .settings: preferences
+                            case .about: aboutPage
+                            case .monitor: monitoring
+                            }
+                        }.frame(width:remaining.size.width,height:remaining.size.height,alignment:.top)
+                    }.layoutPriority(1)
                 }
                 .frame(width:w.detail,height:geo.size.height)
                 .overlay(alignment:.bottomLeading){
@@ -4058,6 +4168,11 @@ struct StudioView:View {
         .environment(\.layoutDirection,s.fa ? .rightToLeft:.leftToRight)
         .environment(\.locale,Locale(identifier:s.fa ? "fa_IR":"en_US"))
         .frame(minWidth:780,minHeight:580)
+        .onChange(of:s.testPressurePulse){_,_ in
+            if s.captureMode && CommandLine.arguments.contains("--test-stability-ui"){
+                pressureReason=t("فشار حافظه توسط macOS گزارش شده است.","macOS reported memory pressure.")
+            }
+        }
         .onChange(of:monitor.memoryPressure){_,_ in checkProcessingPressure()}
         .onChange(of:monitor.current.thermal){_,_ in checkProcessingPressure()}
         .onChange(of:s.state){_,state in
@@ -4093,17 +4208,25 @@ struct StudioView:View {
             HStack(alignment:.top,spacing:8){
                 Image(systemName:"exclamationmark.triangle.fill").foregroundStyle(.orange)
                 VStack(alignment:.leading,spacing:4){
-                    Text(reason).font(uiFont(12,.semibold))
-                    Text(t("حالت کم‌فشار می‌تواند بار CPU را کم کند و از قطعه بعدی اعمال می‌شود؛ حافظه مدل و بار GPU لزوما کمتر نمی‌شود.","Gentle mode reduces CPU work from the next chunk; model RAM and GPU pressure may not decrease.")).font(uiFont(11)).foregroundStyle(.secondary)
+                    Text(reason).font(uiFont(12,.semibold)).fixedSize(horizontal:false,vertical:true)
+                    Text(t("حالت کم‌فشار می‌تواند بار CPU را کم کند و از قطعه بعدی اعمال می‌شود؛ حافظه مدل و بار GPU لزوما کمتر نمی‌شود.","Gentle mode reduces CPU work from the next chunk; model RAM and GPU pressure may not decrease.")).font(uiFont(11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                 }.frame(maxWidth:.infinity,alignment:.leading)
             }
-            HStack(spacing:8){
-                Button(t("حالت کم‌فشار","Gentle mode")){s.setProcessingProfile(.light);if s.processingProfile == .light{pressureReason=nil}}.buttonStyle(.borderedProminent)
-                Button(t("ادامه حالت فعلی","Keep current mode")){pressureReason=nil}.buttonStyle(.bordered)
+            ViewThatFits(in:.horizontal){
+                HStack(spacing:8){pressureGentleButton;pressureKeepButton}
+                VStack(alignment:.leading,spacing:6){pressureGentleButton;pressureKeepButton}
             }.font(uiFont(11))
         }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
         .background(surface,in:RoundedRectangle(cornerRadius:10)).overlay(RoundedRectangle(cornerRadius:10).strokeBorder(Color.orange.opacity(0.45)))
-        .padding(.horizontal,12).padding(.top,8)
+        .padding(.horizontal,12).padding(.vertical,8).playbackClickProbe("pressure-banner")
+    }
+    var pressureGentleButton:some View{
+        Button(t("حالت کم‌فشار","Gentle mode")){s.setProcessingProfile(.light);if s.processingProfile == .light{pressureReason=nil}}
+            .buttonStyle(.borderedProminent).playbackClickProbe("pressure-gentle").accessibilityIdentifier("pressure-gentle")
+    }
+    var pressureKeepButton:some View{
+        Button(t("ادامه حالت فعلی","Keep current mode")){pressureReason=nil}
+            .buttonStyle(.bordered).playbackClickProbe("pressure-keep").accessibilityIdentifier("pressure-keep")
     }
     @ViewBuilder func dockedNotice(width:CGFloat)->some View{
         if let notice=s.visibleNotice{
@@ -4451,7 +4574,6 @@ struct StudioView:View {
             if !s.completed.isEmpty{
                 toolbarChoice(t("پیمایش","Jump"),"arrow.up.arrow.down",jumpChoices,compact:compact)
                 Button{s.copyTranscript()}label:{toolbarMenuLabel(t("کپی","Copy"),"doc.on.doc",compact:true,menu:false)}.buttonStyle(.plain).help(t("کپی متن ویرایش‌شده","Copy edited text"))
-                Button{s.exportEdited(false)}label:{toolbarMenuLabel(t("ذخیره متن","Save text"),"square.and.arrow.down",compact:true,menu:false)}.buttonStyle(.plain).help(t("ذخیره متن یکپارچه","Save clean text"))
             }
             toolbarChoice(t("خروجی","Export"),"square.and.arrow.up",exportChoices,compact:compact)
         }
@@ -4761,6 +4883,7 @@ struct StudioView:View {
                 HStack{modeSelector;Spacer(minLength:0);if s.segmentCount>0{reviewToolsToggle(width)}}
                 HStack{toolbarActions(compact:width<530);Spacer(minLength:0)}
             }
+            if !s.completed.isEmpty{exportQuickActions}
             if s.segmentCount>0 && s.reviewToolsVisible{
                 reviewChips(width)
                 if !s.completed.isEmpty && (reviewProgressOverride ?? (width>=650)){reviewProgress(width)}
@@ -4769,6 +4892,24 @@ struct StudioView:View {
         }.padding(width<500 ? 8:11)
             .background(surface,in:RoundedRectangle(cornerRadius:13))
             .overlay(RoundedRectangle(cornerRadius:13).strokeBorder(outline))
+    }
+    var exportQuickActions:some View{
+        HStack(spacing:6){
+            Button{s.exportEdited(false)}label:{
+                Label("TXT",systemImage:"doc.text").font(uiFont(12,.medium)).frame(maxWidth:.infinity)
+            }.buttonStyle(.bordered).help(t("ذخیره متن یکپارچه (TXT)","Save clean text (TXT) beside project"))
+                .accessibilityLabel(t("ذخیره متن یکپارچه (TXT)","Save clean text (TXT)"))
+                .playbackClickProbe("export-txt")
+            Button{s.exportEdited(true)}label:{
+                Label("SRT",systemImage:"captions.bubble").font(uiFont(12,.medium)).frame(maxWidth:.infinity)
+            }.buttonStyle(.bordered).help(t("ذخیره زیرنویس ویرایش‌شده (SRT)","Save edited subtitles (SRT) beside project"))
+                .accessibilityLabel(t("ذخیره زیرنویس ویرایش‌شده (SRT)","Save edited subtitles (SRT)"))
+                .playbackClickProbe("export-srt")
+            Button{s.revealEditedExports()}label:{Image(systemName:"folder").font(uiFont(12,.medium))}
+                .buttonStyle(.bordered).disabled(s.existingEditedExports.isEmpty)
+                .help(t("نمایش خروجی‌ها در Finder","Show exports in Finder"))
+                .accessibilityLabel(t("نمایش خروجی‌ها در Finder","Show exports in Finder"))
+        }.disabled(s.dialogOpen)
     }
     @State private var showAllRecent=false
     @State private var recentDelete:RecentProject?
@@ -5189,6 +5330,11 @@ struct StudioView:View {
                         editorHistoryButton("arrow.uturn.forward",t("انجام دوباره (Ctrl/⌘ Y)","Redo edit (Ctrl/⌘ Y)"),enabled:!s.editorHistory.redo.isEmpty){s.redoEditor()}
                     }
                 }.font(uiFont(10)).lineLimit(1)
+            }
+            if !pending,!s.approvedIDs.contains(seg.id),!s.excludedIDs.contains(seg.id),let hints=s.qualityHints[seg.id],!hints.isEmpty{
+                Label(t("نیازمند بررسی صوت","Check against audio"),systemImage:"exclamationmark.triangle")
+                    .font(uiFont(10,.medium)).foregroundStyle(.orange)
+                    .help(t("الگوی شمارش، تکرار متن یا رکورد بسیار کوتاهِ مشابه شناسایی شده است. این علامت به معنی خطا یا حذف نیست؛ صدا را بررسی کنید.","Counting, repetition or a similar very short segment was detected. This is not proof of an error; listen before editing. Nothing is removed."))
             }
             if editing{
                 SegmentNativeEditor(value:Binding(get:{s.segmentText(seg)},set:{s.edit(seg,$0)}),rtl:rtl,title:t("متن بخش","Segment text"),onDeselect:deselectEditor,onPointerInteraction:{s.pauseForEditorClick(seg)},onOutsideInteraction:{s.resumeAfterEditorClick(seg)},onUndo:{s.undoEditor()},onRedo:{s.redoEditor()},wordSelection:s.wordSelectionRequest?.segmentID==seg.id ? s.wordSelectionRequest:nil)
@@ -6111,6 +6257,16 @@ struct StudioView:View {
                     processingPowerPanel
                     enhancementPanel.id("enhancement-settings")
                     expandableCard(t("خروجی","Output"),"doc.text","TXT · SRT · LOG",expanded:$outputExpanded){
+                        if !s.completed.isEmpty{
+                            inspectorAction(t("ذخیره متن یکپارچه (TXT)","Save clean text (TXT)"),"doc.text",enabled:!s.dialogOpen){s.exportEdited(false)}
+                            inspectorAction(t("ذخیره زیرنویس ویرایش‌شده (SRT)","Save edited subtitles (SRT)"),"captions.bubble",enabled:!s.dialogOpen){s.exportEdited(true)}
+                            if !s.existingEditedExports.isEmpty{
+                                ForEach(s.existingEditedExports,id:\.self){url in
+                                    Text(url.path).font(.system(size:10)).foregroundStyle(.secondary).textSelection(.enabled).environment(\.layoutDirection,.leftToRight)
+                                }
+                                inspectorAction(t("نمایش خروجی‌ها در Finder","Show exports in Finder"),"folder"){s.revealEditedExports()}
+                            }
+                        }
                         Text(s.displayOutputPath).font(.system(size:11)).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle).environment(\.layoutDirection,.leftToRight)
                         inspectorAction(t("تغییر پوشه خروجی","Change output folder"),"folder",enabled:!s.busy && !s.autoStarting){s.pickDestination()}
                         inspectorAction(t("نمایش در Finder","Show in Finder"),"arrow.up.right.square"){s.openFolder()}
@@ -6592,6 +6748,11 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
     @objc func openProject(){studio.openProject()}
     @objc func saveProject(){studio.saveProjectManually()}
     @objc func saveProjectAs(){studio.saveProjectManually(saveAs:true)}
+    @objc func exportTXT(){studio.exportEdited(false)}
+    @objc func exportSRT(){studio.exportEdited(true)}
+    @objc func exportTXTAs(){studio.exportEdited(false,saveAs:true)}
+    @objc func exportSRTAs(){studio.exportEdited(true,saveAs:true)}
+    @objc func revealExports(){studio.revealEditedExports()}
     @objc func restartTranscript(){studio.restartFromBeginning()}
     @objc func copyText(){studio.copyTranscript()}
     @objc func manageModels(){studio.page = .models}
@@ -6629,6 +6790,13 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
         fileMenu.addItem(withTitle:studio.tr("باز کردن پروژه","Open project"),action:#selector(openProject),keyEquivalent:"").target=self
         fileMenu.addItem(withTitle:studio.tr("ذخیره پروژه","Save project"),action:#selector(saveProject),keyEquivalent:"s").target=self
         let saveAsItem=fileMenu.addItem(withTitle:studio.tr("ذخیره پروژه با نام دیگر…","Save project as…"),action:#selector(saveProjectAs),keyEquivalent:"S");saveAsItem.target=self;saveAsItem.keyEquivalentModifierMask=[.command,.shift]
+        fileMenu.addItem(.separator())
+        fileMenu.addItem(withTitle:studio.tr("ذخیره متن یکپارچه (TXT)","Save clean text (TXT)"),action:#selector(exportTXT),keyEquivalent:"").target=self
+        fileMenu.addItem(withTitle:studio.tr("ذخیره زیرنویس ویرایش‌شده (SRT)","Save edited subtitles (SRT)"),action:#selector(exportSRT),keyEquivalent:"").target=self
+        fileMenu.addItem(withTitle:studio.tr("ذخیره متن با نام دیگر…","Save text as…"),action:#selector(exportTXTAs),keyEquivalent:"").target=self
+        fileMenu.addItem(withTitle:studio.tr("ذخیره زیرنویس با نام دیگر…","Save subtitles as…"),action:#selector(exportSRTAs),keyEquivalent:"").target=self
+        fileMenu.addItem(withTitle:studio.tr("نمایش خروجی‌ها در Finder","Show exports in Finder"),action:#selector(revealExports),keyEquivalent:"").target=self
+        fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle:studio.tr("شروع تبدیل از ابتدا","Transcribe from beginning"),action:#selector(restartTranscript),keyEquivalent:"").target=self
         fileMenu.addItem(withTitle:studio.tr("بستن پنجره","Close Window"),action:#selector(NSWindow.performClose(_:)),keyEquivalent:"w");fileItem.submenu=fileMenu
         let editItem=NSMenuItem(title:studio.tr("ویرایش","Edit"),action:nil,keyEquivalent:"");main.addItem(editItem);let editMenu=NSMenu(title:studio.tr("ویرایش","Edit"))
@@ -6758,6 +6926,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             if CommandLine.arguments.contains("--test-dictionary-ui"){testDictionaryUI(folder);return}
             if CommandLine.arguments.contains("--test-smart-review-ui"){testSmartReview(folder);return}
             if CommandLine.arguments.contains("--test-editor-click-pause"){testEditorClickPause(folder);return}
+            if CommandLine.arguments.contains("--test-stability-ui"){testStabilityUI(folder);return}
             if CommandLine.arguments.contains("--test-focus-workspace-ui"){testFocusWorkspace(folder);return}
             if CommandLine.arguments.contains("--test-review-progress-ui"){testReviewProgressUI(folder);return}
             if CommandLine.arguments.contains("--test-contextual-navigation-ui"){testContextualNavigation(folder);return}
@@ -8188,6 +8357,117 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate{
             }
         }
     }
+    func testStabilityUI(_ folder:URL){
+        func report(_ value:String){try? value.write(to:folder.appendingPathComponent("stability-ui-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
+        func after(_ work:@escaping()->Void){DispatchQueue.main.asyncAfter(deadline:.now()+0.65,execute:work)}
+        func click(_ id:String)->Bool{
+            window.contentView?.layoutSubtreeIfNeeded()
+            guard let probe=PlaybackClickProbeView.targets[id],probe.window===window,let root=window.contentView,
+                  probe.bounds.width>0,probe.bounds.height>0,probe.visibleRect.height>=probe.bounds.height-1,
+                  root.bounds.insetBy(dx:-1,dy:-1).contains(probe.convert(probe.bounds,to:root)) else{report("FAIL clipped or missing "+id);return false}
+            let point=probe.convert(NSPoint(x:probe.bounds.midX,y:probe.bounds.midY),to:nil)
+            for type in [NSEvent.EventType.leftMouseDown,.leftMouseUp]{
+                guard let e=NSEvent.mouseEvent(with:type,location:point,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:type == .leftMouseDown ? 1:0) else{return false}
+                NSApp.postEvent(e,atStart:false)
+            }
+            return true
+        }
+        func visible(_ id:String)->Bool{
+            guard let probe=PlaybackClickProbeView.targets[id],probe.window===window,let root=window.contentView else{return false}
+            return probe.bounds.height>0 && probe.visibleRect.height>=probe.bounds.height-1 && root.bounds.insetBy(dx:-1,dy:-1).contains(probe.convert(probe.bounds,to:root))
+        }
+        func waitExport(_ ext:String,_ name:String,_ done:@escaping()->Void){
+            after{
+                let target=ext=="txt" ? self.studio.editedTXT:self.studio.editedSRT
+                guard !self.studio.dialogOpen,let target=target,target.pathExtension==ext,
+                      FileManager.default.fileExists(atPath:target.path) else{report("FAIL actual "+name+" "+ext+" export");return}
+                done()
+            }
+        }
+        guard let i=CommandLine.arguments.firstIndex(of:"--capture-media"),CommandLine.arguments.count>i+1 else{report("FAIL media fixture");return}
+        let media=URL(fileURLWithPath:CommandLine.arguments[i+1])
+        let first=LiveSegment(id:"quality-a",start:0.25,end:2.5,text:"متن خام",language:"fa")
+        let excluded=LiveSegment(id:"quality-b",start:2.5,end:3.75,text:"حذف آزمایشی",language:"fa")
+        let duplicate=LiveSegment(id:"quality-c",start:3.75,end:3.76,text:"جمع کننده چهار بیتی",language:"fa")
+        let real=LiveSegment(id:"quality-d",start:3.76,end:5,text:"جمع کننده چهار بیتی",language:"fa")
+        let rows=[first,excluded,duplicate,real]
+        let project=TranscriptProject(schema:1,mediaPath:media.path,duration:12,start:0,language:"fa",segments:rows,edits:[first.id:"متن اصلاح‌شده فارسی"],processed:12,finished:true,excludedIDs:[excluded.id])
+        let url=folder.appendingPathComponent("saved-fixture.whisper.json")
+        do{try JSONEncoder().encode(project).write(to:url)}catch{report("FAIL fixture");return}
+        let collision=folder.appendingPathComponent("saved-fixture-edited.txt")
+        do{try "UNRELATED".write(to:collision,atomically:true,encoding:.utf8)}catch{report("FAIL collision fixture");return}
+        guard studio.loadProject(url),studio.completed==rows else{report("FAIL load fixture");return}
+        studio.fa=true;studio.page = .transcript;studio.inspectorVisible=true;studio.reviewToolsVisible=false;studio.playbackCaptionVisible=false
+        studio.setProcessingProfile(.fast);window.setContentSize(NSSize(width:800,height:620))
+        window.makeKeyAndOrderFront(nil)
+        studio.testPressurePulse+=1
+        after{
+            guard visible("pressure-banner"),visible("pressure-gentle"),visible("pressure-keep"),self.studio.processingProfile == .fast else{report("FAIL FA banner bounds/profile");return}
+            self.capture(folder.appendingPathComponent("pressure-fa.png"))
+            guard click("pressure-keep") else{return}
+            after{
+                guard self.studio.processingProfile == .fast,!visible("pressure-banner") else{report("FAIL keep changed profile");return}
+                self.studio.fa=false;self.studio.testPressurePulse+=1
+                after{
+                    guard visible("pressure-banner"),visible("pressure-gentle"),visible("pressure-keep"),self.studio.processingProfile == .fast else{report("FAIL EN banner bounds/profile");return}
+                    self.capture(folder.appendingPathComponent("pressure-en.png"))
+                    guard click("pressure-gentle") else{return}
+                    after{
+                        guard self.studio.processingProfile == .light,!visible("pressure-banner") else{report("FAIL gentle not applied");return}
+                        print("PASS compact pressure banner full bounds, both actual choices FA/EN, no implicit profile switch")
+                        self.studio.fa=true;self.studio.inspectorVisible=false
+                        self.window.setContentSize(NSSize(width:1000,height:720))
+                        after{
+                            guard click("export-txt") else{return}
+                            waitExport("txt","saved-edited"){
+                                guard click("export-srt") else{return}
+                                waitExport("srt","saved-edited"){
+                                    guard let txt=self.studio.editedTXT,let srt=self.studio.editedSRT,
+                                          txt.deletingLastPathComponent().path==folder.path,srt.deletingLastPathComponent().path==folder.path,
+                                          (try? String(contentsOf:collision,encoding:.utf8))=="UNRELATED",
+ (try? String(contentsOf:txt,encoding:.utf8))==TranscriptExport.clean([first,duplicate,real],project.edits),
+                                          (try? String(contentsOf:srt,encoding:.utf8))==TranscriptExport.subtitles([first,duplicate,real],project.edits),
+                                          self.studio.completed==rows,self.studio.excludedIDs==[excluded.id],self.studio.edits==project.edits,
+                                          self.studio.existingEditedExports.count==2,self.studio.loadProject(url),
+                                          self.studio.editedTXT==txt,self.studio.editedSRT==srt else{report("FAIL saved project exports or persistence");return}
+                                    self.capture(folder.appendingPathComponent("saved-export-fa.png"))
+                                    print("PASS saved project actual TXT/SRT buttons, Persian UTF-8 edits, exclusion, short timestamps, collision protection, saved paths and reload")
+                                    self.studio.setAudio(media);self.studio.model=0;self.studio.speechLanguage="en"
+                                    self.studio.destination=folder.appendingPathComponent("fresh",isDirectory:true)
+                                    try? FileManager.default.createDirectory(at:self.studio.destination,withIntermediateDirectories:true)
+                                    self.studio.setProcessingProfile(.balanced);self.studio.fastModelCache=false
+                                    func waitFresh(_ remaining:Int){
+                                        guard remaining>0 else{report("FAIL fresh transcription timed out");return}
+                                        if self.studio.busy{DispatchQueue.main.asyncAfter(deadline:.now()+0.5){waitFresh(remaining-1)};return}
+                                        guard self.studio.state == .done,let seg=self.studio.completed.first else{report("FAIL fresh transcription "+self.studio.error);return}
+                                        self.studio.edit(seg,"متن فارسی پس از پردازش تازه")
+                                        self.studio.fa=false;self.studio.clearNotice(.transcription)
+                                        after{
+                                            guard click("export-txt") else{return}
+                                            waitExport("txt","fresh-edited"){
+                                                guard click("export-srt") else{return}
+                                                waitExport("srt","fresh-edited"){
+                                                    guard let txt=self.studio.editedTXT,let srt=self.studio.editedSRT,
+                                                          txt.deletingLastPathComponent().path==self.studio.projectURL?.deletingLastPathComponent().path,
+                                                          srt.deletingLastPathComponent().path==self.studio.projectURL?.deletingLastPathComponent().path,
+ (try? String(contentsOf:txt,encoding:.utf8))==TranscriptExport.clean(self.studio.includedSegments,self.studio.edits),
+                                                          (try? String(contentsOf:srt,encoding:.utf8))==TranscriptExport.subtitles(self.studio.includedSegments,self.studio.edits),
+                                                          self.studio.existingEditedExports.count==2 else{report("FAIL fresh exported content");return}
+                                                    self.capture(folder.appendingPathComponent("fresh-export-en.png"))
+                                                    report("PASS actual compact pressure actions and direct TXT/SRT export buttons, saved project and fresh Metal transcription, Persian edits, exclusion, original timestamps, paths")
+                                                }
+                                            }
+                                        }
+                                    }
+                                    after{self.studio.run();waitFresh(240)}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     func testFocusWorkspace(_ folder:URL){
         func report(_ value:String){try? value.write(to:folder.appendingPathComponent("focus-workspace-test.txt"),atomically:true,encoding:.utf8);print(value);exit(value.hasPrefix("PASS") ? 0:1)}
         studio.fa=true;studio.page = .transcript;studio.jobLanguage="fa";studio.playbackCaptionVisible=false
@@ -8903,6 +9183,32 @@ if CommandLine.arguments.contains("--test-correction-memory"){
     precondition(newer.validWords.count==1)
     precondition(try! JSONDecoder().decode(LiveSegment.self,from:JSONEncoder().encode(newer))==newer)
     print("PASS local correction learner, deduplication, conflict suppression, word boundaries, persistence, legacy and timed segments");exit(0)
+}
+if CommandLine.arguments.contains("--test-transcript-quality"){
+    func segment(_ id:String,_ start:Double,_ end:Double,_ text:String)->LiveSegment{
+        LiveSegment(id:id,start:start,end:end,text:text,language:"fa")
+    }
+    let a=segment("class",30,60,"اینجا هم کتیبه های محلی بوده و اینجا هم کتیبه های محلی بوده")
+    let b=segment("song",60,70,"1 2 3 4 5 6 7 8 ای دلم کو")
+    let c=segment("short",70,70.01,"جمع کننده چهار بیتی")
+    let d=segment("actual",70.01,75,"جمع کننده چهار بیتی")
+    let e=segment("intentional",80,90,"یک دو سه چهار پنج شش هفت")
+    let f=segment("silence",90,91,"")
+    let g=segment("normal",91,100,"مدار منطقی با جمع کننده چهار بیتی ساخته شد")
+    let h=segment("repeat",100,110,"بله بله بله بله")
+    let i=segment("real-repeat",111,120,"ای دلم کو ای دلم کو")
+    let all=[a,b,c,d,e,f,g,h,i]
+    let raw=try! JSONEncoder().encode(all)
+    let hints=TranscriptQuality.flags(all)
+    precondition(hints["class"]?.contains(.repetition)==true && hints["song"]?.contains(.counting)==true)
+    precondition(hints["short"]?.contains(.nearDuplicate)==true && hints["actual"]?.contains(.nearDuplicate)==true)
+    precondition(hints["intentional"]?.contains(.counting)==true && hints["real-repeat"]?.contains(.repetition)==true)
+    precondition(hints["repeat"]?.contains(.repetition)==true && hints["silence"]==nil && hints["normal"]==nil)
+    precondition((try! JSONDecoder().decode([LiveSegment].self,from:raw))==all)
+    precondition(TranscriptExport.clean(all,[:]).contains(e.text) && TranscriptExport.clean(all,[:]).contains(i.text))
+    precondition(TranscriptExport.subtitles(all,[:]).contains("00:01:10,000 --> 00:01:10,010"))
+    print("PASS diagnostic-only repetition/counting/near-duplicate hints, real counting, intentional repetition, silence, short timestamps, no removal")
+    exit(0)
 }
 if CommandLine.arguments.contains("--test-model-storage-ui"){
     precondition(ModelStorageLocation(true) == .internalStorage)
