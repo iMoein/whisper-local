@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.12.6 — Stability and export review (local candidate)
+## 2.12.6 — Stability and export review
 
 - Reserve layout space for processing-pressure notices, keeping both actions visible in compact windows.
 - Expose TXT/SRT export directly in the transcript workspace, inspector and File menu; save beside the project by default with collision protection, preserve Save As, show saved paths and reveal exported files in Finder. Preserve raw files, edits and original subtitle timing.

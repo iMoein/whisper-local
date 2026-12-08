@@ -11,7 +11,7 @@ Turn audio and video into timestamped text, review it against the original recor
 
 ## Download and install
 
-**[Download Whisper Local 2.12.5 for Apple Silicon](https://github.com/iMoein/whisper-local/releases/tag/v2.12.5)** · [All releases](https://github.com/iMoein/whisper-local/releases)
+**[Download Whisper Local 2.12.6 for Apple Silicon](https://github.com/iMoein/whisper-local/releases/tag/v2.12.6)** · [All releases](https://github.com/iMoein/whisper-local/releases)
 
 - Apple Silicon (ARM64); macOS 14.0 deployment target. Intel and Windows are not supported by this release.
 - No Python, FFmpeg, Homebrew or developer tools required for installation.
@@ -23,15 +23,14 @@ Turn audio and video into timestamped text, review it against the original recor
 
 The app is locally (ad-hoc) signed, not Developer ID signed or notarized. macOS may require explicit approval in Privacy & Security. Only approve trusted builds; do not disable Gatekeeper globally. Clean installation on macOS 14 and a separate Mac has not been independently verified.
 
-## What's new in 2.12.5
+## What's new in 2.12.6
 
-Includes the improvements developed in 2.12.3 and 2.12.4:
+- **Reliable exports:** direct TXT and SRT buttons in the transcript workspace, processing inspector and File menu. Files are saved beside the project by default; Save As and Finder reveal remain available. Unrelated existing files are protected.
+- **Compact-window stability:** processing-pressure notices retain their full text and both actions in Persian and English. Processing power changes only after user confirmation.
+- **Transcript review:** suspicious counting, repetition and adjacent near-duplicate short records are marked for listening review. These indicators never automatically delete, merge or replace text or timestamps.
+- Existing contextual search, smart scrolling, processing profiles and verified model cache remain available. The recognition engine, playback and project format are unchanged.
 
-- **Contextual search:** persistent search above sidebar navigation; highlights in the full transcript, match count, previous/next navigation, Persian spelling normalization and keyboard shortcuts.
-- **Smart scrolling:** stop following live text while reading earlier records; return to the newest text using a floating control.
-- **Processing power:** Gentle, Balanced and Fast profiles with matching full-width controls. Change CPU scheduling at chunk boundaries; macOS memory or thermal pressure can prompt a switch.
-- **Model startup:** real verification progress, separate model-loading stage and concurrent preparation of the first raw audio chunk. Optional verified SSD cache for models on external storage; location-aware guidance prevents unnecessary duplicate copies of internal models.
-- Start, resume and stop controls stay exclusively in the processing inspector.
+Validation covers direct exports from saved projects and fresh Metal transcription, Persian UTF-8 edits, exclusions and original timestamps. VLC recognized the SRT as SubRip, but full visual playback and native Save As confirmation remain unverified. Recognition hallucinations are not eliminated by this update.
 
 [Full release history](CHANGELOG.md)
 
@@ -41,11 +40,11 @@ Includes the improvements developed in 2.12.3 and 2.12.4:
 | --- | --- |
 | Transcription | Local Metal acceleration, live segments, language detection, checkpoints, elapsed time and ETA |
 | Editing | Timestamped segment playback, looping, mini-player, undo/redo, save-and-next, approximate original word timing |
-| Review | Approve or exclude segments, duration-based review progress, continuous text, contextual search |
+| Review | Approve or exclude segments, duration-based review progress, continuous text, contextual search, suspicious-pattern review hints |
 | Corrections | Local rule and context suggestions from saved edits; never applied automatically |
 | Audio | Native DSP, DeepFilterNet 3 or experimental Hybrid; listen to and compare original/enhanced samples |
 | Models | Multiple folders, resumable downloads, SHA-256 verification, local model preparation |
-| Projects | Reopen saved .whisper.json projects, resume at committed checkpoints, export TXT/SRT/LOG |
+| Projects | Reopen saved .whisper.json projects, resume at committed checkpoints, direct TXT/SRT export, separate LOG |
 | Interface | Persian/English, RTL/LTR, light/dark, resizable sidebar, CPU/memory/swap/thermal monitoring |
 
 ## Screenshots — version 2.12.0
@@ -74,7 +73,7 @@ The following gallery shows actual app screens from an earlier release, using is
 
 Use Command+F to search, Enter or Shift+Enter to navigate matches. Review filters remain independent of text search. Click a segment to listen to its time range; edit and save locally or move to the next segment. Exclusion is reversible and does not change original media or raw text. Editing an approved segment resets its approval.
 
-Completed chunks are saved to a .whisper.json project. Resume continues from the last committed 60-second boundary, reprocessing only the incomplete chunk; keep the source media and model available. Restart creates a separate project. Export clean text or edited subtitles using the toolbar. Word timings are approximate and only available when the source has timing data.
+Completed chunks are saved to a .whisper.json project. Resume continues from the last committed 60-second boundary, reprocessing only the incomplete chunk; keep the source media and model available. Restart creates a separate project. Use the TXT and SRT toolbar buttons to save edited output beside the project, or choose Save As from the File menu. The folder button reveals the outputs in Finder. Excluded records are omitted; original timing is retained. Word timings are approximate and only available when the source has timing data.
 
 ## Performance and privacy
 
